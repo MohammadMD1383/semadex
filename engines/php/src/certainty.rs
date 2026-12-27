@@ -52,6 +52,7 @@ pub fn adjust(b: &Backend, facts: &FileFacts, text: &str, native: &[Diagnostic],
                     // `null` is also what PHPantom has for a variable that a closure or a
                     // reference fills later.
                     match type_mismatch(b, facts, message(n)) {
+                        Severity::Warning if is_no_number(message(n)) || only_null(message(n)) && null_is_refused(b, facts, text, d) => Severity::Error,
                         Severity::Error if only_null(message(n)) && !covered(text, d).to_lowercase().ends_with("null") => Severity::Warning,
                         s => s,
                     }
@@ -124,8 +125,18 @@ pub fn adjust(b: &Backend, facts: &FileFacts, text: &str, native: &[Diagnostic],
         // PHPantom believes the line is never reached.
         "scalar_member_access" if message(d).ends_with(" never") || prophesizes(text) => Severity::Information,
         "used_void_result" if prophesizes(text) => Severity::Information,
-        // Right about the type it has, but that type often comes from a docblock.
-        "scalar_member_access" => Severity::Warning,
+        // Right about the type it has, but that type often comes from a docblock. Reading a property gives null.
+        "scalar_member_access" => {
+            let start = crate::text::offset(text, d.range.start.line, d.range.start.character);
+            let certain = message(d).starts_with("Cannot call method ") && !message(d).ends_with(" null") && native.iter().any(|n| n.code == d.code && n.range.start == d.range.start);
+            if certain && !receiver_is_guess(b, &text[..start]) && !asks_what_it_has(text, d) { Severity::Error } else { Severity::Warning }
+        }
+        // `null` may be filled in later by what PHPantom doesn't see.
+        "invalid_operation" | "invalid_string_conversion" if d.severity == Some(Severity::Error) => {
+            if confirmed(native, d) && !value_is_guess(b, text, d) && !asks_what_it_has(text, d) { Severity::Error } else { Severity::Warning }
+        }
+        // A type that only a comment gives is often written without the null, and a test fails anyway.
+        "possibly_null" if is_looked_after(text, d) || text.contains("->assert") || text.contains("::assert") || !native.iter().any(|n| n.code == d.code && n.range.start == d.range.start) || value_is_guess(b, text, d) => Severity::Information,
         // Wrong only on the oldest PHP version the project allows.
         "requires_newer_php" => Severity::Warning,
         _ => return,
@@ -183,8 +194,75 @@ fn lacks_packages(b: &Backend, uri: &str) -> bool {
 
 /// Whether a type mismatch can be an error if native types say the same.
 pub fn may_be_certain(b: &Backend, d: &Diagnostic) -> bool {
+    match &d.code {
+        Some(Code::String(c)) if c == "invalid_operation" || c == "invalid_string_conversion" => return d.severity == Some(Severity::Error),
+        Some(Code::String(c)) if c == "possibly_null" => return true,
+        Some(Code::String(c)) if c == "scalar_member_access" => return message(d).starts_with("Cannot call method "),
+        _ => {}
+    }
     let facts = FileFacts { strict_types: true, ..FileFacts::default() };
     type_mismatch(b, &facts, message(d)) == Severity::Error
+}
+
+/// Whether what may be null is a property that the function mentions before, where it may have been
+/// checked or set, or one of several values.
+fn is_looked_after(text: &str, d: &Diagnostic) -> bool {
+    let value = covered(text, d);
+    if value.contains("??") || value.contains("?:") {
+        return true;
+    }
+    if value.starts_with('$') && !value.contains(['-', ':']) {
+        return false;
+    }
+    let start = crate::text::offset(text, d.range.start.line, d.range.start.character);
+    let named = |i: &usize| text[i + 9..].trim_start_matches([' ', '&']).starts_with(|c: char| c.is_alphabetic() || c == '_');
+    let from = text[..start].rmatch_indices("function ").map(|(i, _)| i).find(named).unwrap_or(0);
+    text[from..start].contains(value)
+}
+
+/// Whether the types PHP itself reads give the same error at the same place.
+fn confirmed(native: &[Diagnostic], d: &Diagnostic) -> bool {
+    native.iter().any(|n| n.code == d.code && n.range == d.range && n.severity == Some(Severity::Error))
+}
+
+/// `null` for a type without it, where PHP makes no difference between files. It takes `null` for the
+/// scalars of its own functions, not for those of the project.
+fn null_is_refused(b: &Backend, facts: &FileFacts, text: &str, d: &Diagnostic) -> bool {
+    if !covered(text, d).eq_ignore_ascii_case("null") {
+        return false;
+    }
+    if !matches!(&d.code, Some(Code::String(c)) if c == "type_mismatch_argument") {
+        return true;
+    }
+    let start = crate::text::offset(text, d.range.start.line, d.range.start.character);
+    let mut depth = 0;
+    let open = text[..start].bytes().enumerate().rev().take(5000).find_map(|(i, c)| {
+        depth += match c {
+            b')' | b']' | b'}' => 1,
+            b'(' | b'[' | b'{' => -1,
+            _ => 0,
+        };
+        (depth < 0).then_some(i)
+    });
+    let Some(called) = open.filter(|&i| text.as_bytes()[i] == b'(').map(|i| text[..i].trim_end()) else { return false };
+    let from = called.trim_end_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '\\')).len();
+    let before = called[..from].trim_end();
+    if before.ends_with(['>', ':', '$']) {
+        return false;
+    }
+    let name = facts.names.get(&from).map_or(&called[from..], String::as_str).trim_start_matches('\\');
+    if before.to_ascii_lowercase().ends_with("new") {
+        return b.file_of_class(name).is_some() && !b.brings_class(name);
+    }
+    b.file_of_function(name).is_some() && !b.brings_function(name)
+}
+
+/// Whether everything given is text that is no number, which PHP takes for an `int` or `float` in no file.
+fn is_no_number(message: &str) -> bool {
+    let Some((want, got)) = expected_and_given(message) else { return false };
+    let numbers = want.trim_start_matches('?').split('|').all(|w| ["int", "float", "null"].contains(&w));
+    let text = |g: &str| ['"', '\''].iter().find_map(|q| g.strip_prefix(*q)?.strip_suffix(*q)).is_some_and(|t| !t.contains('\\') && t.trim().parse::<f64>().is_err());
+    numbers && split_union(got).into_iter().all(|g| text(g.trim()))
 }
 
 /// Neither the class nor a known subclass has the member, and the class has no magic method.
@@ -496,6 +574,14 @@ fn start_of(text: &str) -> usize {
 /// Whether the type of the object that stands before `end` is a guess.
 fn object_is_guess(b: &Backend, text: &str, end: usize) -> bool {
     let object = text[..end].trim_end();
+    // Arrays have no types for what is in them.
+    if object.ends_with(']') {
+        return true;
+    }
+    // `(new $class)->…`: the class is known at run time.
+    if object.ends_with(')') && opening(object).is_some_and(|at| object[at..].trim_start_matches(['(', ' ']).starts_with("new $")) {
+        return true;
+    }
     let called = if object.ends_with(')') { opening(object).unwrap_or(object.len()) } else { object.len() };
     let from = start_of(object[..called].trim_end());
     is_guess(b, text, from, &object[from..]) || is_union(b, text, &object[from..])

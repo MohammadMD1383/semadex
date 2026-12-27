@@ -175,10 +175,33 @@ index 3213dc0..1873110 100644
  
                  // Then resolve each user file's member-access receivers,
 diff --git a/src/call_hierarchy.rs b/src/call_hierarchy.rs
-index f188934..a1e90c4 100644
+index f188934..1f49b9f 100644
 --- a/src/call_hierarchy.rs
 +++ b/src/call_hierarchy.rs
-@@ -88,13 +88,23 @@ impl Backend {
+@@ -70,10 +70,18 @@ impl Backend {
+         {
+             Some(callable) => callable.item,
+             None => {
+-                self.resolve_definition(uri, content, position)
+-                    .into_iter()
+-                    .find_map(|location| self.php_callable_at_location(&mut cache, &location))?
+-                    .item
++                // A class stands for its constructor, or for its `new`s when it has none.
++                match self.class_callable_at(&mut cache, uri, offset) {
++                    Some(callable) => callable.item,
++                    None => {
++                        self.resolve_definition(uri, content, position)
++                            .into_iter()
++                            .find_map(|location| {
++                                self.php_callable_at_location(&mut cache, &location)
++                            })?
++                            .item
++                    }
++                }
+             }
+         };
+ 
+@@ -88,13 +96,23 @@ impl Backend {
          let mut cache = FileCache::default();
          let target = self.php_callable_from_item(&mut cache, item)?;
          let (content, _) = self.cached_file(&mut cache, target.item.uri.as_str())?;
@@ -208,7 +231,7 @@ index f188934..a1e90c4 100644
              .unwrap_or_default();
  
          let mut grouped: HashMap<String, (CallHierarchyItem, Vec<Range>)> = HashMap::new();
-@@ -129,7 +139,7 @@ impl Backend {
+@@ -129,7 +147,7 @@ impl Backend {
              })
              .collect();
          calls.sort_by_cached_key(|call| php_item_key(&call.from));
@@ -217,7 +240,7 @@ index f188934..a1e90c4 100644
      }
  
      pub(crate) fn outgoing_calls_impl(
-@@ -151,6 +161,13 @@ impl Backend {
+@@ -151,6 +169,13 @@ impl Backend {
              .cloned()
              .collect();
  
@@ -231,6 +254,66 @@ index f188934..a1e90c4 100644
          let mut grouped: HashMap<String, (CallHierarchyItem, Vec<Range>)> = HashMap::new();
          for span in call_sites {
              let position = offset_to_position(&content, span.start as usize);
+@@ -250,6 +275,9 @@ impl Backend {
+         }
+         let offset = data.get("offset")?.as_u64()? as u32;
+         let uri = item.uri.as_str();
++        if data.get("class").is_some() {
++            return self.class_callable_at(cache, uri, offset);
++        }
+         let (content, symbol_map) = self.cached_file(cache, uri)?;
+         self.php_callable_at(uri, &content, &symbol_map, offset)
+     }
+@@ -263,6 +291,49 @@ impl Backend {
+         let (content, symbol_map) = self.cached_file(cache, uri)?;
+         let offset = position_to_offset(&content, location.range.start);
+         self.php_callable_at(uri, &content, &symbol_map, offset)
++            .or_else(|| self.class_callable_at(cache, uri, offset))
++    }
++
++    /// What `new` runs for the class whose declared name is at `offset`.
++    fn class_callable_at(
++        &self,
++        cache: &mut FileCache,
++        uri: &str,
++        offset: u32,
++    ) -> Option<PhpCallable> {
++        let (content, symbol_map) = self.cached_file(cache, uri)?;
++        let span = symbol_map.lookup(offset)?;
++        let SymbolKind::ClassDeclaration { name } = &span.kind else {
++            return None;
++        };
++        let class = self
++            .symbols
++            .uri_classes_index
++            .read()
++            .get(uri)?
++            .iter()
++            .find(|class| {
++                class.name == *name && class.keyword_offset <= span.start
++            })
++            .cloned()?;
++        if let Some(constructor) = class.get_method("__construct")
++            && constructor.name_offset != 0
++            && !constructor.is_virtual
++            && let Some(callable) =
++                self.php_callable_at(uri, &content, &symbol_map, constructor.name_offset)
++            && callable.item.name.eq_ignore_ascii_case("__construct")
++        {
++            return Some(callable);
++        }
++        build_callable(
++            uri,
++            &content,
++            (&class.name, span.start),
++            LspSymbolKind::Class,
++            Some(class.fqn().to_string()),
++            serde_json::json!({ "kind": "php", "class": true, "offset": span.start }),
++            None,
++        )
+     }
+ 
+     /// The innermost function or method whose name token or body contains
 diff --git a/src/classmap_scanner/vendor.rs b/src/classmap_scanner/vendor.rs
 index 2fb97ff..1084d47 100644
 --- a/src/classmap_scanner/vendor.rs
@@ -8473,10 +8556,10 @@ index e1c5f55..bcf4ad3 100644
          decl_offset: usize,
 diff --git a/src/code_actions/remove_parameter/signature.rs b/src/code_actions/remove_parameter/signature.rs
 new file mode 100644
-index 0000000..cad1578
+index 0000000..5cfbda6
 --- /dev/null
 +++ b/src/code_actions/remove_parameter/signature.rs
-@@ -0,0 +1,366 @@
+@@ -0,0 +1,421 @@
 +//! Change signature: a new parameter list for a function or method, and every call to match.
 +//!
 +//! Uses the declarations and calls that removing a parameter finds. Unlike that, it changes all of
@@ -8722,10 +8805,15 @@ index 0000000..cad1578
 +    let passed = |w: &Wanted| w.old.is_some_and(|i| !given[i].is_empty());
 +    let mut out = Vec::new();
 +    let mut by_name = false;
++    // Where the arguments that stay were, in their new order.
++    let mut order: Vec<usize> = Vec::new();
 +    for (n, w) in wanted.iter().enumerate() {
 +        let later = wanted[n + 1..].iter().any(|l| l.old.is_some_and(|i| given[i].iter().any(|a| a.name.is_none())));
 +        let own: Vec<(String, bool)> = match w.old {
-+            Some(i) => given[i].iter().map(|a| (text(a), a.name.is_some())).collect(),
++            Some(i) => {
++                order.extend(given[i].iter().map(|a| a.span.0));
++                given[i].iter().map(|a| (text(a), a.name.is_some())).collect()
++            }
 +            None => match &w.value {
 +                // Its default does, unless something positional follows.
 +                Some(v) if later && !by_name || halves(&w.text).1.is_none() => vec![(v.clone(), false)],
@@ -8750,7 +8838,47 @@ index 0000000..cad1578
 +            }
 +        }
 +    }
-+    Ok(out)
++    // PHP computes them in the order they are written, whatever they are for.
++    let mut kept: Vec<&Arg> = args.iter().filter(|a| order.contains(&a.span.0)).collect();
++    kept.sort_by_key(|a| a.span.0);
++    let at = |a: &Arg| order.iter().position(|&o| o == a.span.0);
++    let swapped = kept.iter().enumerate().any(|(n, a)| {
++        kept[n + 1..].iter().any(|b| at(b) < at(a) && order_matters(a, b, &text(a), &text(b)))
++    });
++    if !swapped {
++        return Ok(out);
++    }
++    let passes_new = wanted.iter().any(|w| w.old.is_none() && halves(&w.text).1.is_none());
++    if !named || rest.is_some() || passes_new {
++        return Err("computes its arguments in an order that this would change; put one in a variable first".into());
++    }
++    // `go(b: x(), a: y())` keeps it.
++    Ok(kept
++        .iter()
++        .map(|a| {
++            let old = given.iter().position(|g| g.iter().any(|g| g.span == a.span));
++            match wanted.iter().find(|w| w.old == old) {
++                Some(w) if a.name.is_none() => format!("{}: {}", w.name, text(a)),
++                _ => text(a),
++            }
++        })
++        .collect())
++}
++
++/// Whether computing `a` and `b` the other way round may give something else.
++fn order_matters(a: &Arg, b: &Arg, a_text: &str, b_text: &str) -> bool {
++    let (does, read) = match (a.has_side_effects, b.has_side_effects) {
++        (true, true) => return true,
++        (true, false) => (a_text, b_text),
++        (false, true) => (b_text, a_text),
++        (false, false) => return false,
++    };
++    if matches!(read.trim_start().get(..2), Some("fn")) || read.trim_start().starts_with("function") {
++        return false;
++    }
++    // Any call may change a property or an element, only what is written here a variable.
++    let writes = does.contains('=') || does.contains("++") || does.contains("--");
++    read.contains("->") || read.contains("::$") || read.contains("$") && (read.contains('[') || writes)
 +}
 +
 +/// Replaces the items of a list, one per line where they were.
@@ -8810,6 +8938,16 @@ index 0000000..cad1578
 +        assert_eq!(calls("go(1, c: 5);", "$a, $c"), "go(1, c: 5);");
 +        assert_eq!(calls("go(1, 4, 5);", "$a, $c"), "go(1, 5);");
 +        assert_eq!(calls("go(\n    1,\n    4,\n);", "$a"), "go(\n    1,\n);");
++    }
++
++    #[test]
++    fn arguments_are_computed_in_the_order_they_were() {
++        assert_eq!(calls("go(x(), y());", "$b = 2, $a = 1, $c"), "go(a: x(), b: y());");
++        assert_eq!(calls("go(x(), $this->y);", "$b = 2, $a = 1, $c"), "go(a: x(), b: $this->y);");
++        assert_eq!(calls("go($i++, $i);", "$b = 2, $a = 1, $c"), "go(a: $i++, b: $i);");
++        assert_eq!(calls("go(x(), $y);", "$b = 2, $a = 1, $c"), "go($y, x());");
++        assert_eq!(calls("go(x(), 5, y());", "$a, $c, $b"), "go(x(), y(), 5);");
++        assert_eq!(calls("go(b: x(), a: y());", "$b = 2, $a = 1, $c"), "go(b: x(), a: y());");
 +    }
 +
 +    #[test]
@@ -10231,6 +10369,20 @@ index c8b9399..f182dbf 100644
          let line_idx = position.line as usize;
          let mut result = String::with_capacity(content.len() + 2);
  
+diff --git a/src/completion/source/comment_position.rs b/src/completion/source/comment_position.rs
+index 25f425b..4407c7d 100644
+--- a/src/completion/source/comment_position.rs
++++ b/src/completion/source/comment_position.rs
+@@ -36,7 +36,9 @@ pub(crate) fn is_offset_inside_docblock(content: &str, byte_offset: usize) -> bo
+     // A `*/` between the `/**` and the cursor means the docblock is
+     // already closed, so the cursor is not inside it.
+     let after_open = &before_cursor[open_pos + 3..];
++    // A string can hold a `/**`, as in `'src/**'`.
+     !after_open.contains("*/")
++        && lexical_state_at(content.as_bytes(), byte_offset.min(content.len())).state == Lexical::Docblock
+ }
+ 
+ /// Returns `true` if the given position is inside a `//` line comment or
 diff --git a/src/completion/variable/completion.rs b/src/completion/variable/completion.rs
 index 731c801..2da4eb3 100644
 --- a/src/completion/variable/completion.rs
@@ -10287,6 +10439,61 @@ index b1b4770..f922da5 100644
              return None;
          }
  
+diff --git a/src/definition/implementation.rs b/src/definition/implementation.rs
+index 2f75cd0..ceef3ec 100644
+--- a/src/definition/implementation.rs
++++ b/src/definition/implementation.rs
+@@ -329,7 +329,16 @@ impl Backend {
+             current_class.kind,
+             ClassLikeKind::Interface | ClassLikeKind::Trait
+         ) || current_class.is_abstract
++            || self.serves_semadex()
+         {
++            // A private method is overridden by nothing.
++            if self.serves_semadex()
++                && current_class.kind != ClassLikeKind::Trait
++                && (current_class.get_method_ci(member_name))
++                    .is_some_and(|m| m.visibility == crate::types::Visibility::Private)
++            {
++                return None;
++            }
+             return self.resolve_interface_member_implementations(
+                 uri,
+                 content,
+@@ -522,7 +531,8 @@ impl Backend {
+         let mut all_locations = Vec::new();
+ 
+         for candidate in &candidates {
+-            if candidate.kind != ClassLikeKind::Interface && !candidate.is_abstract {
++            let is_concrete = candidate.kind != ClassLikeKind::Interface && !candidate.is_abstract;
++            if is_concrete && !self.serves_semadex() {
+                 continue;
+             }
+ 
+@@ -553,13 +563,22 @@ impl Backend {
+                 &resolved_class_loader,
+                 false,
+             );
+-            let providers = member_implementation_providers(
++            let mut providers = member_implementation_providers(
+                 &target_fqn,
+                 member_name,
+                 member_kind,
+                 &descendants,
+                 &resolved_class_loader,
+             );
++            if is_concrete {
++                // What it inherits itself is what the call names already.
++                let above: Vec<Atom> =
++                    crate::inheritance::ancestry::supertypes(candidate, &resolved_class_loader)
++                        .iter()
++                        .map(|(_, supertype)| supertype.fqn())
++                        .collect();
++                providers.retain(|provider| !above.contains(&provider.fqn()));
++            }
+             all_locations.extend(self.member_implementation_locations(
+                 uri,
+                 content,
 diff --git a/src/definition/member/mod.rs b/src/definition/member/mod.rs
 index e8e827b..771ce57 100644
 --- a/src/definition/member/mod.rs
@@ -10520,10 +10727,21 @@ index 4bbb319..a5b12cb 100644
      }
  }
 diff --git a/src/diagnostics/collect.rs b/src/diagnostics/collect.rs
-index 369e276..d322308 100644
+index 369e276..dc70e58 100644
 --- a/src/diagnostics/collect.rs
 +++ b/src/diagnostics/collect.rs
-@@ -185,18 +185,11 @@ static SLOW_COLLECTORS: &[SlowCollector] = &[
+@@ -107,6 +107,10 @@ static SLOW_COLLECTORS: &[SlowCollector] = &[
+         "invalid_string_conversion",
+         Backend::collect_string_conversion_diagnostics_with_context,
+     ),
++    always(
++        "invalid_operation",
++        Backend::collect_operation_diagnostics_with_context,
++    ),
+     always(
+         "type_mismatch_return",
+         Backend::collect_return_type_diagnostics_with_context,
+@@ -185,18 +189,11 @@ static SLOW_COLLECTORS: &[SlowCollector] = &[
          "enums",
          Backend::collect_enum_error_diagnostics_with_context,
      ),
@@ -10543,12 +10761,14 @@ index 369e276..d322308 100644
      always(
          "invalid_phpunit_data_provider",
          Backend::collect_data_provider_diagnostics_with_context,
-@@ -657,6 +650,11 @@ impl Backend {
+@@ -657,6 +654,13 @@ impl Backend {
                  Framework::Laravel => is_laravel,
                  Framework::StringKeys => has_string_keys,
              };
 +            // That pass is for the mismatches alone.
-+            if crate::semadex::native_types_only() && !collector.name.starts_with("type_mismatch_")
++            if crate::semadex::native_types_only()
++                && collector.name != "unknown_member"
++                && !crate::semadex::depends_on_types(collector.name)
 +            {
 +                continue;
 +            }
@@ -10790,6 +11010,18 @@ index a824dae..7feb07c 100644
          | ClassRefContext::Dql => None,
      }
  }
+diff --git a/src/diagnostics/mod.rs b/src/diagnostics/mod.rs
+index 1f1790d..2effb0d 100644
+--- a/src/diagnostics/mod.rs
++++ b/src/diagnostics/mod.rs
+@@ -308,6 +308,7 @@ mod return_type_errors;
+ pub(crate) use return_type_errors::return_expression_line;
+ mod stale;
+ pub(crate) mod state;
++mod operations;
+ mod string_conversions;
+ pub(crate) mod string_keys;
+ mod subject_cache;
 diff --git a/src/diagnostics/newer_builtins.rs b/src/diagnostics/newer_builtins.rs
 index 17029d4..1495ba8 100644
 --- a/src/diagnostics/newer_builtins.rs
@@ -10818,6 +11050,710 @@ index 17029d4..1495ba8 100644
      )
  }
  
+diff --git a/src/diagnostics/operations.rs b/src/diagnostics/operations.rs
+new file mode 100644
+index 0000000..4598b8b
+--- /dev/null
++++ b/src/diagnostics/operations.rs
+@@ -0,0 +1,698 @@
++//! Diagnostics for an operation on a value that PHP can't do it with, such
++//! as an object used as an array, `clone 5` or `$text[] = 'x'`.
++//!
++//! PHP throws an `Error` there.  An operand is reported only when no value
++//! it can hold is fine, except `null`, which then makes it a warning, as
++//! does a class that a subclass could give what is missing.
++
++use std::collections::HashSet;
++
++use mago_span::{HasSpan, Span};
++use mago_syntax::cst::cst::*;
++use mago_syntax::walker::Walker;
++use tower_lsp_server::gen_lsp_types::*;
++
++use super::helpers::{FileDiagnosticContext, make_diagnostic};
++use crate::Backend;
++use crate::class_lookup::{Fqn, ResolvedClassLoader, is_subtype_of};
++use crate::parser::{with_parse_cache, with_parsed_program};
++use crate::php_type::{LiteralValue, PhpType, TypeKind};
++use crate::type_engine::variable::iterable_elements::resolve_expression_type;
++use crate::types::{ClassInfo, ClassLikeKind, PhpVersion};
++use crate::virtual_members::{ResolvedClassCache, resolve_class_fully_cached};
++
++pub(crate) const INVALID_OPERATION_CODE: &str = "invalid_operation";
++pub(crate) const POSSIBLY_NULL_CODE: &str = "possibly_null";
++
++/// What is done with an operand.
++#[derive(Clone, Copy)]
++enum Operation<'ast, 'arena> {
++    /// `$a[0]`, and whether it stands where PHP says nothing.
++    Read { quiet: bool },
++    /// `$a[0] = 1`
++    Write,
++    /// `$a[] = 1`
++    Append,
++    /// `$a['x']`, with a key that a string can't have.
++    Named { quiet: bool },
++    /// `$a['x']`, for the key, with the array it is for.
++    Key(Option<&'ast Expression<'arena>>),
++    /// `unset($a[0])`
++    Unset,
++    /// `$a()`
++    Call,
++    Clone,
++    Throw,
++    /// `$a + $b`, with the other operand.
++    Math(&'static str, Option<&'ast Expression<'arena>>),
++    BitNot,
++    /// `++` or `--`
++    Step(&'static str),
++    Foreach,
++    YieldFrom,
++    Spread,
++    /// `new $a`
++    New,
++    /// `$a . 'x'`
++    Text,
++    /// `$a->b()`
++    Method,
++}
++
++type Operand<'ast, 'arena> = (&'ast Expression<'arena>, Operation<'ast, 'arena>);
++
++#[derive(Default)]
++struct Found<'ast, 'arena> {
++    operands: Vec<Operand<'ast, 'arena>>,
++    /// The array accesses that `isset`, `empty`, `??` or `@` look into.
++    quiet: Vec<Span>,
++    /// The array accesses that aren't read.
++    not_read: HashSet<u32>,
++}
++
++/// What one of the values an operand can hold makes of it.
++enum Verdict {
++    /// It works, or nobody knows.
++    Fine,
++    /// PHP throws an error, with this said about it. A subclass may be fine if not `sure`.
++    Fails { why: String, sure: bool },
++    /// PHP goes on, with a warning.
++    Warns(String),
++}
++
++struct Finding {
++    span: Span,
++    severity: DiagnosticSeverity,
++    code: &'static str,
++    message: String,
++}
++
++struct Judge<'a> {
++    backend: &'a Backend,
++    loader: &'a ResolvedClassLoader<'a>,
++    cache: &'a ResolvedClassCache,
++    version: PhpVersion,
++}
++
++impl Backend {
++    pub(crate) fn collect_operation_diagnostics_with_context(
++        &self,
++        ctx: &FileDiagnosticContext,
++        uri: &str,
++        content: &str,
++        out: &mut Vec<Diagnostic>,
++    ) {
++        let _parse_guard = with_parse_cache(content);
++        let loaders = self.file_loaders(&ctx.file);
++        let findings: Vec<Finding> =
++            with_parsed_program(content, "operation_diagnostics", |program, _| {
++                let mut found = Found::default();
++                for stmt in program.statements.iter() {
++                    OperandCollector.walk_statement(stmt, &mut found);
++                }
++                let judge = Judge {
++                    backend: self,
++                    loader: loaders.resolved_class_loader(),
++                    cache: &self.resolved_class_cache,
++                    version: self.php_version(),
++                };
++                let mut findings: Vec<Finding> = Vec::new();
++                for (operand, operation) in found.operands {
++                    let span = operand.span();
++                    if !super::incremental::reports_site(span.start.offset) {
++                        continue;
++                    }
++                    let var_ctx = loaders.var_ctx_at(content, span.start.offset);
++                    let type_of = |e: &Expression<'_>| resolve_expression_type(e, &var_ctx);
++                    let Some(ty) = type_of(operand) else { continue };
++                    if let Some(mut f) = judge.finding(&ty, operation, &type_of) {
++                        f.span = span;
++                        // A warning about one value of a function is told once.
++                        let text = |s: Span| &content[s.start.offset as usize..s.end.offset as usize];
++                        let is_known = |known: &Finding| {
++                            let (from, to) = (known.span.end.offset as usize, span.start.offset as usize);
++                            known.message == f.message
++                                && from <= to
++                                && text(known.span) == text(span)
++                                && !content[from..to].contains("function ")
++                        };
++                        if f.severity == DiagnosticSeverity::Warning && findings.iter().rev().take(20).any(is_known) {
++                            continue;
++                        }
++                        findings.push(f);
++                    }
++                }
++                findings
++            });
++        for f in findings {
++            if let Some(range) = self.offset_range_to_lsp_range(
++                uri,
++                content,
++                f.span.start.offset as usize,
++                f.span.end.offset as usize,
++            ) {
++                out.push(make_diagnostic(range, f.severity, f.code, f.message));
++            }
++        }
++    }
++}
++
++/// Whether `e` ends a chain of few calls or operators.  Each part of a chain is
++/// judged by what comes before it, which a generated one of thousands can't have
++/// read for every part.
++fn is_short(e: &Expression<'_>) -> bool {
++    let mut e = e;
++    for _ in 0..40 {
++        e = match e {
++            Expression::Binary(binary) => binary.lhs,
++            Expression::ArrayAccess(access) => access.array,
++            Expression::Access(Access::Property(access)) => access.object,
++            Expression::Access(Access::NullSafeProperty(access)) => access.object,
++            Expression::Call(Call::Method(call)) => call.object,
++            Expression::Call(Call::NullSafeMethod(call)) => call.object,
++            Expression::Parenthesized(inner) => inner.expression,
++            _ => return true,
++        };
++    }
++    false
++}
++
++/// `?T` as `T|null`.
++fn unfolded(ty: &PhpType) -> PhpType {
++    match ty.kind() {
++        TypeKind::Nullable(inner) => PhpType::union(vec![inner.clone(), PhpType::null()]),
++        _ => ty.clone(),
++    }
++}
++
++impl Judge<'_> {
++    fn finding(
++        &self,
++        ty: &PhpType,
++        operation: Operation<'_, '_>,
++        type_of: &dyn Fn(&Expression<'_>) -> Option<PhpType>,
++    ) -> Option<Finding> {
++        let ty = &unfolded(ty);
++        // What the other operand is matters for arrays only.
++        let mut operation = operation;
++        match &mut operation {
++            Operation::Math("+", other) => {
++                let other_is_no_array = other
++                    .and_then(|e| type_of(e))
++                    .is_some_and(|t| unfolded(&t).union_members().iter().all(|m| is_scalar(m) || m.is_null()));
++                if !other_is_no_array && ty.union_members().iter().any(|m| is_array(m)) {
++                    return None;
++                }
++            }
++            // An object can take any key.
++            Operation::Key(Some(array)) => {
++                if !type_of(array).is_some_and(|t| t.union_members().iter().all(|m| is_array(m))) {
++                    return None;
++                }
++            }
++            _ => {}
++        }
++        let (mut fails, mut warns, mut null) = (Vec::<String>::new(), Vec::new(), false);
++        let mut sure = true;
++        for member in ty.union_members() {
++            if member.is_null() {
++                null = true;
++                continue;
++            }
++            if member.is_void() || member.is_never() {
++                return None;
++            }
++            match self.verdict(member, operation) {
++                Verdict::Fine if matches!(operation, Operation::Method) => continue,
++                Verdict::Fine => return None,
++                Verdict::Fails { why, sure: s } => {
++                    sure &= s;
++                    if !fails.contains(&why) {
++                        fails.push(why);
++                    }
++                }
++                Verdict::Warns(why) => {
++                    if !warns.contains(&why) {
++                        warns.push(why);
++                    }
++                }
++            }
++        }
++        let finding = |severity, code, message| Finding {
++            span: Span::dummy(0, 0),
++            severity,
++            code,
++            message,
++        };
++        if null && matches!(operation, Operation::Method) {
++            // Without another value something else tells it.
++            let members = ty.union_members();
++            let objects = members.iter().any(|m| !m.is_null())
++                && members.iter().all(|m| m.is_null() || m.is_object_like() && !m.is_mixed());
++            return (objects && !ty.is_benevolent()).then(|| {
++                finding(
++                    DiagnosticSeverity::Warning,
++                    POSSIBLY_NULL_CODE,
++                    "This may be null, and calling a method on null is an error".to_string(),
++                )
++            });
++        }
++        if null && fails.is_empty() && warns.is_empty() {
++            let Verdict::Fails { why, .. } = self.null(operation) else { return None };
++            return Some(finding(DiagnosticSeverity::Error, INVALID_OPERATION_CODE, why));
++        }
++        let certain = sure
++            && warns.is_empty()
++            && (!null || matches!(self.null(operation), Verdict::Fails { .. }));
++        let severity = if certain { DiagnosticSeverity::Error } else { DiagnosticSeverity::Warning };
++        let message = fails.into_iter().chain(warns).next()?;
++        Some(finding(severity, INVALID_OPERATION_CODE, message))
++    }
++
++    fn null(&self, operation: Operation<'_, '_>) -> Verdict {
++        let why = match operation {
++            Operation::Call => "null cannot be called",
++            Operation::Clone => "null cannot be cloned, only an object can",
++            Operation::Throw => "null cannot be thrown, only an object can",
++            Operation::YieldFrom => "`yield from` takes an array or a Traversable, not null",
++            Operation::Spread => "`...` takes an array or a Traversable, not null",
++            Operation::New => "null is no class name",
++            Operation::BitNot => "`~` cannot be used on null",
++            _ => return Verdict::Fine,
++        };
++        Verdict::Fails { why: why.to_string(), sure: true }
++    }
++
++    /// `why` as an error since PHP 8, and as a warning before.
++    fn since_8(&self, why: String) -> Verdict {
++        if self.version >= PhpVersion::new(8, 0) {
++            Verdict::Fails { why, sure: true }
++        } else {
++            Verdict::Warns(why)
++        }
++    }
++
++    fn verdict(&self, ty: &PhpType, operation: Operation<'_, '_>) -> Verdict {
++        let fails = |why: String| Verdict::Fails { why, sure: true };
++        if is_array(ty) {
++            return match operation {
++                Operation::Clone => fails("An array cannot be cloned, only an object can".into()),
++                Operation::Throw => fails("An array cannot be thrown, only an object can".into()),
++                Operation::Math("+" | "-" | "*" | "/" | "**", _) => fails(format!("An array cannot be used with `{}`", symbol(operation))),
++                Operation::Math(op, _) => self.since_8(format!("An array cannot be used with `{op}`")),
++                Operation::Step(op) => self.since_8(format!("An array cannot be used with `{op}`")),
++                Operation::BitNot => fails("`~` cannot be used on an array".into()),
++                Operation::New => fails("An array is no class name".into()),
++                Operation::Key(_) => self.since_8("An array cannot be the key of an array".into()),
++                Operation::Text => Verdict::Warns("An array becomes the text \"Array\" here".into()),
++                _ => Verdict::Fine,
++            };
++        }
++        if is_scalar(ty) {
++            return self.scalar(ty, operation);
++        }
++        if let TypeKind::Intersection(parts) = ty.kind() {
++            let mut all = None;
++            for part in parts.iter() {
++                match self.object(part, operation) {
++                    Verdict::Fine => return Verdict::Fine,
++                    v => all = Some(v),
++                }
++            }
++            return match all {
++                Some(Verdict::Fails { why, .. }) => Verdict::Fails { why, sure: false },
++                _ => Verdict::Fine,
++            };
++        }
++        self.object(ty, operation)
++    }
++
++    fn scalar(&self, ty: &PhpType, operation: Operation<'_, '_>) -> Verdict {
++        let fails = |why: String| Verdict::Fails { why, sure: true };
++        let text = ty.is_string_subtype() || ty.is_string_literal() || matches!(ty.kind(), TypeKind::ClassString(_) | TypeKind::InterfaceString(_));
++        let literal = match ty.kind() {
++            TypeKind::Literal(l) => match &**l {
++                LiteralValue::String(s) => Some(unquoted(s)),
++                _ => None,
++            },
++            _ => None,
++        };
++        let name = || ty.to_string();
++        match operation {
++            Operation::Clone => fails(format!("`{}` cannot be cloned, only an object can", name())),
++            Operation::Throw => fails(format!("`{}` cannot be thrown, only an object can", name())),
++            Operation::YieldFrom => fails(format!("`yield from` takes an array or a Traversable, not `{}`", name())),
++            Operation::Spread => fails(format!("`...` takes an array or a Traversable, not `{}`", name())),
++            Operation::Foreach => Verdict::Warns(format!("`foreach` takes an array or an object, not `{}`", name())),
++            Operation::BitNot if ty.is_bool() || ty.is_true() || ty.is_false() => fails("`~` cannot be used on a bool".into()),
++            Operation::Append if text => fails("`[]` cannot add to a string".into()),
++            Operation::Unset if text => fails("A part of a string cannot be unset".into()),
++            // PHP makes an array of it.
++            Operation::Write | Operation::Append | Operation::Unset if ty.is_false() || ty.is_bool() || text => Verdict::Fine,
++            Operation::Write | Operation::Append => self.since_8(format!("`{}` cannot be used as an array", name())),
++            Operation::Unset if self.version >= PhpVersion::new(8, 0) => fails(format!("`{}` cannot be used as an array", name())),
++            Operation::Named { quiet: false } if text => self.since_8("A string has no element with a name, only with a number".into()),
++            Operation::Read { quiet: false } if !text => Verdict::Warns(format!("`{}` has no elements, this gives null", name())),
++            Operation::Call | Operation::New if text => Verdict::Fine,
++            Operation::Call => fails(format!("`{}` cannot be called", name())),
++            Operation::New => fails(format!("`{}` is no class name", name())),
++            // Two strings can be combined bit by bit.
++            Operation::Math(op, _) if !matches!(op, "&" | "|" | "^") && literal.as_deref().is_some_and(|s| !starts_with_a_number(s)) => {
++                self.since_8(format!("Text that is no number cannot be used with `{op}`"))
++            }
++            _ => Verdict::Fine,
++        }
++    }
++
++    fn object(&self, ty: &PhpType, operation: Operation<'_, '_>) -> Verdict {
++        if matches!(operation, Operation::Foreach | Operation::Clone | Operation::New | Operation::Text | Operation::Method | Operation::Named { .. }) {
++            return Verdict::Fine;
++        }
++        if !matches!(ty.kind(), TypeKind::Named(_) | TypeKind::StaticType(..) | TypeKind::ThisType(..) | TypeKind::Generic(_)) {
++            return Verdict::Fine;
++        }
++        let Some(class) = ty.base_name().and_then(|n| (self.loader)(Fqn::new(n))) else { return Verdict::Fine };
++        let Some(own) = self.own(&class) else { return Verdict::Fine };
++        let name = class.fqn();
++        let name = name.trim_start_matches('\\');
++        let is_interface = class.kind == ClassLikeKind::Interface;
++        // Nothing can be below it that has what it lacks.
++        let last = class.is_final || class.kind == ClassLikeKind::Enum || ty.is_exact_class();
++        let may_be_below = is_interface || class.is_abstract || ty.is_late_static_bound() && !last;
++        let is = |of: &str| is_subtype_of(&class, of, self.loader);
++        let lacks = |why: String| Verdict::Fails { why, sure: last };
++        match operation {
++            Operation::Throw if is("Throwable") => Verdict::Fine,
++            // Only an exception can be Throwable.
++            Operation::Throw if !is_interface => Verdict::Fails { why: format!("{name} is not Throwable"), sure: true },
++            Operation::Math(op, _) if own && !is_interface => self.since_8(format!("{name} cannot be used with `{op}`")),
++            Operation::Step(op) if own && !is_interface => self.since_8(format!("{name} cannot be used with `{op}`")),
++            Operation::BitNot if own && !is_interface => Verdict::Fails { why: format!("`~` cannot be used on {name}"), sure: true },
++            Operation::Key(_) if !is_interface => self.since_8(format!("{name} cannot be the key of an array")),
++            _ if may_be_below => Verdict::Fine,
++            Operation::Read { .. } | Operation::Write | Operation::Append | Operation::Unset if own && !is("ArrayAccess") => {
++                lacks(format!("{name} cannot be used as an array, it does not implement ArrayAccess"))
++            }
++            Operation::YieldFrom if !is("Traversable") => lacks(format!("`yield from` takes an array or a Traversable, not {name}")),
++            Operation::Spread if !is("Traversable") => lacks(format!("`...` takes an array or a Traversable, not {name}")),
++            Operation::Call if name.eq_ignore_ascii_case("Closure") => Verdict::Fine,
++            Operation::Call if resolve_class_fully_cached(&class, self.loader, self.cache).get_method("__invoke").is_none() => {
++                lacks(format!("{name} cannot be called, it has no __invoke()"))
++            }
++            _ => Verdict::Fine,
++        }
++    }
++
++    /// Whether everything a class is made of is known, `None` if not. `false` if it comes from
++    /// PHP or an extension, whose objects can do more than their methods tell.
++    fn own(&self, class: &ClassInfo) -> Option<bool> {
++        const PLAIN: [&str; 7] = ["stdClass", "DateTime", "DateTimeImmutable", "DateInterval", "Closure", "Exception", "Error"];
++        let mut own = true;
++        let mut seen = HashSet::new();
++        let mut above: Vec<String> = vec![class.fqn().to_string()];
++        while let Some(name) = above.pop() {
++            let name = name.trim_start_matches('\\').to_string();
++            if !seen.insert(name.to_ascii_lowercase()) || seen.len() > 200 {
++                continue;
++            }
++            let c = (self.loader)(Fqn::new(&name))?;
++            if c.kind != ClassLikeKind::Interface
++                && self.backend.stub_index.read().contains_key(name.as_str())
++                && !PLAIN.iter().any(|p| p.eq_ignore_ascii_case(&name))
++                && !name.ends_with("Exception")
++                && !name.ends_with("Error")
++            {
++                own = false;
++            }
++            above.extend(c.parent_class.iter().map(|p| p.to_string()));
++            above.extend(c.interfaces.iter().map(|p| p.to_string()));
++            above.extend(c.used_traits.iter().map(|p| p.to_string()));
++        }
++        Some(own)
++    }
++}
++
++fn symbol(operation: Operation<'_, '_>) -> &'static str {
++    match operation {
++        Operation::Math(op, _) | Operation::Step(op) => op,
++        _ => "",
++    }
++}
++
++fn is_array(ty: &PhpType) -> bool {
++    ty.is_bare_array()
++        || ty.is_array_shape()
++        || matches!(ty.kind(), TypeKind::Array(_))
++        || matches!(ty.kind(), TypeKind::Generic(g) if ["array", "list", "non-empty-array", "non-empty-list"].contains(&g.name.as_str()))
++        || ["list", "non-empty-array", "non-empty-list"].iter().any(|n| ty.is_named(n))
++}
++
++fn is_scalar(ty: &PhpType) -> bool {
++    ty.is_int_subtype()
++        || ty.is_float_subtype()
++        || ty.is_string_subtype()
++        || ty.is_bool()
++        || ty.is_true()
++        || ty.is_false()
++        || matches!(ty.kind(), TypeKind::Literal(_) | TypeKind::IntRange(..) | TypeKind::ClassString(_))
++}
++
++fn unquoted(raw: &str) -> String {
++    let inner = ['\'', '"'].iter().find_map(|q| raw.strip_prefix(*q)?.strip_suffix(*q));
++    inner.unwrap_or(raw).to_string()
++}
++
++/// What PHP takes for a number, with a warning if there is more after it.
++fn starts_with_a_number(text: &str) -> bool {
++    let t = text.trim_start_matches([' ', '\t', '\n', '\r', '\u{b}', '\u{c}']);
++    let t = t.strip_prefix(['+', '-']).unwrap_or(t);
++    t.strip_prefix('.').unwrap_or(t).starts_with(|c: char| c.is_ascii_digit()) || text.contains('\\')
++}
++
++struct OperandCollector;
++
++impl<'ast, 'arena> Walker<'ast, 'arena, Found<'ast, 'arena>> for OperandCollector {
++    crate::ast_walk::iterative_binary_walk!(Found<'ast, 'arena>);
++
++    fn walk_in_binary(&self, b: &'ast Binary<'arena>, f: &mut Found<'ast, 'arena>) {
++        use BinaryOperator::*;
++        let op = match b.operator {
++            Addition(_) => "+",
++            Subtraction(_) => "-",
++            Multiplication(_) => "*",
++            Division(_) => "/",
++            Modulo(_) => "%",
++            Exponentiation(_) => "**",
++            BitwiseAnd(_) => "&",
++            BitwiseOr(_) => "|",
++            BitwiseXor(_) => "^",
++            LeftShift(_) => "<<",
++            RightShift(_) => ">>",
++            StringConcat(_) => {
++                f.text(b.lhs);
++                f.text(b.rhs);
++                return;
++            }
++            NullCoalesce(_) => {
++                f.quiet.push(b.lhs.span());
++                return;
++            }
++            _ => return,
++        };
++        f.math(op, b.lhs, b.rhs);
++    }
++
++    fn walk_in_assignment(&self, a: &'ast Assignment<'arena>, f: &mut Found<'ast, 'arena>) {
++        use AssignmentOperator::*;
++        f.written(a.lhs);
++        let op = match a.operator {
++            Assign(_) => {
++                if matches!(a.lhs, Expression::Array(_) | Expression::List(_) | Expression::LegacyArray(_)) {
++                    f.push(a.rhs, Operation::Read { quiet: true });
++                }
++                return;
++            }
++            Addition(_) => "+",
++            Subtraction(_) => "-",
++            Multiplication(_) => "*",
++            Division(_) => "/",
++            Modulo(_) => "%",
++            Exponentiation(_) => "**",
++            BitwiseAnd(_) => "&",
++            BitwiseOr(_) => "|",
++            BitwiseXor(_) => "^",
++            LeftShift(_) => "<<",
++            RightShift(_) => ">>",
++            Concat(_) => {
++                f.text(a.lhs);
++                f.text(a.rhs);
++                return;
++            }
++            Coalesce(_) => {
++                f.quiet.push(a.lhs.span());
++                return;
++            }
++        };
++        f.math(op, a.lhs, a.rhs);
++    }
++
++    fn walk_in_unary_prefix(&self, u: &'ast UnaryPrefix<'arena>, f: &mut Found<'ast, 'arena>) {
++        let operation = match u.operator {
++            UnaryPrefixOperator::ErrorControl(_) => {
++                f.quiet.push(u.operand.span());
++                return;
++            }
++            UnaryPrefixOperator::BitwiseNot(_) => Operation::BitNot,
++            UnaryPrefixOperator::PreIncrement(_) => Operation::Step("++"),
++            UnaryPrefixOperator::PreDecrement(_) => Operation::Step("--"),
++            UnaryPrefixOperator::Plus(_) => Operation::Math("+", None),
++            UnaryPrefixOperator::Negation(_) => Operation::Math("-", None),
++            _ => return,
++        };
++        f.push(u.operand, operation);
++    }
++
++    fn walk_in_unary_postfix(&self, u: &'ast UnaryPostfix<'arena>, f: &mut Found<'ast, 'arena>) {
++        let op = match u.operator {
++            UnaryPostfixOperator::PostIncrement(_) => "++",
++            UnaryPostfixOperator::PostDecrement(_) => "--",
++        };
++        f.push(u.operand, Operation::Step(op));
++    }
++
++    fn walk_in_array_access(&self, a: &'ast ArrayAccess<'arena>, f: &mut Found<'ast, 'arena>) {
++        let span = a.span();
++        f.key(a.index, Some(a.array));
++        let quiet = f.quiet.iter().any(|q| q.start.offset <= span.start.offset && span.end.offset <= q.end.offset);
++        if let Expression::Literal(Literal::String(s)) = a.index
++            && !starts_with_a_number(&unquoted(&crate::atom::bytes_to_str(s.raw)))
++        {
++            f.push(a.array, Operation::Named { quiet });
++        }
++        if !f.not_read.contains(&span.end.offset) {
++            f.push(a.array, Operation::Read { quiet });
++        }
++    }
++
++    fn walk_in_key_value_array_element(&self, e: &'ast KeyValueArrayElement<'arena>, f: &mut Found<'ast, 'arena>) {
++        f.key(e.key, None);
++    }
++
++    fn walk_in_variadic_array_element(&self, e: &'ast VariadicArrayElement<'arena>, f: &mut Found<'ast, 'arena>) {
++        f.push(e.value, Operation::Spread);
++    }
++
++    fn walk_in_positional_argument(&self, a: &'ast PositionalArgument<'arena>, f: &mut Found<'ast, 'arena>) {
++        if a.ellipsis.is_some() {
++            f.push(a.value, Operation::Spread);
++        }
++    }
++
++    fn walk_in_isset_construct(&self, i: &'ast IssetConstruct<'arena>, f: &mut Found<'ast, 'arena>) {
++        f.quiet.push(i.span());
++    }
++
++    fn walk_in_empty_construct(&self, i: &'ast EmptyConstruct<'arena>, f: &mut Found<'ast, 'arena>) {
++        f.quiet.push(i.span());
++    }
++
++    fn walk_in_unset(&self, u: &'ast Unset<'arena>, f: &mut Found<'ast, 'arena>) {
++        for value in u.values.iter() {
++            if let Expression::ArrayAccess(a) = value {
++                f.not_read.insert(a.span().end.offset);
++                f.push(a.array, Operation::Unset);
++                // What is around it isn't made if it isn't there.
++                f.quiet.push(a.span());
++            }
++        }
++    }
++
++    fn walk_in_function_call(&self, c: &'ast FunctionCall<'arena>, f: &mut Found<'ast, 'arena>) {
++        if !matches!(c.function, Expression::Identifier(_)) {
++            f.push(c.function, Operation::Call);
++        }
++    }
++
++    fn walk_in_method_call(&self, c: &'ast MethodCall<'arena>, f: &mut Found<'ast, 'arena>) {
++        f.push(c.object, Operation::Method);
++    }
++
++    fn walk_in_clone(&self, c: &'ast Clone<'arena>, f: &mut Found<'ast, 'arena>) {
++        f.push(c.object, Operation::Clone);
++    }
++
++    fn walk_in_throw(&self, t: &'ast Throw<'arena>, f: &mut Found<'ast, 'arena>) {
++        f.push(t.exception, Operation::Throw);
++    }
++
++    fn walk_in_yield_from(&self, y: &'ast YieldFrom<'arena>, f: &mut Found<'ast, 'arena>) {
++        f.push(y.iterator, Operation::YieldFrom);
++    }
++
++    fn walk_in_foreach(&self, l: &'ast Foreach<'arena>, f: &mut Found<'ast, 'arena>) {
++        f.push(l.expression, Operation::Foreach);
++    }
++
++    fn walk_in_instantiation(&self, n: &'ast Instantiation<'arena>, f: &mut Found<'ast, 'arena>) {
++        if !matches!(n.class, Expression::Identifier(_) | Expression::Static(_) | Expression::Self_(_) | Expression::Parent(_)) {
++            f.push(n.class, Operation::New);
++        }
++    }
++
++    fn walk_in_string_part(&self, part: &'ast StringPart<'arena>, f: &mut Found<'ast, 'arena>) {
++        match part {
++            StringPart::Expression(e) => f.text(e),
++            StringPart::BracedExpression(b) => f.text(b.expression),
++            StringPart::Literal(_) => {}
++        }
++    }
++}
++
++impl<'ast, 'arena> Found<'ast, 'arena> {
++    fn push(&mut self, e: &'ast Expression<'arena>, operation: Operation<'ast, 'arena>) {
++        if is_short(e) {
++            self.operands.push((e, operation));
++        }
++    }
++
++    /// Only an array matters, and most of what is put together is text.
++    fn text(&mut self, e: &'ast Expression<'arena>) {
++        if !matches!(e, Expression::Literal(_) | Expression::Binary(_) | Expression::CompositeString(_) | Expression::MagicConstant(_)) {
++            self.push(e, Operation::Text);
++        }
++    }
++
++    fn math(&mut self, op: &'static str, lhs: &'ast Expression<'arena>, rhs: &'ast Expression<'arena>) {
++        let number = |e: &Expression<'_>| matches!(e, Expression::Literal(Literal::Integer(_) | Literal::Float(_)));
++        for (e, other) in [(lhs, rhs), (rhs, lhs)] {
++            if !number(e) {
++                self.push(e, Operation::Math(op, Some(other)));
++            }
++        }
++    }
++
++    fn key(&mut self, key: &'ast Expression<'arena>, array: Option<&'ast Expression<'arena>>) {
++        if !matches!(key, Expression::Literal(_) | Expression::CompositeString(_) | Expression::ConstantAccess(_)) {
++            self.push(key, Operation::Key(array));
++        }
++    }
++
++    /// The left side of an assignment.
++    fn written(&mut self, target: &'ast Expression<'arena>) {
++        let mut target = target;
++        loop {
++            match target {
++                Expression::ArrayAccess(a) => {
++                    self.not_read.insert(a.span().end.offset);
++                    self.push(a.array, Operation::Write);
++                    target = a.array;
++                }
++                Expression::ArrayAppend(a) => {
++                    self.push(a.array, Operation::Append);
++                    target = a.array;
++                }
++                _ => return,
++            }
++        }
++    }
++}
 diff --git a/src/diagnostics/pull.rs b/src/diagnostics/pull.rs
 index d79d2c6..ca96534 100644
 --- a/src/diagnostics/pull.rs
@@ -11949,7 +12885,7 @@ index db0778a..28c7259 100644
      if existing_param.description.is_none() && ancestor_param.description.is_some() {
          existing_param.description = ancestor_param.description.clone();
 diff --git a/src/inheritance/member_types.rs b/src/inheritance/member_types.rs
-index d89c882..a294119 100644
+index d89c882..a826c24 100644
 --- a/src/inheritance/member_types.rs
 +++ b/src/inheritance/member_types.rs
 @@ -104,7 +104,7 @@ pub(crate) fn resolve_property_type_hint(
@@ -11969,19 +12905,25 @@ index d89c882..a294119 100644
  ) -> Option<PhpType> {
      if let Some(p) = read_declaration(merged, prop_name) {
          if p.is_write_only {
-@@ -159,6 +160,11 @@ fn property_type_hint_in(
+@@ -159,6 +160,17 @@ fn property_type_hint_in(
      // Try the original class first — it may already carry generic
      // substitutions (e.g. from `apply_generic_args`) so `__get`'s
      // return type is already concrete.
-+    // An ancestor that isn't there may declare the property, and then
-+    // `__get` isn't asked.
-+    if !crate::inheritance::ancestors_load(class, class_loader) {
++    // `__get` isn't asked for a property that is declared, with a type or
++    // without, and an ancestor that isn't there may declare it.
++    let is_declared = |owner: &ClassInfo| {
++        read_declaration(owner, prop_name).is_some_and(|found| !found.is_virtual && !found.is_static)
++    };
++    if is_declared(class)
++        || is_declared(merged)
++        || !crate::inheritance::ancestors_load(class, class_loader)
++    {
 +        return None;
 +    }
      if let Some(ty) = resolve_magic_get_return_type(class, prop_name) {
          return Some(ty);
      }
-@@ -225,7 +231,7 @@ pub(crate) fn resolve_property_read_type(
+@@ -225,7 +237,7 @@ pub(crate) fn resolve_property_read_type(
          return resolve_magic_get_return_type(class, prop_name)
              .or_else(|| resolve_magic_get_return_type(&merged, prop_name));
      }
@@ -14231,8 +15173,36 @@ index 0000000..04a452b
 +    );
 +    assert!(told.functions["f"].expected_returns.as_ref().unwrap().is_flags);
 +}
+diff --git a/src/reference_index/mod.rs b/src/reference_index/mod.rs
+index 4592fd4..5b29546 100644
+--- a/src/reference_index/mod.rs
++++ b/src/reference_index/mod.rs
+@@ -367,6 +367,23 @@ impl Backend {
+         Some(total)
+     }
+ 
++    /// How the project writes `member` where it differs from it in case only.
++    pub(crate) fn other_spellings_of_member(&self, member: &str) -> Vec<String> {
++        let mut found: Vec<String> = self
++            .reference_index
++            .read()
++            .by_key
++            .keys()
++            .filter_map(|key| match key {
++                ReferenceIndexKey::Member { name, .. } if name != member && name.eq_ignore_ascii_case(member) => Some(name.clone()),
++                _ => None,
++            })
++            .collect();
++        found.sort_unstable();
++        found.dedup();
++        found
++    }
++
+     /// Narrow `uris` to the files that reference one of `keys`.
+     ///
+     /// A file the index does not track at all is kept: the index skips
 diff --git a/src/references/dispatch.rs b/src/references/dispatch.rs
-index 3ec58f2..cdb41e9 100644
+index 3ec58f2..bb4ca13 100644
 --- a/src/references/dispatch.rs
 +++ b/src/references/dispatch.rs
 @@ -11,7 +11,7 @@ use tower_lsp_server::gen_lsp_types::{Location, Position};
@@ -14406,6 +15376,266 @@ index 3ec58f2..cdb41e9 100644
              }
              SymbolKind::ServiceArgument {
                  name,
+@@ -599,6 +682,19 @@ impl Backend {
+                     hierarchy.as_ref(),
+                     declaration_scope.flatten().as_ref(),
+                 );
++                // `use T { run as start; }`: `start()` runs it, under a name that stays.
++                if mode == ReferenceSearchMode::References && *is_method && hierarchy.is_some() {
++                    for alias in self.aliases_of_method(name) {
++                        locations.extend(self.find_member_references(
++                            &alias,
++                            *is_static,
++                            kind,
++                            false,
++                            hierarchy.as_ref(),
++                            None,
++                        ));
++                    }
++                }
+                 if let Some(magic) = self.eloquent_magic_member_at(uri, span_start, name) {
+                     locations.extend(
+                         self.eloquent_magic_references_batch(&[&magic], None)
+diff --git a/src/references/labels.rs b/src/references/labels.rs
+index f086006..50b1179 100644
+--- a/src/references/labels.rs
++++ b/src/references/labels.rs
+@@ -40,9 +40,13 @@ impl Backend {
+         declaration_uri: &str,
+         declaration_token: (u32, u32),
+     ) -> Vec<Location> {
++        let aliases = self.aliases_of_method(function);
+         self.scan_label_candidates(
+             name,
+-            |call_expression| callee_may_be(call_expression, function),
++            |call_expression| {
++                callee_may_be(call_expression, function)
++                    || aliases.iter().any(|alias| callee_may_be(call_expression, alias))
++            },
+             move |declaration| {
+                 declaration.name_token == Some(declaration_token)
+                     && &*declaration.uri == declaration_uri
+@@ -50,6 +54,24 @@ impl Backend {
+         )
+     }
+ 
++    /// The names that classes give the method `name` of a trait: `use T { name as other; }`.
++    pub(crate) fn aliases_of_method(&self, name: &str) -> Vec<String> {
++        let mut found: Vec<String> = Vec::new();
++        for class in self.symbols.fqn_class_index.read().values() {
++            for alias in &class.trait_aliases {
++                if let Some(other) = &alias.alias
++                    && alias.method_name.eq_ignore_ascii_case(name)
++                    && !other.eq_ignore_ascii_case(name)
++                    && !found.iter().any(|known| known.eq_ignore_ascii_case(other))
++                {
++                    found.push(other.to_string());
++                }
++            }
++        }
++        found.sort_unstable();
++        found
++    }
++
+     /// Push the labels in `file` that bind a promoted property of the searched
+     /// member.
+     ///
+diff --git a/src/references/member_scope.rs b/src/references/member_scope.rs
+index 002c425..faabbaf 100644
+--- a/src/references/member_scope.rs
++++ b/src/references/member_scope.rs
+@@ -62,6 +62,10 @@ struct MemberScopeInner {
+     /// The traits that declare the member privately, which only the classes
+     /// using them carry on.
+     private_traits: Option<PrivateTraits>,
++    /// What the declaring classes extend and implement and has the member as
++    /// well. A call on one of them can run the member searched for, unless it
++    /// names the class (`parent::run()`).
++    above: HashSet<String>,
+     /// What the upward walk has already settled, so a receiver that recurs
+     /// across the thousands of files a search scans is walked once.
+     walked: parking_lot::RwLock<HashMap<String, bool>>,
+@@ -181,6 +185,7 @@ impl MemberScope {
+             indexed: fqns,
+             roots: HashSet::new(),
+             private_traits: None,
++            above: HashSet::new(),
+             walked: parking_lot::RwLock::new(HashMap::new()),
+         }))
+     }
+@@ -192,6 +197,7 @@ impl MemberScope {
+             indexed,
+             roots,
+             private_traits: None,
++            above: HashSet::new(),
+             walked: parking_lot::RwLock::new(HashMap::new()),
+         }))
+     }
+@@ -225,6 +231,28 @@ impl MemberScope {
+     }
+ }
+ 
++impl MemberScope {
++    /// Whether the access at `span_index` on a receiver resolved to `fqn`
++    /// can reach the searched member.
++    pub(crate) fn is_reached(
++        &self,
++        backend: &Backend,
++        fqn: &str,
++        symbol_map: &SymbolMap,
++        span_index: usize,
++    ) -> bool {
++        self.contains(backend, fqn)
++            || (self.0.above.contains(strip_fqn_prefix(fqn))
++                && match &symbol_map.spans[span_index].kind {
++                    SymbolKind::MemberAccess { is_static: true, .. } => {
++                        super::receivers::settled_receiver_text(symbol_map, span_index)
++                            .is_none_or(|text| text.eq_ignore_ascii_case("static"))
++                    }
++                    _ => true,
++                })
++    }
++}
++
+ /// What [`Backend::method_rename_contract_conflict`] found the rename
+ /// would break.
+ pub(crate) struct ContractConflict {
+@@ -976,6 +1004,11 @@ impl Backend {
+         if !roots.is_empty() {
+             self.extend_laravel_member_roots(&mut roots);
+         }
++        let above = if include_declaring_interfaces && !is_constructor_name(member_name) {
++            self.above_overriding(&roots, member_name, is_static, kind, &class_loader)
++        } else {
++            HashSet::new()
++        };
+         let mut indexed = self.descendants_closure(roots.iter().cloned());
+         indexed.extend(private_classes);
+         let private_traits = (!private_traits.is_empty()).then(|| PrivateTraits {
+@@ -994,10 +1027,45 @@ impl Backend {
+             indexed,
+             roots,
+             private_traits,
++            above,
+             walked: parking_lot::RwLock::new(HashMap::new()),
+         })))
+     }
+ 
++    /// The classes and interfaces above `declaring`, or above what uses a
++    /// trait of them, that have the member too.
++    fn above_overriding(
++        &self,
++        declaring: &HashSet<String>,
++        member_name: &str,
++        is_static: bool,
++        kind: MemberRefKind,
++        class_loader: &ResolvedClassLoader<'_>,
++    ) -> HashSet<String> {
++        let mut above = HashSet::new();
++        for fqn in declaring {
++            let is_trait = class_loader(Fqn::new(fqn)).is_some_and(|c| c.kind == ClassLikeKind::Trait);
++            let starts = if is_trait {
++                self.descendants_closure(std::iter::once(fqn.clone()))
++            } else {
++                HashSet::from([fqn.clone()])
++            };
++            for start in starts {
++                self.collect_ancestors(&start, class_loader, &mut above);
++            }
++        }
++        above.retain(|fqn| {
++            let mut lineage = HashSet::from([fqn.clone()]);
++            self.collect_ancestors(fqn, class_loader, &mut lineage);
++            lineage.iter().any(|c| {
++                !declaring.contains(c)
++                    && self.defines_member(c, member_name, is_static, class_loader)
++                    && !self.keeps_member_private(c, member_name, kind)
++            })
++        });
++        above
++    }
++
+     fn collect_declaring_member_interfaces(
+         &self,
+         fqn: &str,
+diff --git a/src/references/members.rs b/src/references/members.rs
+index da41210..4c43fbd 100644
+--- a/src/references/members.rs
++++ b/src/references/members.rs
+@@ -289,7 +289,7 @@ impl Backend {
+                                 continue;
+                             };
+                             if query.kind.admits_access(span)
+-                                && subject_fqns.iter().any(|fqn| hierarchy.contains(self, fqn))
++                                && subject_fqns.iter().any(|fqn| hierarchy.is_reached(self, fqn, symbol_map, span_index))
+                             {
+                                 matches.push((
+                                     query_index,
+@@ -362,7 +362,7 @@ impl Backend {
+                             continue;
+                         }
+                         if let Some(hierarchy) = &query.hierarchy {
+-                            if !subject_fqns.iter().any(|fqn| hierarchy.contains(self, fqn)) {
++                            if !subject_fqns.iter().any(|fqn| hierarchy.is_reached(self, fqn, symbol_map, span_index)) {
+                                 continue;
+                             }
+                         } else if query.is_static != *is_static {
+@@ -458,6 +458,46 @@ impl Backend {
+         include_declaration: bool,
+         hierarchy: Option<&MemberScope>,
+         declaration_scope: Option<&MemberScope>,
++    ) -> Vec<Location> {
++        let mut found = self.find_spelled_member_references(
++            target_member,
++            target_is_static,
++            target_kind,
++            include_declaration,
++            hierarchy,
++            declaration_scope,
++        );
++        // PHP takes a method's name in any case.  Only a search that knows
++        // the classes can tell another spelling from another method.
++        if target_kind == MemberRefKind::Method && hierarchy.is_some() {
++            let spellings = self.other_spellings_of_member(target_member);
++            for spelling in &spellings {
++                found.extend(self.find_spelled_member_references(
++                    spelling,
++                    target_is_static,
++                    target_kind,
++                    include_declaration,
++                    hierarchy,
++                    declaration_scope,
++                ));
++            }
++            if !spellings.is_empty() {
++                super::sort_locations_for_references(&mut found);
++            }
++        }
++        found
++    }
++
++    /// [`find_member_references`](Self::find_member_references) for the
++    /// name as it is written.
++    fn find_spelled_member_references(
++        &self,
++        target_member: &str,
++        target_is_static: bool,
++        target_kind: MemberRefKind,
++        include_declaration: bool,
++        hierarchy: Option<&MemberScope>,
++        declaration_scope: Option<&MemberScope>,
+     ) -> Vec<Location> {
+         let candidate_keys = member_candidate_keys(target_member, target_is_static, hierarchy);
+         let member = crate::atom::atom(target_member);
+@@ -679,7 +719,7 @@ impl Backend {
+             let Some((range, targets)) = resolved.resolved_access(span_index) else {
+                 continue;
+             };
+-            if targets.iter().any(|fqn| hierarchy.contains(self, fqn))
++            if targets.iter().any(|fqn| hierarchy.is_reached(self, fqn, symbol_map, span_index))
+                 && let Some(uri) = file.url()
+             {
+                 locations.push(Location { uri, range });
 diff --git a/src/references/mod.rs b/src/references/mod.rs
 index 9550f46..bd219c5 100644
 --- a/src/references/mod.rs
@@ -14469,6 +15699,54 @@ index 9550f46..bd219c5 100644
          let snapshot_entry = |(uri, state): (&String, &Arc<crate::file_state::FileState>)| {
              let map = state.symbol_map.as_ref()?;
              (!crate::stubs::is_stub_uri(uri) && !self.is_library_uri_under(uri, &vendor_prefixes))
+diff --git a/src/references/receivers.rs b/src/references/receivers.rs
+index 8417522..78c7e6b 100644
+--- a/src/references/receivers.rs
++++ b/src/references/receivers.rs
+@@ -292,7 +292,7 @@ impl Backend {
+             {
+                 for &span_index in symbol_map.member_access_indices(member) {
+                     if let Some((_, targets)) = recorded.resolved_access(span_index)
+-                        && targets.iter().any(|fqn| hierarchy.contains(self, fqn))
++                        && targets.iter().any(|fqn| hierarchy.is_reached(self, fqn, symbol_map, span_index))
+                     {
+                         return false;
+                     }
+@@ -330,7 +330,7 @@ impl Backend {
+                     span.start,
+                     "",
+                 );
+-                if subject_fqns.iter().any(|fqn| hierarchy.contains(self, fqn)) {
++                if subject_fqns.iter().any(|fqn| hierarchy.is_reached(self, fqn, symbol_map, span_index)) {
+                     return false;
+                 }
+             }
+@@ -441,19 +441,14 @@ impl Backend {
+         let _resolver_guard = crate::type_engine::call_resolution::activate_type_engine_caches();
+ 
+         // Build variable scopes once, then resolve every access while those
+-        // snapshots are hot.  A file whose accesses all have a `$this` or
+-        // static receiver never needs them, which is most of the
+-        // scope-building cost of a workspace scan.
++        // snapshots are hot.  A file whose accesses all have a settled
++        // receiver never needs them.  `$this->prop` does: what a check or an
++        // assignment before the access says about it is in the snapshots.
+         let _scope_guard =
+             crate::type_engine::variable::forward_walk::with_diagnostic_scope_cache();
+-        let needs_variable_scopes = access_indices.iter().any(|&span_index| {
+-            let SymbolKind::MemberAccess { subject_text, .. } = &symbol_map.spans[span_index].kind
+-            else {
+-                return false;
+-            };
+-            let subject = subject_text.as_str(source).trim_start();
+-            subject.starts_with('$') && !subject.starts_with("$this")
+-        });
++        let needs_variable_scopes = access_indices
++            .iter()
++            .any(|&span_index| settled_receiver_text(symbol_map, span_index).is_none());
+         if needs_variable_scopes {
+             let class_loaders = self.resolved_class_loaders(&file_ctx);
+             let class_loaders = class_loaders.as_dyn_resolved();
 diff --git a/src/references/uses.rs b/src/references/uses.rs
 new file mode 100644
 index 0000000..18f8e7e
@@ -16641,10 +17919,10 @@ index e26014a..05c9476 100644
      /// the range.  Writing one of these mutates the aliased value, which
 diff --git a/src/semadex.rs b/src/semadex.rs
 new file mode 100644
-index 0000000..621ffe4
+index 0000000..33de8bd
 --- /dev/null
 +++ b/src/semadex.rs
-@@ -0,0 +1,488 @@
+@@ -0,0 +1,493 @@
 +//! What semadex needs beyond the language server protocol.
 +
 +use std::cell::Cell;
@@ -16662,6 +17940,12 @@ index 0000000..621ffe4
 +
 +pub(crate) fn native_types_only() -> bool {
 +    NATIVE_TYPES_ONLY.get()
++}
++
++/// Whether a finding is only certain if the types that PHP itself reads give it too.
++pub(crate) fn depends_on_types(code: &str) -> bool {
++    code.starts_with("type_mismatch_")
++        || ["invalid_operation", "possibly_null", "invalid_string_conversion", "scalar_member_access"].contains(&code)
 +}
 +
 +/// One file's findings.
@@ -17087,8 +18371,7 @@ index 0000000..621ffe4
 +        found: &[Diagnostic],
 +        matters: &dyn Fn(&Diagnostic) -> bool,
 +    ) -> Vec<Diagnostic> {
-+        let mismatch =
-+            |d: &Diagnostic| matches!(&d.code, Some(Code::String(c)) if c.starts_with("type_mismatch_"));
++        let mismatch = |d: &Diagnostic| matches!(&d.code, Some(Code::String(c)) if depends_on_types(c));
 +        let at: Vec<u32> = found
 +            .iter()
 +            .filter(|d| mismatch(d) && matters(d))
@@ -17250,6 +18533,19 @@ index 89de9aa..b1f85bc 100644
  /// Shorten a [`PhpType`] directly, without round-tripping through a string.
  fn shorten_php_type_direct(
      ty: &PhpType,
+diff --git a/src/stub_patches/classes.rs b/src/stub_patches/classes.rs
+index 8173417..3c50e32 100644
+--- a/src/stub_patches/classes.rs
++++ b/src/stub_patches/classes.rs
+@@ -41,6 +41,8 @@ pub fn apply_class_stub_patches(class: &mut ClassInfo) {
+         "RecursiveRegexIterator" => {
+             patch_recursive_wrapper(class, "RegexIterator", "RecursiveIterator");
+         }
++        // No fiber is named where it is suspended, so what it is resumed with isn't known.
++        "Fiber" => patch_method_return_type(class, "suspend", PhpType::mixed()),
+         "SimpleXMLElement" => patch_simple_xml_element(class),
+         "ReflectionClass" => patch_reflection_class(class),
+         "ReflectionObject" => patch_reflection_object(class),
 diff --git a/src/stub_patches/functions.rs b/src/stub_patches/functions.rs
 index e44b5db..ec5034c 100644
 --- a/src/stub_patches/functions.rs
@@ -17521,10 +18817,46 @@ index f72f0db..53c66d9 100644
  /// `spans`, sorted by start, keeping each only where no other span reaches
  /// into the strings it was read from.
 diff --git a/src/symbol_map/extraction/subject_text.rs b/src/symbol_map/extraction/subject_text.rs
-index c7277f5..762fcff 100644
+index c7277f5..ae70036 100644
 --- a/src/symbol_map/extraction/subject_text.rs
 +++ b/src/symbol_map/extraction/subject_text.rs
-@@ -694,6 +694,14 @@ fn lower_spine_base<'a>(expr: &'a Expression<'a>) -> Option<SubjectExpr> {
+@@ -647,27 +647,18 @@ fn lower_spine_base<'a>(expr: &'a Expression<'a>) -> Option<SubjectExpr> {
+             })
+         }
+ 
+-        // Ternary `$a ? $b : $c` and short ternary `$a ?: $b`.
+-        // For short ternary (`then` is None), the condition is the
+-        // preferred branch; for full ternary, use the `then` branch.
+-        // Either way we pick one branch so the type engine has
+-        // something to resolve rather than an empty string.
++        // `$a ? $b : $c`, `$a ?: $b`, `$a ?? $b` and `match` give one of
++        // several values.
+         Expression::Conditional(cond) => {
+-            let preferred = cond.then.unwrap_or(cond.condition);
+-            match expr_to_subject_expr(preferred) {
+-                Some(se) if !se.to_subject_text().is_empty() => Some(se),
+-                // Fall back to the else branch.
+-                _ => expr_to_subject_expr(cond.r#else),
+-            }
++            either_of([cond.then.unwrap_or(cond.condition), cond.r#else])
+         }
+-
+-        // Null coalesce `$a ?? $b` — LHS is the preferred non-null value.
+         Expression::Binary(binary) if binary.operator.is_null_coalesce() => {
+-            match expr_to_subject_expr(binary.lhs) {
+-                Some(se) if !se.to_subject_text().is_empty() => Some(se),
+-                _ => expr_to_subject_expr(binary.rhs),
+-            }
++            either_of([binary.lhs, binary.rhs])
+         }
++        Expression::Match(choice) => either_of(choice.arms.iter().map(|arm| match arm {
++            MatchArm::Expression(arm) => arm.expression,
++            MatchArm::Default(arm) => arm.expression,
++        })),
+ 
+         Expression::ArrayAccess(access) => {
+             let base = expr_to_subject_expr(access.array)?;
+@@ -694,6 +685,14 @@ fn lower_spine_base<'a>(expr: &'a Expression<'a>) -> Option<SubjectExpr> {
                          .unwrap_or_else(|| bytes_to_str(i.raw).to_string());
                      BracketSegment::IntKey(n)
                  }
@@ -17539,6 +18871,48 @@ index c7277f5..762fcff 100644
                  other => crate::type_engine::type_ops::condition_facts::array_index_key(other)
                      .filter(|index| index.contains('$'))
                      .map_or(BracketSegment::ElementAccess, BracketSegment::ComputedIndex),
+@@ -708,6 +707,41 @@ fn lower_spine_base<'a>(expr: &'a Expression<'a>) -> Option<SubjectExpr> {
+     }
+ }
+ 
++/// The subject that is one of `values`.  A value without a subject of its own
++/// (`null`, a `throw`, a number) is left out.
++fn either_of<'e, 'a: 'e>(
++    values: impl IntoIterator<Item = &'e Expression<'a>>,
++) -> Option<SubjectExpr> {
++    let mut found: Vec<(SubjectExpr, String)> = Vec::new();
++    for value in values {
++        let Some(subject) = expr_to_subject_expr(value) else {
++            continue;
++        };
++        // One inside another is the same choice.
++        let parts = match subject {
++            SubjectExpr::Either(ref parts) => parts
++                .iter()
++                .map(|part| (SubjectExpr::parse(part), part.clone()))
++                .collect(),
++            subject => {
++                let text = subject.to_subject_text();
++                vec![(subject, text)]
++            }
++        };
++        for (part, text) in parts {
++            if !text.is_empty() && !found.iter().any(|(_, known)| *known == text) {
++                found.push((part, text));
++            }
++        }
++    }
++    if found.len() > 1 {
++        return Some(SubjectExpr::Either(
++            found.into_iter().map(|(_, text)| text).collect(),
++        ));
++    }
++    found.pop().map(|(subject, _)| subject)
++}
++
+ /// The call a partial application `pa` makes when it is invoked, given the
+ /// arguments the wrapped call receives as `args_text`.
+ fn lower_invoked_callable(pa: &PartialApplication<'_>, args_text: String) -> Option<SubjectExpr> {
 diff --git a/src/symbol_map/span.rs b/src/symbol_map/span.rs
 index 83043d3..406b7ca 100644
 --- a/src/symbol_map/span.rs
@@ -17938,6 +19312,76 @@ index 01adbed..49c5eb3 100644
  pub(crate) use named_arguments::NamedArgumentDeclaration;
  pub(crate) use out_param::{
      OutParamCall, OutParamCallee, effective_out_type, resolve_out_type_for_call,
+diff --git a/src/type_engine/call_resolution/named_arguments.rs b/src/type_engine/call_resolution/named_arguments.rs
+index 88deeca..ce1d820 100644
+--- a/src/type_engine/call_resolution/named_arguments.rs
++++ b/src/type_engine/call_resolution/named_arguments.rs
+@@ -309,7 +309,16 @@ impl Backend {
+         name: &Atom,
+         native_type: Option<Atom>,
+     ) -> Option<NamedArgumentDeclaration> {
+-        let owner = self.find_or_load_class(class)?;
++        let mut owner = self.find_or_load_class(class)?;
++        let mut function = atom(function);
++        // `use T { run as start; }`: `start()` is declared by `T::run()`.
++        for _ in 0..8 {
++            let Some(declared) = self.behind_trait_alias(&owner, &function) else {
++                break;
++            };
++            (owner, function) = declared;
++        }
++        let function = function.as_str();
+         let class_loader = |name: Fqn<'_>| self.find_or_load_class(&name);
+         let declaring = crate::hover::find_declaring_class(
+             &owner,
+@@ -352,6 +361,47 @@ impl Backend {
+         Some(self.parameter_declaration(uri, name_offset, name, Some(declaring_fqn)))
+     }
+ 
++    /// The trait and its method that `owner`, or a class above it, only has
++    /// under the name `function`.
++    fn behind_trait_alias(
++        &self,
++        owner: &Arc<crate::types::ClassInfo>,
++        function: &str,
++    ) -> Option<(Arc<crate::types::ClassInfo>, Atom)> {
++        let mut class = Arc::clone(owner);
++        for _ in 0..32 {
++            if class.get_method_ci(function).is_some() {
++                return None;
++            }
++            for alias in &class.trait_aliases {
++                let is_it = alias
++                    .alias
++                    .as_ref()
++                    .is_some_and(|name| name.eq_ignore_ascii_case(function));
++                if !is_it || alias.method_name.eq_ignore_ascii_case(function) {
++                    continue;
++                }
++                let from = alias.trait_name.iter().chain(&class.used_traits);
++                for name in from {
++                    if let Some(used) = self.find_or_load_class(name)
++                        && used.fqn() != class.fqn()
++                        && crate::virtual_members::resolve_class_fully_cached(
++                                &used,
++                                &|name: Fqn<'_>| self.find_or_load_class(&name),
++                                &self.resolved_class_cache,
++                            )
++                            .get_method_ci(&alias.method_name)
++                            .is_some()
++                    {
++                        return Some((used, atom(&alias.method_name)));
++                    }
++                }
++            }
++            class = self.find_or_load_class(class.parent_class.as_ref()?)?;
++        }
++        None
++    }
++
+     /// The label's view of a parameter declared at `name_offset` in the file
+     /// `uri`, by the function-like whose name token sits there.
+     ///
 diff --git a/src/type_engine/call_resolution/out_param.rs b/src/type_engine/call_resolution/out_param.rs
 index 04bac22..f3f30fd 100644
 --- a/src/type_engine/call_resolution/out_param.rs
@@ -18320,6 +19764,57 @@ index 96e0a90..9cbb653 100644
          _form_request_rules: crate::laravel::with_rules_memo(scope),
      }
  }
+diff --git a/src/type_engine/call_resolution/template_binding.rs b/src/type_engine/call_resolution/template_binding.rs
+index 4cf85d6..44d3246 100644
+--- a/src/type_engine/call_resolution/template_binding.rs
++++ b/src/type_engine/call_resolution/template_binding.rs
+@@ -144,6 +144,7 @@ pub(crate) fn bind_template_args(
+     let (written, omitted): (Vec<&(Atom, Atom)>, Vec<_>) =
+         ordered.into_iter().partition(is_written);
+     let mut variadic_tail: Option<Vec<&str>> = None;
++    let mut given_by_unknown_callables: Vec<String> = Vec::new();
+     let spreads = crate::call_args::text_arg_spreads(arg_texts);
+     // A default was written in the callee's file, so the call site's imports
+     // and namespace must not resolve the names in it.
+@@ -245,8 +246,11 @@ pub(crate) fn bind_template_args(
+             // them in order and stop at the first that resolves; a non-union
+             // hint yields a single mode, which is the path every other
+             // parameter takes.
++            let mut is_bound = false;
++            let mut returns_it = false;
+             for mode in candidate_binding_modes(tpl_name, param_hint) {
+-                if apply_binding_mode(
++                returns_it |= matches!(mode, TemplateBindingMode::CallableReturnType);
++                is_bound = apply_binding_mode(
+                     &mut subs,
+                     &mode,
+                     tpl_name,
+@@ -255,10 +259,24 @@ pub(crate) fn bind_template_args(
+                     callee.template_bindings,
+                     walker_types,
+                     ctx,
+-                ) {
++                );
++                if is_bound {
+                     break;
+                 }
+             }
++            if returns_it && !is_bound && slot.is_some() {
++                given_by_unknown_callables.push(tpl_name.to_string());
++            }
++        }
++    }
++
++    // `array_reduce($a, $callback, 0)` gives whatever the callback gives, so
++    // a value that only starts it says little.
++    for tpl_name in given_by_unknown_callables {
++        if let Some(known) = subs.get_mut(&tpl_name)
++            && known.union_members().into_iter().all(|m| m.is_null() || m.is_scalar() || m.is_array_like())
++        {
++            *known = PhpType::mixed();
+         }
+     }
+ 
 diff --git a/src/type_engine/mod.rs b/src/type_engine/mod.rs
 index 39441a2..8de5d75 100644
 --- a/src/type_engine/mod.rs
@@ -18695,6 +20190,49 @@ index f9e1448..989977d 100644
  /// Package a segment-walked array access type as `ResolvedType`s.
  ///
  /// The walk in [`crate::completion::source::helpers::try_chained_array_access_with_candidates`]
+diff --git a/src/type_engine/resolver/chain_keys.rs b/src/type_engine/resolver/chain_keys.rs
+index 8bcc9d6..6d2f930 100644
+--- a/src/type_engine/resolver/chain_keys.rs
++++ b/src/type_engine/resolver/chain_keys.rs
+@@ -58,6 +58,7 @@ impl LinkFacts {
+         // A bare name before `->` is a global constant, which a check
+         // narrows; before `::` it is a class.
+         let narrowable = is_narrowable_call(base)
++            || base.is_static_property()
+             || (access == AccessKind::Arrow && matches!(base, SubjectExpr::ClassName(_)));
+         LinkFacts {
+             reaches_base: true,
+@@ -117,8 +118,8 @@ impl LinkCaching {
+         let shared = match node {
+             SubjectExpr::CallExpr { .. } => !narrowable,
+             SubjectExpr::MethodCall { .. }
+-            | SubjectExpr::StaticMethodCall { .. }
+-            | SubjectExpr::StaticAccess { .. } => true,
++            | SubjectExpr::StaticMethodCall { .. } => true,
++            SubjectExpr::StaticAccess { .. } => !node.is_static_property(),
+             // PropertyChain is only shared when its base does NOT root in
+             // a variable — e.g. `$this->method()->prop` (rooted in a call).
+             SubjectExpr::PropertyChain { .. } => !below_path_rooted,
+@@ -128,7 +129,9 @@ impl LinkCaching {
+             LinkCaching::Shared
+         } else if matches!(
+             node,
+-            SubjectExpr::CallExpr { .. } | SubjectExpr::PropertyChain { .. }
++            SubjectExpr::CallExpr { .. }
++                | SubjectExpr::PropertyChain { .. }
++                | SubjectExpr::StaticAccess { .. }
+         ) {
+             LinkCaching::Positional
+         } else {
+@@ -532,7 +535,7 @@ fn base_roots_in_variable(expr: &SubjectExpr) -> bool {
+             | SubjectExpr::ClassName(_) => return true,
+             SubjectExpr::NewExpr { class_name } => return class_name.starts_with('$'),
+             SubjectExpr::PropertyChain { base, .. } | SubjectExpr::ArrayAccess { base, .. } => base,
+-            _ => return false,
++            _ => return node.is_static_property(),
+         };
+     }
+ }
 diff --git a/src/type_engine/resolver/context.rs b/src/type_engine/resolver/context.rs
 index 0089eea..2eb52c6 100644
 --- a/src/type_engine/resolver/context.rs
@@ -18758,7 +20296,7 @@ index 0089eea..2eb52c6 100644
      }
  
 diff --git a/src/type_engine/resolver/mod.rs b/src/type_engine/resolver/mod.rs
-index bacf6a0..7e74197 100644
+index bacf6a0..fc991b4 100644
 --- a/src/type_engine/resolver/mod.rs
 +++ b/src/type_engine/resolver/mod.rs
 @@ -296,6 +296,13 @@ fn resolve_target_classes_expr_inner(
@@ -18775,7 +20313,32 @@ index bacf6a0..7e74197 100644
          // ── A bare class name, and `new ClassName` without trailing
          //    call parens, are the same reference written two ways ──
          SubjectExpr::ClassName(name) | SubjectExpr::NewExpr { class_name: name } => {
-@@ -737,6 +744,23 @@ fn resolve_property_chain_subject(
+@@ -318,6 +325,24 @@ fn resolve_target_classes_expr_inner(
+                 .collect()
+         }
+ 
++        // ── A ternary, `??` or `match`: what any of its values is ─
++        SubjectExpr::Either(values) => {
++            let mut found: Vec<ResolvedType> = Vec::new();
++            let mut is_complete = true;
++            for value in values {
++                let value = SubjectExpr::parse(value);
++                let types = resolve_target_classes_expr(&value, AccessKind::Arrow, ctx);
++                is_complete &= !types.is_empty();
++                ResolvedType::extend_unique(&mut found, types);
++            }
++            // What isn't known may be the object that a scalar beside it
++            // is not.
++            if !is_complete {
++                found.retain(|rt| rt.class_info.is_some());
++            }
++            found
++        }
++
+         // ── Closure literal: a `Closure` with its own signature ─
+         SubjectExpr::Closure(text) => {
+             let Some(ty) = Backend::resolve_arg_text_to_type(text, ctx) else {
+@@ -737,6 +762,23 @@ fn resolve_property_chain_subject(
                  ),
                  None => Vec::new(),
              };
@@ -18799,11 +20362,77 @@ index bacf6a0..7e74197 100644
              if resolved.is_empty() {
                  let assigned =
                      crate::type_engine::variable::forward_walk::assigned_classes_of_vague_property(
+diff --git a/src/type_engine/resolver/subject_outcome.rs b/src/type_engine/resolver/subject_outcome.rs
+index ed8838e..b2a3951 100644
+--- a/src/type_engine/resolver/subject_outcome.rs
++++ b/src/type_engine/resolver/subject_outcome.rs
+@@ -182,6 +182,12 @@ impl UnionBranches {
+     }
+ }
+ 
++/// Whether one of the values `ty` stands for can name a class: `false` of
++/// `string|false` is what the code checked, or will.
++fn may_be_a_class_name(ty: &PhpType) -> bool {
++    ty.union_members().into_iter().any(is_all_string_type)
++}
++
+ /// The intersection `ty` is, apart from `null`.
+ fn intersection_of(ty: &PhpType) -> Option<&PhpType> {
+     match ty.kind() {
+@@ -246,13 +252,18 @@ pub(crate) fn resolve_subject_outcome(
+             return SubjectOutcome::Mixed;
+         }
+ 
++        // What can be called may be a closure, which has methods.
++        if joined.union_members().iter().any(|member| member.is_callable()) {
++            return SubjectOutcome::Untyped;
++        }
++
+         // Pure scalar — member access is a runtime crash, unless this
+         // is a `::` access on a `string`-only subject (see
+         // `is_all_string_type`), which is unverifiable rather than
+         // wrong.
+         if joined.all_members_primitive_scalar() {
+             let scalar = joined.non_null_type().unwrap_or_else(|| joined.clone());
+-            if access_kind != AccessKind::DoubleColon || !is_all_string_type(&scalar) {
++            if access_kind != AccessKind::DoubleColon || !may_be_a_class_name(&scalar) {
+                 return SubjectOutcome::Scalar(scalar);
+             }
+         }
+@@ -290,6 +301,9 @@ pub(crate) fn resolve_subject_outcome(
+     } = &expr
+     {
+         if let Some(scalar) = resolve_call_scalar_return(callee, access_kind, ctx) {
++            if access_kind == AccessKind::DoubleColon && may_be_a_class_name(&scalar) {
++                return SubjectOutcome::Untyped;
++            }
+             return SubjectOutcome::Scalar(scalar);
+         }
+         // A declared `mixed` is why this resolved to no class, and saying
+@@ -346,7 +360,7 @@ pub(crate) fn resolve_subject_outcome(
+                 let parsed = PhpType::union(hints);
+                 if parsed.all_members_primitive_scalar() {
+                     let scalar = parsed.non_null_type().unwrap_or(parsed);
+-                    if access_kind != AccessKind::DoubleColon || !is_all_string_type(&scalar) {
++                    if access_kind != AccessKind::DoubleColon || !may_be_a_class_name(&scalar) {
+                         return SubjectOutcome::Scalar(scalar);
+                     }
+                     return SubjectOutcome::Untyped;
 diff --git a/src/type_engine/subject_expr.rs b/src/type_engine/subject_expr.rs
-index 3c654ec..e0a6da6 100644
+index 3c654ec..5e0cfba 100644
 --- a/src/type_engine/subject_expr.rs
 +++ b/src/type_engine/subject_expr.rs
-@@ -163,7 +163,7 @@ pub enum BracketSegment {
+@@ -113,6 +113,9 @@ pub enum SubjectExpr {
+     /// A closure or arrow-function literal used as a call target, written
+     /// the way call arguments carry one (`fn(int $x): User => new User()`).
+     Closure(String),
++    /// One of several values, `(a ?: b)`: what a ternary, `??` or `match`
++    /// gives, each written the way a subject is.
++    Either(Vec<String>),
+     /// Array index access: `base['key']` or `base[]`.
+     ArrayAccess {
+         /// The base expression being indexed.
+@@ -163,7 +166,7 @@ pub enum BracketSegment {
      /// (`array{Foo, Bar}`) as well as explicit numeric keys.
      IntKey(String),
      /// An index computed from at least one variable, e.g. `[$i]` or
@@ -18812,7 +20441,7 @@ index 3c654ec..e0a6da6 100644
      ///
      /// Carries the index in its spaceless written form.  Which entry it
      /// addresses is unknown, so it yields the same element type
-@@ -205,6 +205,14 @@ fn classify_bracket_inner(inner: &str) -> BracketSegment {
+@@ -205,6 +208,14 @@ fn classify_bracket_inner(inner: &str) -> BracketSegment {
  /// reads a nested literal key is left as a plain element access rather
  /// than risk two different reads normalising to one string.
  fn computed_index_text(inner: &str) -> Option<String> {
@@ -18827,7 +20456,118 @@ index 3c654ec..e0a6da6 100644
      if !inner.contains('$') {
          return None;
      }
-@@ -851,6 +859,8 @@ fn subject_step<'a>(
+@@ -379,6 +390,11 @@ impl SubjectExpr {
+                 SubjectExpr::ClassName(name) => out.push_str(name),
+                 SubjectExpr::FunctionCall(name) => out.push_str(name),
+                 SubjectExpr::Closure(text) => out.push_str(text),
++                SubjectExpr::Either(values) => {
++                    out.push('(');
++                    out.push_str(&values.join(EITHER));
++                    out.push(')');
++                }
+                 SubjectExpr::ArrayAccess { base, segments } => {
+                     stack.push(Step::Brackets(segments));
+                     stack.push(Step::Node(base));
+@@ -440,7 +456,8 @@ impl SubjectExpr {
+                     | SubjectExpr::Parent
+                     | SubjectExpr::Variable(_)
+                     | SubjectExpr::ClassName(_)
+-            ) {
++            ) || node.is_static_property()
++            {
+                 return true;
+             }
+             match node.scope_key_base() {
+@@ -450,6 +467,12 @@ impl SubjectExpr {
+         }
+     }
+ 
++    /// Whether this is a static property, `Foo::$bar`: what a check or an
++    /// assignment said about it holds after it, unlike for a constant.
++    pub fn is_static_property(&self) -> bool {
++        matches!(self, SubjectExpr::StaticAccess { member, .. } if member.starts_with('$'))
++    }
++
+     /// Returns `true` if this expression is one of the "current class"
+     /// keywords (`$this`, `self`, `static`).
+     pub fn is_self_like(&self) -> bool {
+@@ -520,6 +543,12 @@ impl SubjectExpr {
+                     collect_text_local_variables(text, out);
+                     break;
+                 }
++                SubjectExpr::Either(values) => {
++                    for value in values {
++                        collect_text_local_variables(value, out);
++                    }
++                    break;
++                }
+                 SubjectExpr::This
+                 | SubjectExpr::SelfKw
+                 | SubjectExpr::StaticKw
+@@ -594,6 +623,7 @@ fn detach_child(node: &mut SubjectExpr, pending: &mut Vec<SubjectExpr>) {
+         | SubjectExpr::ClassName(_)
+         | SubjectExpr::FunctionCall(_)
+         | SubjectExpr::Closure(_)
++        | SubjectExpr::Either(_)
+         | SubjectExpr::InlineArray { .. } => return,
+     };
+     if let Some(child) = Rc::get_mut(child) {
+@@ -601,6 +631,43 @@ fn detach_child(node: &mut SubjectExpr, pending: &mut Vec<SubjectExpr>) {
+     }
+ }
+ 
++/// What stands between the values of a [`SubjectExpr::Either`].
++const EITHER: &str = " ?: ";
++
++/// The values of `(a ?: b)`.
++fn either_values(text: &str) -> Option<Vec<String>> {
++    if !text.starts_with('(')
++        || !text.contains(EITHER)
++        || find_matching_forward(text, 0, b'(', b')') != Some(text.len() - 1)
++    {
++        return None;
++    }
++    let inner = &text[1..text.len() - 1];
++    let (mut depth, mut quote, mut from) = (0usize, None, 0usize);
++    let mut values = Vec::new();
++    let bytes = inner.as_bytes();
++    let mut at = 0;
++    while at < bytes.len() {
++        match (quote, bytes[at]) {
++            (Some(_), b'\\') => at += 1,
++            (Some(open), byte) if byte == open => quote = None,
++            (Some(_), _) => {}
++            (None, byte @ (b'\'' | b'"')) => quote = Some(byte),
++            (None, b'(' | b'[' | b'{') => depth += 1,
++            (None, b')' | b']' | b'}') => depth = depth.saturating_sub(1),
++            (None, b' ') if depth == 0 && inner[at..].starts_with(EITHER) => {
++                values.push(inner[from..at].trim().to_string());
++                at += EITHER.len() - 1;
++                from = at + 1;
++            }
++            _ => {}
++        }
++        at += 1;
++    }
++    values.push(inner[from..].trim().to_string());
++    (values.len() > 1).then_some(values)
++}
++
+ // ─── SubjectExpr parsing helpers ────────────────────────────────────────────
+ 
+ /// Split a DQL association path, `base.association`, at its last `.`: the
+@@ -805,6 +872,10 @@ fn subject_step<'a>(
+     leaf: &mut Option<SubjectExpr>,
+ ) -> ChainStep<'a> {
+     let subject = subject.trim();
++    if let Some(values) = either_values(subject) {
++        *leaf = Some(SubjectExpr::Either(values));
++        return ChainStep::Done;
++    }
+     if let Some(step) = subject_head_step(subject, links, leaf) {
+         return step;
+     }
+@@ -851,6 +922,8 @@ fn subject_step<'a>(
      if subject.starts_with('$')
          && subject.contains("::")
          && !subject.ends_with(')')
@@ -18835,6 +20575,17 @@ index 3c654ec..e0a6da6 100644
 +        && !subject.ends_with("::class]")
          && let Some((var_part, member)) = subject.split_once("::")
          && !member.contains("->")
+     {
+@@ -1002,6 +1075,10 @@ fn callee_step<'a>(
+     // Only strip when the opening `(` at position 0 matches the
+     // closing `)` at the end (i.e. the entire string is one
+     // parenthesized group, not something like `(foo)(bar)`).
++    if let Some(values) = either_values(call_body) {
++        *leaf = Some(SubjectExpr::Either(values));
++        return ChainStep::Done;
++    }
+     if call_body.starts_with('(')
+         && find_matching_forward(call_body, 0, b'(', b')') == Some(call_body.len() - 1)
      {
 diff --git a/src/type_engine/variable/array_shape_writes.rs b/src/type_engine/variable/array_shape_writes.rs
 index 0890c51..a72b737 100644
@@ -18947,7 +20698,7 @@ index b816e8e..82f8e6a 100644
          scope.set(YII_PARAMS, vec![ResolvedType::from_type_string(ty)]);
      }
 diff --git a/src/type_engine/variable/forward_walk/by_ref_builtins.rs b/src/type_engine/variable/forward_walk/by_ref_builtins.rs
-index 9ecd23c..296393d 100644
+index 9ecd23c..ab8ddc1 100644
 --- a/src/type_engine/variable/forward_walk/by_ref_builtins.rs
 +++ b/src/type_engine/variable/forward_walk/by_ref_builtins.rs
 @@ -321,7 +321,7 @@ pub(super) fn widen_every_local(scope: &mut ScopeState) {
@@ -18959,7 +20710,18 @@ index 9ecd23c..296393d 100644
      let names: Vec<String> = scope
          .locals
          .keys()
-@@ -658,12 +658,61 @@ pub(super) fn seed_by_ref_parameters<'b>(
+@@ -641,7 +641,9 @@ pub(super) fn seed_by_ref_parameters<'b>(
+                 seeded = true;
+             }
+         }
+-        if !seeded && !already_in_scope && param.type_hint.is_none() {
++        // A variable without a type may well be there: a parameter that has none.
++        let guesses = ctx.file.backend.is_none_or(|b| !b.serves_semadex());
++        if guesses && !seeded && !already_in_scope && param.type_hint.is_none() {
+             // Untyped pass-by-reference parameters (e.g. `&$matches`
+             // in `preg_match`, `&$result` in `parse_str`) are most
+             // commonly arrays. Seed only new variables as `array`; an
+@@ -658,12 +660,61 @@ pub(super) fn seed_by_ref_parameters<'b>(
  
      for (var_name, rewrite) in &written {
          forget_overwritten_variable(var_name, *rewrite, scope);
@@ -19021,6 +20783,84 @@ index 9ecd23c..296393d 100644
  /// What `call`, made by `expr`, binds the templates a `@param-out` of its
  /// callee may name to, and the type its `static` stands for.
  fn out_type_bindings(
+diff --git a/src/type_engine/variable/forward_walk/closure_walk.rs b/src/type_engine/variable/forward_walk/closure_walk.rs
+index 97e0cb5..dc474db 100644
+--- a/src/type_engine/variable/forward_walk/closure_walk.rs
++++ b/src/type_engine/variable/forward_walk/closure_walk.rs
+@@ -317,8 +317,34 @@ pub(crate) fn walk_closures_in_expr<'b>(
+             walk_closures_in_expr(partial_application_receiver(pa), outer_scope, ctx, None);
+             walk_closure_in_partial_call_args(&pa.get_argument_list().arguments, outer_scope, ctx);
+         }
+-        _ => {}
++        // `print`, `isset`, a string with `{$list->map(fn () => …)}` in it.
++        _ => {
++            for inner in inner_expressions(expr) {
++                walk_closures_in_expr(inner, outer_scope, ctx, None);
++            }
++        }
++    }
++}
++
++/// The expressions right below `expr`.
++pub(super) fn inner_expressions<'b>(expr: &'b Expression<'b>) -> Vec<&'b Expression<'b>> {
++    fn collect<'b>(node: Node<'b, 'b>, out: &mut Vec<&'b Expression<'b>>) {
++        node.visit_children(|child| match child {
++            Node::Expression(inner) => out.push(inner),
++            // Its members have scopes of their own.
++            Node::AnonymousClass(class) => {
++                if let Some(arguments) = &class.argument_list {
++                    collect(Node::PartialArgumentList(arguments), out);
++                }
++            }
++            _ => collect(child, out),
++        });
++    }
++    let mut out = Vec::new();
++    if !matches!(expr, Expression::Variable(_) | Expression::Literal(_) | Expression::Identifier(_) | Expression::ConstantAccess(_)) {
++        collect(Node::Expression(expr), &mut out);
+     }
++    out
+ }
+ 
+ /// Walk the closures `piped |> f(?, …)` is written with, as arguments of
+diff --git a/src/type_engine/variable/forward_walk/closures.rs b/src/type_engine/variable/forward_walk/closures.rs
+index 6f7b37c..22f6b0a 100644
+--- a/src/type_engine/variable/forward_walk/closures.rs
++++ b/src/type_engine/variable/forward_walk/closures.rs
+@@ -1274,7 +1274,17 @@ pub(crate) fn try_enter_closure_expr<'b>(
+                     _ => try_enter_closure_expr(bin.rhs, scope, ctx, None),
+                 };
+             }
+-            _ => {}
++            // `new`, `throw`, `yield`, `!`, `clone`, `print`, a string.
++            _ => {
++                let holding = super::closure_walk::inner_expressions(expr)
++                    .into_iter()
++                    .find(|inner| span_holds_cursor(inner, ctx));
++                if let Some(inner) = holding {
++                    expr = inner;
++                    inferred_params = None;
++                    continue;
++                }
++            }
+         }
+         return false;
+     }
+diff --git a/src/type_engine/variable/forward_walk/cond_narrowing/assertions.rs b/src/type_engine/variable/forward_walk/cond_narrowing/assertions.rs
+index 78284c2..1d8ca77 100644
+--- a/src/type_engine/variable/forward_walk/cond_narrowing/assertions.rs
++++ b/src/type_engine/variable/forward_walk/cond_narrowing/assertions.rs
+@@ -719,6 +719,10 @@ impl ValueKind {
+     /// whether a literal names that class is not something comparing the
+     /// two can tell.
+     fn of(ty: &PhpType) -> Option<ValueKind> {
++        // Any value, though a member may be read from it as from an object.
++        if ty.is_mixed() {
++            return None;
++        }
+         if let TypeKind::Intersection(members) = ty.kind() {
+             return members
+                 .iter()
 diff --git a/src/type_engine/variable/forward_walk/cond_narrowing/seeding.rs b/src/type_engine/variable/forward_walk/cond_narrowing/seeding.rs
 index 0528a7f..297116d 100644
 --- a/src/type_engine/variable/forward_walk/cond_narrowing/seeding.rs
@@ -19741,10 +21581,18 @@ index f8bc8c1..ef478d9 100644
 +    Some(Arc::new(left))
  }
 diff --git a/src/type_engine/variable/forward_walk/mod.rs b/src/type_engine/variable/forward_walk/mod.rs
-index 17d58d0..c0952fc 100644
+index 17d58d0..6370a6c 100644
 --- a/src/type_engine/variable/forward_walk/mod.rs
 +++ b/src/type_engine/variable/forward_walk/mod.rs
-@@ -115,7 +115,7 @@ pub(crate) use loop_control::*;
+@@ -75,6 +75,7 @@ mod includes;
+ mod loop_control;
+ mod loops;
+ mod param_seeding;
++mod possible_objects;
+ mod property_assignments;
+ mod property_writes;
+ mod reachability;
+@@ -115,7 +116,7 @@ pub(crate) use loop_control::*;
  pub(crate) use loops::*;
  pub(crate) use param_seeding::*;
  pub(crate) use property_assignments::{
@@ -19753,11 +21601,629 @@ index 17d58d0..c0952fc 100644
      property_assignments_in_progress, set_property_assignments_aside,
      with_property_assignment_memo,
  };
+diff --git a/src/type_engine/variable/forward_walk/possible_objects.rs b/src/type_engine/variable/forward_walk/possible_objects.rs
+new file mode 100644
+index 0000000..73e47ea
+--- /dev/null
++++ b/src/type_engine/variable/forward_walk/possible_objects.rs
+@@ -0,0 +1,604 @@
++//! Which variables and properties of a class can hold an object at all.
++//!
++//! Reading what a property is assigned walks each method that assigns it,
++//! for each value, and a class of ten thousand lines has hundreds of
++//! properties that only ever hold numbers and strings.  One pass over the
++//! class tells those apart: a value that is made of literals, arithmetic,
++//! built-in functions without an object in their result, and of variables
++//! and properties that hold nothing else, is no object, and needs no walk.
++//!
++//! What this can't follow (a call of the project's own code, a type that
++//! names a class, `instanceof`, `@var`) counts as an object.
++
++use std::cell::RefCell;
++use std::collections::{HashMap, HashSet};
++use std::rc::Rc;
++use std::sync::Arc;
++
++use mago_span::HasSpan;
++use mago_syntax::cst::*;
++use mago_syntax::walker::Walker;
++
++use crate::Backend;
++use crate::atom::{Atom, atom, bytes_to_str};
++use crate::class_lookup::{Fqn, ResolvedClassLoader};
++use crate::php_type::PhpType;
++use crate::types::ClassInfo;
++
++use super::property_assignments::is_never_an_object;
++
++/// A variable of the method that starts at an offset, or a property of `$this`.
++#[derive(Clone, PartialEq, Eq, Hash)]
++enum Holder {
++    Variable(u32, Atom),
++    Property(Atom),
++}
++
++/// What a value takes its objects from.
++#[derive(Default)]
++struct Source {
++    /// It can be, or hold, an object by itself.
++    is_object: bool,
++    /// It holds what these hold.
++    holders: Vec<Holder>,
++}
++
++impl Source {
++    fn object() -> Self {
++        Source {
++            is_object: true,
++            holders: Vec::new(),
++        }
++    }
++
++    fn and(mut self, other: Source) -> Self {
++        self.is_object |= other.is_object;
++        self.holders.extend(other.holders);
++        self
++    }
++}
++
++/// The variables and properties of one class that can hold an object.
++pub(super) struct PossibleObjects {
++    content: Arc<String>,
++    class: Atom,
++    inherited: Vec<Atom>,
++    can: HashSet<Holder>,
++    /// The class's own properties without a type of their own.
++    untyped: HashSet<Atom>,
++    /// Those whose type rules an object out.
++    never: HashSet<Atom>,
++}
++
++thread_local! {
++    static RECENT: RefCell<Vec<Rc<PossibleObjects>>> = const { RefCell::new(Vec::new()) };
++}
++
++impl PossibleObjects {
++    /// Read `class`, which `program`, the parse of `content`, declares.
++    pub(super) fn of(
++        backend: &Backend,
++        class: &ClassInfo,
++        program: &Program<'_>,
++        content: &Arc<String>,
++        class_loader: &ResolvedClassLoader<'_>,
++    ) -> Rc<Self> {
++        let fqn = atom(&class.fqn());
++        let inherited = inherited_methods(class, class_loader);
++        if let Some(known) = RECENT.with(|recent| {
++            recent
++                .borrow()
++                .iter()
++                .find(|known| {
++                    known.class == fqn
++                        && Arc::ptr_eq(&known.content, content)
++                        && known.inherited == inherited
++                })
++                .cloned()
++        }) {
++            return known;
++        }
++        let mut found = PossibleObjects {
++            content: Arc::clone(content),
++            class: fqn,
++            inherited,
++            can: HashSet::new(),
++            untyped: HashSet::new(),
++            never: HashSet::new(),
++        };
++        for property in &class.properties {
++            let name = atom(&property.name);
++            match &property.type_hint {
++                None => found.untyped.insert(name),
++                Some(ty) if !can_hold_object(ty) => found.never.insert(name),
++                Some(_) => false,
++            };
++        }
++        let mut read = Read {
++            method: None,
++            flows: Vec::new(),
++        };
++        let reader = Reader {
++            backend,
++            class,
++            objects: &found,
++        };
++        for statement in program.statements.iter() {
++            reader.walk_statement(statement, &mut read);
++        }
++        let mut can: HashSet<Holder> = HashSet::new();
++        let mut from: HashMap<Holder, Vec<Holder>> = HashMap::new();
++        let mut open: Vec<Holder> = Vec::new();
++        for (to, source) in read.flows {
++            if source.is_object && can.insert(to.clone()) {
++                open.push(to.clone());
++            }
++            for holder in source.holders {
++                from.entry(holder).or_default().push(to.clone());
++            }
++        }
++        while let Some(holder) = open.pop() {
++            for to in from.remove(&holder).unwrap_or_default() {
++                if can.insert(to.clone()) {
++                    open.push(to);
++                }
++            }
++        }
++        found.can = can;
++        let found = Rc::new(found);
++        RECENT.with(|recent| {
++            let mut recent = recent.borrow_mut();
++            recent.insert(0, Rc::clone(&found));
++            recent.truncate(4);
++        });
++        found
++    }
++
++    /// Whether `value`, written in `method`, can be an object.
++    pub(super) fn can_be(
++        &self,
++        backend: &Backend,
++        class: &ClassInfo,
++        method: &Method<'_>,
++        value: &Expression<'_>,
++    ) -> bool {
++        let reader = Reader {
++            backend,
++            class,
++            objects: self,
++        };
++        let source = reader.source(value, method.span().start.offset);
++        source.is_object || source.holders.iter().any(|holder| self.can.contains(holder))
++    }
++}
++
++/// The methods whose parameters take a type from the class above, an
++/// interface or a trait: those are typed though nothing is written.
++fn inherited_methods(class: &ClassInfo, class_loader: &ResolvedClassLoader<'_>) -> Vec<Atom> {
++    let mut found: Vec<Atom> = Vec::new();
++    let mut seen: HashSet<Atom> = HashSet::new();
++    let above = |class: &ClassInfo| -> Vec<Atom> {
++        class
++            .parent_class
++            .iter()
++            .chain(&class.interfaces)
++            .chain(&class.used_traits)
++            .copied()
++            .collect()
++    };
++    let mut open = above(class);
++    while let Some(name) = open.pop() {
++        if !seen.insert(name) {
++            continue;
++        }
++        let Some(found_class) = class_loader(Fqn::new(&name)) else {
++            // What isn't there may say anything about any method.
++            return class.methods.iter().map(|m| atom(&m.name)).collect();
++        };
++        open.extend(above(&found_class));
++        for method in &found_class.methods {
++            if method.parameters.iter().any(|p| p.type_hint.is_some()) {
++                found.push(atom(&method.name.to_ascii_lowercase()));
++            }
++        }
++    }
++    found.sort_unstable();
++    found.dedup();
++    found
++}
++
++/// Whether a value of type `ty` can be an object, or an array with one.
++fn can_hold_object(ty: &PhpType) -> bool {
++    fn names_none(ty: &PhpType) -> bool {
++        ty.is_mixed()
++            || ty.is_object()
++            || ty.is_callable()
++            || ty.contains_self_ref()
++            || ty.any_child(&mut |child| names_none(child))
++    }
++    names_none(ty) || !ty.extract_class_names().is_empty() || ty.to_string().contains("iterable")
++}
++
++struct Read {
++    /// Where the method being read starts, and whether its text has types
++    /// this doesn't follow.
++    method: Option<(u32, bool)>,
++    flows: Vec<(Holder, Source)>,
++}
++
++struct Reader<'r> {
++    backend: &'r Backend,
++    class: &'r ClassInfo,
++    objects: &'r PossibleObjects,
++}
++
++impl Reader<'_> {
++    /// `$this->name`.
++    fn property(&self, name: &str) -> Source {
++        let name = atom(name);
++        if self.objects.never.contains(&name) {
++            Source::default()
++        } else if self.objects.untyped.contains(&name) {
++            Source {
++                is_object: false,
++                holders: vec![Holder::Property(name)],
++            }
++        } else {
++            Source::object()
++        }
++    }
++
++    fn elements<'a, 'arena: 'a>(
++        &self,
++        elements: impl Iterator<Item = &'a ArrayElement<'arena>>,
++        method: u32,
++    ) -> Source {
++        elements.fold(Source::default(), |source, element| match element {
++            ArrayElement::KeyValue(pair) => source.and(self.source(pair.value, method)),
++            ArrayElement::Value(item) => source.and(self.source(item.value, method)),
++            ArrayElement::Variadic(item) => source.and(self.source(item.value, method)),
++            ArrayElement::Missing(_) => source,
++        })
++    }
++
++    /// Where the objects in `value` come from.
++    fn source(&self, value: &Expression<'_>, method: u32) -> Source {
++        match value {
++            Expression::Array(array) => self.elements(array.elements.iter(), method),
++            Expression::LegacyArray(array) => self.elements(array.elements.iter(), method),
++            Expression::Variable(Variable::Direct(variable)) => {
++                if variable.name == b"$this" {
++                    return Source::object();
++                }
++                Source {
++                    is_object: false,
++                    holders: vec![Holder::Variable(method, atom(bytes_to_str(variable.name)))],
++                }
++            }
++            Expression::Parenthesized(inner) => self.source(inner.expression, method),
++            Expression::ArrayAccess(access) => self.source(access.array, method),
++            Expression::Assignment(inner) => match inner.operator {
++                AssignmentOperator::Assign(_) => self.source(inner.rhs, method),
++                AssignmentOperator::Coalesce(_) => self
++                    .source(inner.lhs, method)
++                    .and(self.source(inner.rhs, method)),
++                _ => Source::default(),
++            },
++            Expression::Binary(binary)
++                if matches!(binary.operator, BinaryOperator::NullCoalesce(_)) =>
++            {
++                self.source(binary.lhs, method)
++                    .and(self.source(binary.rhs, method))
++            }
++            Expression::UnaryPrefix(unary) => match unary.operator {
++                UnaryPrefixOperator::ObjectCast(..) => Source::object(),
++                UnaryPrefixOperator::ErrorControl(_)
++                | UnaryPrefixOperator::Reference(_)
++                | UnaryPrefixOperator::ArrayCast(..) => self.source(unary.operand, method),
++                _ => Source::default(),
++            },
++            Expression::Conditional(conditional) => self
++                .source(conditional.then.unwrap_or(conditional.condition), method)
++                .and(self.source(conditional.r#else, method)),
++            Expression::Match(choice) => {
++                choice
++                    .arms
++                    .iter()
++                    .fold(Source::default(), |source, arm| match arm {
++                        MatchArm::Expression(arm) => source.and(self.source(arm.expression, method)),
++                        MatchArm::Default(arm) => source.and(self.source(arm.expression, method)),
++                    })
++            }
++            Expression::Access(Access::Property(access)) => {
++                match (access.object, &access.property) {
++                    (
++                        Expression::Variable(Variable::Direct(object)),
++                        ClassLikeMemberSelector::Identifier(name),
++                    ) if object.name == b"$this" => self.property(bytes_to_str(name.value)),
++                    _ => Source::object(),
++                }
++            }
++            Expression::Call(Call::Function(call)) => self.function(call, method),
++            _ if is_never_an_object(value) => Source::default(),
++            _ => Source::object(),
++        }
++    }
++
++    /// What a function that PHP brings returns.
++    fn function(&self, call: &FunctionCall<'_>, method: u32) -> Source {
++        let Expression::Identifier(name) = call.function else {
++            return Source::object();
++        };
++        let name = bytes_to_str(name.value()).trim_start_matches('\\');
++        if !self.backend.brings_function(name) {
++            return Source::object();
++        }
++        let Some(returned) = self
++            .backend
++            .find_or_load_function(&[name])
++            .and_then(|function| function.return_type)
++        else {
++            return Source::object();
++        };
++        if !can_hold_object(&returned) && !returned.is_array_like() {
++            return Source::default();
++        }
++        // `mixed`, an array, and what depends on the arguments.
++        if !returned.extract_class_names().is_empty() {
++            return Source::object();
++        }
++        call.argument_list
++            .arguments
++            .iter()
++            .fold(Source::default(), |source, argument| {
++                let value = match argument {
++                    Argument::Positional(argument) => argument.value,
++                    Argument::Named(argument) => argument.value,
++                };
++                source.and(self.source(value, method))
++            })
++    }
++
++    /// Note that `target` takes what `source` holds.
++    fn assign(&self, target: &Expression<'_>, source: Source, method: u32, read: &mut Read) {
++        match target {
++            Expression::Variable(Variable::Direct(variable)) => {
++                let name = atom(bytes_to_str(variable.name));
++                read.flows.push((Holder::Variable(method, name), source));
++            }
++            Expression::Access(Access::Property(access)) => {
++                if let (
++                    Expression::Variable(Variable::Direct(object)),
++                    ClassLikeMemberSelector::Identifier(name),
++                ) = (access.object, &access.property)
++                    && object.name == b"$this"
++                {
++                    let name = atom(bytes_to_str(name.value));
++                    read.flows.push((Holder::Property(name), source));
++                }
++            }
++            Expression::ArrayAccess(access) => self.assign(access.array, source, method, read),
++            Expression::ArrayAppend(append) => self.assign(append.array, source, method, read),
++            Expression::Parenthesized(inner) => {
++                self.assign(inner.expression, source, method, read);
++            }
++            Expression::UnaryPrefix(unary) => self.assign(unary.operand, source, method, read),
++            Expression::Array(array) => {
++                self.assign_elements(array.elements.iter(), &source, method, read);
++            }
++            Expression::LegacyArray(array) => {
++                self.assign_elements(array.elements.iter(), &source, method, read);
++            }
++            Expression::List(list) => {
++                self.assign_elements(list.elements.iter(), &source, method, read);
++            }
++            _ => {}
++        }
++    }
++
++    fn assign_elements<'a, 'arena: 'a>(
++        &self,
++        elements: impl Iterator<Item = &'a ArrayElement<'arena>>,
++        source: &Source,
++        method: u32,
++        read: &mut Read,
++    ) {
++        for element in elements {
++            let target = match element {
++                ArrayElement::KeyValue(pair) => pair.value,
++                ArrayElement::Value(item) => item.value,
++                ArrayElement::Variadic(item) => item.value,
++                ArrayElement::Missing(_) => continue,
++            };
++            let same = Source {
++                is_object: source.is_object,
++                holders: source.holders.clone(),
++            };
++            self.assign(target, same, method, read);
++        }
++    }
++
++    fn parameters(
++        &self,
++        parameters: &FunctionLikeParameterList<'_>,
++        is_typed: impl Fn(usize) -> bool,
++        method: u32,
++        read: &mut Read,
++    ) {
++        for (at, parameter) in parameters.parameters.iter().enumerate() {
++            if is_typed(at) {
++                let name = atom(bytes_to_str(parameter.variable.name));
++                read.flows
++                    .push((Holder::Variable(method, name), Source::object()));
++            }
++        }
++    }
++}
++
++impl<'ast, 'arena: 'ast> Walker<'ast, 'arena, Read> for Reader<'_> {
++    crate::ast_walk::iterative_binary_walk!(Read);
++
++    fn walk_method(&self, method: &'ast Method<'arena>, read: &mut Read) {
++        let span = method.span();
++        let (start, end) = (span.start.offset, span.end.offset);
++        let MethodBody::Concrete(block) = &method.body else {
++            return;
++        };
++        if read.method.is_some()
++            || start < self.class.start_offset
++            || end > self.class.end_offset
++        {
++            return;
++        }
++        let name = bytes_to_str(method.name.value);
++        let own = self.class.get_method_ci(name);
++        let is_inherited = self
++            .objects
++            .inherited
++            .binary_search(&atom(&name.to_ascii_lowercase()))
++            .is_ok();
++        let is_typed = |at: usize| {
++            is_inherited
++                || own.is_none_or(|own| {
++                    own.parameters.get(at).is_none_or(|parameter| {
++                        parameter.type_hint.as_ref().is_some_and(can_hold_object)
++                    })
++                })
++        };
++        self.parameters(&method.parameter_list, is_typed, start, read);
++        let has_docs = self
++            .objects
++            .content
++            .get(start as usize..end as usize)
++            .is_none_or(|text| text.contains("@var") || text.contains("extract("));
++        read.method = Some((start, has_docs));
++        for statement in block.statements.iter() {
++            self.walk_statement(statement, read);
++        }
++        read.method = None;
++    }
++
++    fn walk_anonymous_class(&self, _: &'ast AnonymousClass<'arena>, _: &mut Read) {}
++
++    fn walk_function(&self, _: &'ast Function<'arena>, _: &mut Read) {}
++
++    fn walk_in_function_like_parameter_list(
++        &self,
++        parameters: &'ast FunctionLikeParameterList<'arena>,
++        read: &mut Read,
++    ) {
++        // A closure's: what calls it decides.
++        if let Some((method, _)) = read.method {
++            self.parameters(parameters, |_| true, method, read);
++        }
++    }
++
++    fn walk_in_assignment(&self, assignment: &'ast Assignment<'arena>, read: &mut Read) {
++        let Some((method, has_docs)) = read.method else {
++            return;
++        };
++        if !matches!(
++            assignment.operator,
++            AssignmentOperator::Assign(_) | AssignmentOperator::Coalesce(_)
++        ) {
++            return;
++        }
++        let source = if has_docs {
++            Source::object()
++        } else {
++            self.source(assignment.rhs, method)
++        };
++        self.assign(assignment.lhs, source, method, read);
++        // Both names of a reference hold what either is given.
++        if let Expression::UnaryPrefix(unary) = assignment.rhs
++            && matches!(unary.operator, UnaryPrefixOperator::Reference(_))
++        {
++            let back = self.source(assignment.lhs, method);
++            self.assign(unary.operand, back, method, read);
++        }
++    }
++
++    fn walk_in_foreach(&self, foreach: &'ast Foreach<'arena>, read: &mut Read) {
++        let Some((method, has_docs)) = read.method else {
++            return;
++        };
++        let source = || {
++            if has_docs {
++                Source::object()
++            } else {
++                self.source(foreach.expression, method)
++            }
++        };
++        let value = match &foreach.target {
++            ForeachTarget::Value(target) => target.value,
++            ForeachTarget::KeyValue(target) => {
++                self.assign(target.key, source(), method, read);
++                target.value
++            }
++        };
++        self.assign(value, source(), method, read);
++        if let Expression::UnaryPrefix(unary) = value {
++            let back = self.source(unary.operand, method);
++            self.assign(foreach.expression, back, method, read);
++        }
++    }
++
++    fn walk_in_binary(&self, binary: &'ast Binary<'arena>, read: &mut Read) {
++        if let Some((method, _)) = read.method
++            && matches!(binary.operator, BinaryOperator::Instanceof(_))
++        {
++            self.assign(binary.lhs, Source::object(), method, read);
++        }
++    }
++
++    fn walk_in_function_call(&self, call: &'ast FunctionCall<'arena>, read: &mut Read) {
++        let Some((method, _)) = read.method else {
++            return;
++        };
++        if let Expression::Identifier(name) = call.function
++            && matches!(
++                bytes_to_str(name.value())
++                    .trim_start_matches('\\')
++                    .to_ascii_lowercase()
++                    .as_str(),
++                "is_a" | "is_subclass_of" | "assert" | "get_class" | "method_exists"
++            )
++            && let Some(Argument::Positional(argument)) = call.argument_list.arguments.first()
++        {
++            self.assign(argument.value, Source::object(), method, read);
++        }
++    }
++
++    fn walk_in_global(&self, global: &'ast Global<'arena>, read: &mut Read) {
++        let Some((method, _)) = read.method else {
++            return;
++        };
++        for variable in global.variables.iter() {
++            if let Variable::Direct(variable) = variable {
++                let name = atom(bytes_to_str(variable.name));
++                read.flows
++                    .push((Holder::Variable(method, name), Source::object()));
++            }
++        }
++    }
++
++    fn walk_in_static_concrete_item(
++        &self,
++        item: &'ast StaticConcreteItem<'arena>,
++        read: &mut Read,
++    ) {
++        if let Some((method, _)) = read.method {
++            let name = atom(bytes_to_str(item.variable.name));
++            let source = self.source(item.value, method);
++            read.flows.push((Holder::Variable(method, name), source));
++        }
++    }
++
++    fn walk_in_try_catch_clause(&self, clause: &'ast TryCatchClause<'arena>, read: &mut Read) {
++        if let (Some((method, _)), Some(variable)) = (read.method, &clause.variable) {
++            let name = atom(bytes_to_str(variable.name));
++            read.flows
++                .push((Holder::Variable(method, name), Source::object()));
++        }
++    }
++}
 diff --git a/src/type_engine/variable/forward_walk/property_assignments.rs b/src/type_engine/variable/forward_walk/property_assignments.rs
-index d7211fd..080e4a1 100644
+index d7211fd..fc91d80 100644
 --- a/src/type_engine/variable/forward_walk/property_assignments.rs
 +++ b/src/type_engine/variable/forward_walk/property_assignments.rs
-@@ -91,6 +91,51 @@ pub(crate) fn declares_no_class(declared: Option<&PhpType>) -> bool {
+@@ -19,6 +19,7 @@ use crate::class_lookup::{Fqn, ResolvedClassLoader};
+ use crate::php_type::PhpType;
+ use crate::types::{ClassInfo, Visibility};
+ 
++use super::possible_objects::PossibleObjects;
+ use super::*;
+ 
+ type AssignedKey = (Atom, Atom);
+@@ -91,6 +92,51 @@ pub(crate) fn declares_no_class(declared: Option<&PhpType>) -> bool {
          .any(|member| member.is_mixed() || member.is_object())
  }
  
@@ -19809,7 +22275,18 @@ index d7211fd..080e4a1 100644
  /// The classes the methods of `owner` and its ancestors assign to its
  /// property `prop_name`, when `declared`, the type a read of it has by its
  /// declaration, can hold an object but names no class (see
-@@ -201,7 +246,9 @@ fn push_traits(
+@@ -122,6 +168,10 @@ fn assigned_property_classes(
+     prop_name: &str,
+     class_loader: &ResolvedClassLoader<'_>,
+ ) -> Vec<ResolvedType> {
++    // Any code may assign it something else: that is no proof.
++    if crate::semadex::native_types_only() {
++        return Vec::new();
++    }
+     let mut chain: Vec<Arc<ClassInfo>> = Vec::new();
+     let mut seen: HashSet<Atom> = HashSet::new();
+     let mut next = class_loader(Fqn::new(&owner.fqn()));
+@@ -201,7 +251,9 @@ fn push_traits(
  /// The classes the methods `class` itself declares assign to `$this->prop_name`.
  fn assigned_in_class(backend: &Backend, class: &ClassInfo, prop_name: &str) -> Vec<ResolvedType> {
      let key = (atom(&class.fqn()), atom(prop_name));
@@ -19820,7 +22297,7 @@ index d7211fd..080e4a1 100644
          &ASSIGNED_MEMO,
          &ASSIGNED_VISITED,
          crate::type_engine::BoundedInference::PropertyAssignments,
-@@ -231,12 +278,17 @@ fn read_assignments(backend: &Backend, class: &ClassInfo, prop_name: &str) -> Ve
+@@ -231,12 +283,17 @@ fn read_assignments(backend: &Backend, class: &ClassInfo, prop_name: &str) -> Ve
          return Vec::new();
      };
      let target = format!("$this->{prop_name}");
@@ -19844,8 +22321,11 @@ index d7211fd..080e4a1 100644
          return Vec::new();
      }
  
-@@ -252,11 +304,13 @@ fn read_assignments(backend: &Backend, class: &ClassInfo, prop_name: &str) -> Ve
+@@ -250,19 +307,30 @@ fn read_assignments(backend: &Backend, class: &ClassInfo, prop_name: &str) -> Ve
+         crate::type_engine::resolver::with_isolated_chain_cache(),
+     );
  
++    let shared = Arc::clone(&content);
      crate::parser::with_parsed_program(&content, "property_assignments", |program, content| {
          let mut sites = Sites {
 -            range: (class.start_offset, class.end_offset),
@@ -19860,7 +22340,21 @@ index d7211fd..080e4a1 100644
          for statement in program.statements.iter() {
              finder.walk_statement(statement, &mut sites);
          }
-@@ -295,8 +349,6 @@ fn read_assignments(backend: &Backend, class: &ClassInfo, prop_name: &str) -> Ve
+ 
++        let objects = PossibleObjects::of(backend, class, program, &shared, loaders.resolved_class_loader());
++        for (method, values) in &mut sites.found {
++            values.retain(|value| objects.can_be(backend, class, method, value));
++        }
++
+         let mut classes: Vec<ResolvedType> = Vec::new();
+         for (method, values) in sites.found {
++            if values.is_empty() {
++                continue;
++            }
+             let MethodBody::Concrete(block) = &method.body else {
+                 continue;
+             };
+@@ -295,8 +363,6 @@ fn read_assignments(backend: &Backend, class: &ClassInfo, prop_name: &str) -> Ve
  /// Where the methods of one class assign the property [`Finder`] looks
  /// for.
  struct Sites<'a> {
@@ -19869,7 +22363,7 @@ index d7211fd..080e4a1 100644
      /// The method being walked, when it belongs to the class.
      method: Option<&'a Method<'a>>,
      /// Each method that assigns the property, with the assigned values.
-@@ -308,25 +360,29 @@ struct Sites<'a> {
+@@ -308,25 +374,29 @@ struct Sites<'a> {
  /// out: what `$this` is there is not up to the class.
  struct Finder<'n> {
      prop_name: &'n str,
@@ -19911,7 +22405,7 @@ index d7211fd..080e4a1 100644
      }
  
      fn walk_function(&self, _: &'ast Function<'arena>, _: &mut Sites<'ast>) {}
-@@ -359,6 +415,11 @@ impl<'ast, 'arena: 'ast> Walker<'ast, 'arena, Sites<'ast>> for Finder<'_> {
+@@ -359,6 +429,11 @@ impl<'ast, 'arena: 'ast> Walker<'ast, 'arena, Sites<'ast>> for Finder<'_> {
          if bytes_to_str(name.value) != self.prop_name {
              return;
          }
@@ -19923,7 +22417,7 @@ index d7211fd..080e4a1 100644
          match sites.found.last_mut() {
              Some((current, values)) if std::ptr::eq(*current, method) => {
                  values.push(assignment.rhs);
-@@ -367,3 +428,42 @@ impl<'ast, 'arena: 'ast> Walker<'ast, 'arena, Sites<'ast>> for Finder<'_> {
+@@ -367,3 +442,42 @@ impl<'ast, 'arena: 'ast> Walker<'ast, 'arena, Sites<'ast>> for Finder<'_> {
          }
      }
  }
@@ -19931,7 +22425,7 @@ index d7211fd..080e4a1 100644
 +/// Whether the way `value` is written rules an object out.
 +///
 +/// Arithmetic can give one (`GMP` overloads it), but only from another one.
-+fn is_never_an_object(value: &Expression<'_>) -> bool {
++pub(super) fn is_never_an_object(value: &Expression<'_>) -> bool {
 +    match value {
 +        Expression::Literal(_)
 +        | Expression::CompositeString(_)
@@ -20155,8 +22649,46 @@ index c774e04..01864f2 100644
          self.add_method_call(classes, &call.method, true);
      }
  
+diff --git a/src/type_engine/variable/forward_walk/while_for.rs b/src/type_engine/variable/forward_walk/while_for.rs
+index 4532a2e..5c12f21 100644
+--- a/src/type_engine/variable/forward_walk/while_for.rs
++++ b/src/type_engine/variable/forward_walk/while_for.rs
+@@ -222,6 +222,21 @@ pub(crate) fn process_for<'b>(
+         return;
+     }
+ 
++    // In the update clause itself nothing has been tested again.
++    if for_stmt.increments.iter().any(|e| holds_offset(e, ctx.cursor_offset)) {
++        for increment in for_stmt.increments.iter() {
++            if let Expression::Assignment(assignment) = increment
++                && holds_offset(assignment.rhs, ctx.cursor_offset)
++            {
++                return;
++            }
++            process_assignment_expr(increment, scope, ctx);
++            if holds_offset(increment, ctx.cursor_offset) {
++                return;
++            }
++        }
++    }
++
+     // A loop that ran its body at least once exited from the condition
+     // check that follows the update clause, so the reassignments the update
+     // clause makes are part of the post-loop state.
+@@ -266,6 +281,11 @@ pub(crate) fn process_for<'b>(
+     strip_loop_synthetic_keys(scope, &pre_loop_scope);
+ }
+ 
++fn holds_offset(expression: &Expression<'_>, offset: u32) -> bool {
++    let span = expression.span();
++    (span.start.offset..span.end.offset).contains(&offset)
++}
++
+ /// Evaluate a `for` loop's condition clauses left to right, and return
+ /// the last one's outcomes: only the last clause decides whether the body
+ /// runs.  `None` when there is no clause.
 diff --git a/src/type_engine/variable/resolution_tests.rs b/src/type_engine/variable/resolution_tests.rs
-index 1f053d3..e1a2664 100644
+index 1f053d3..fad6443 100644
 --- a/src/type_engine/variable/resolution_tests.rs
 +++ b/src/type_engine/variable/resolution_tests.rs
 @@ -2483,6 +2483,7 @@ fn stub_function_info(name: &str, return_type: Option<PhpType>) -> crate::types:
@@ -20167,6 +22699,17 @@ index 1f053d3..e1a2664 100644
          links: Vec::new(),
          see_refs: Vec::new(),
          namespace: None,
+@@ -2581,3 +2582,10 @@ class Engine {
+         Some("Filter")
+     );
+ }
++
++#[test]
++fn an_offset_of_an_array_or_false_keeps_the_array_where_it_differs() {
++    let src = "<?php\n/** @return array{scheme?: string, hour: int}|false */\nfunction pu() { return false; }\nfunction a(): void {\n    $u = pu();\n    if ($u['hour'] === 5) { return; }\n    $u;\n}\n";
++    let types = resolve_with_declared_symbols_at(src, "$u", src.rfind("$u;").unwrap() as u32);
++    assert!(types.contains("array"), "{types}");
++}
 diff --git a/src/type_engine/variable/rhs_resolution/arithmetic.rs b/src/type_engine/variable/rhs_resolution/arithmetic.rs
 index 93c78e3..cc350dc 100644
 --- a/src/type_engine/variable/rhs_resolution/arithmetic.rs

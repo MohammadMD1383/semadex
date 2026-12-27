@@ -461,6 +461,8 @@ PHP 7.4 to 8.6, with or without a `composer.json`. Below a `composer.json`, file
 - `fixes` on the name of a function or method changes its signature with all calls, or deletes it
   when nothing uses it; on the name of a class it also overrides inherited methods. They refuse,
   and name the place, where a call might be missed: a value of unknown type, a computed name.
+  Arguments are still computed in the order they were: `f(x(), y())` becomes `f(a: x(), b: y())`
+  when `$a` and `$b` change places.
 - A class named in a string, such as `'App\Mail\Mailer'` or `'App\Mail\Mailer::send'`, is a usage
   of it, and `rename` changes it. A name without a namespace is any word, so it is left alone.
 - `rename OLD_PATH NEW_PATH` moves a file or folder with its namespace, its class and every use, and

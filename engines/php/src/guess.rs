@@ -38,11 +38,15 @@ fn follow(b: &Backend, text: &str, at: usize, expression: &str, depth: usize) ->
         return follow(b, text, at, copied, depth + 1);
     }
     let first = last_name(&e[..e.find(|c: char| !is_name(c)).unwrap_or(e.len())]).1.to_ascii_lowercase();
-    if depth > 5 || e.is_empty() || ["new", "clone", "fn", "function", "static", "match", "throw", "include", "require"].contains(&first.as_str()) {
+    if depth > 5 || e.is_empty() || ["new", "clone", "fn", "function", "static", "match", "throw", "include", "require"].contains(&first.as_str()) && !e[first.len()..].starts_with("::") {
         return false;
     }
     if e.ends_with(')') {
         let Some(open) = opening(e) else { return false };
+        // `(new $name())`
+        if open == 0 {
+            return follow(b, text, at, &e[1..e.len() - 1], depth + 1);
+        }
         let (before, name) = last_name(e[..open].trim_end());
         let given = || arguments(&e[open + 1..e.len() - 1]).iter().any(|a| follow(b, text, at, a, depth + 1));
         return !name.is_empty() && call(b, before.trim_end(), name, given);
@@ -273,6 +277,8 @@ fn statement(text: &str) -> &str {
             (None, '(' | '[' | '{') => depth += 1,
             (None, ')' | ']' | '}') => depth -= 1,
             (None, ';' | ',') if depth == 0 => return true,
+            // `<?php $a = b() ?>`
+            (None, '?') if text[i..].starts_with("?>") => return true,
             _ => {}
         }
         depth < 0

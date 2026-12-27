@@ -84,6 +84,26 @@ List every change to engine code here, so upstream fixes can still be merged.
   A promoted parameter and its property are one symbol for usages and renames from every place (`references/dispatch.rs`,
   `rename/prepare.rs`). An extracted function never gets the name of a keyword (`extract_function/naming.rs`), and a variable that
   holds a property of `__get` or with a hook is only inlined where it is read once (`inline_variable.rs`).
+  A call through a parent class or an interface is a usage of the method that overrides (`above` in
+  `references/member_scope.rs`), also where a check narrows a property first (`receivers.rs`) or the case differs
+  (`members.rs`). Who calls a class is who makes it (`call_hierarchy.rs`). A closure or anonymous class has its own
+  variables wherever it stands, as in `new X(fn () => …)` (`inner_expressions` in `forward_walk/closure_walk.rs`), `key()` and the
+  like know what the head of a `for` does (`while_for.rs`), and what an unknown callback gives is unknown
+  (`call_resolution/template_binding.rs`, `Fiber::suspend` in `stub_patches/classes.rs`). A changed signature keeps `&`, `...` and
+  the type of what stays, and names the arguments whose order would change what the call does (`remove_parameter/signature.rs`).
+  What fails whatever the values are is told (`diagnostics/operations.rs`): objects used as arrays, functions or numbers,
+  text without a number in math, spreading, cloning or throwing what can't be, a method on what may be null; each is asked
+  again with the written types only before it is an error (`diagnostics/collect.rs`). An `array|false` keeps its array where
+  one of its elements differs (`cond_narrowing/assertions.rs`), an untyped parameter that a function changes says nothing
+  about the value (`by_ref_builtins.rs`), `__get` isn't asked for a declared property (`inheritance/member_types.rs`), and
+  text such as `'src/**'` opens no comment (`comment_position.rs`). A method of a trait is also known by the name that
+  `use T { run as start; }` gives it (`references/labels.rs`, `named_arguments.rs`). Which properties without a type can
+  hold an object is found in one pass over the class, not by walking its methods for each (`forward_walk/possible_objects.rs`).
+  `($a ?? $b)->m()`, a ternary and `match` are a call on each of the values (`SubjectExpr::Either` in
+  `type_engine/subject_expr.rs`, `symbol_map/extraction/subject_text.rs`), and a check of a static property holds for the
+  calls after it (`resolver/chain_keys.rs`).
+  Implementations of a method of a class that isn't abstract are what overrides it, not what it comes from
+  (`definition/implementation.rs`).
   After a `composer.json` changed, the subtypes of files that were read before are kept (`indexing/scan.rs`). A search by name reads
   the project first, and looks through a package's members only if its class is named (`workspace_symbols.rs`). The outline has classes
   without a name (`document_symbols.rs`). Files ending in `.phtml`, `.inc`, `.module` and the like count (`backend/settings.rs`).

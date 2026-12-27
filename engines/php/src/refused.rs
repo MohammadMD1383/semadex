@@ -297,7 +297,7 @@ impl Refused {
             self.needs(e, PHPVersion::PHP86, "A call with '?' in a constant expression");
         } else if !e.is_constant(&PHPVersion::PHP86, true) {
             self.report(e, NOT_CONSTANT);
-        } else if let Some(since) = SINCE.into_iter().find(|v| e.is_constant(v, true)) {
+        } else if let Some(since) = self.constant_since(e) {
             self.needs(e, since, "This constant expression");
         }
     }
@@ -399,6 +399,11 @@ impl Refused {
         if self.functions.last().is_some_and(|f| f.has_no_class) {
             self.report(at, format!("Cannot use \"{word}\" when no class scope is active"));
         }
+    }
+
+    /// The first version that takes the expression as a constant one, if the project's doesn't.
+    fn constant_since(&self, e: &Expression<'_>) -> Option<PHPVersion> {
+        if e.is_constant(&self.version, true) { None } else { SINCE.into_iter().find(|v| e.is_constant(v, true)) }
     }
 
     fn needs(&mut self, at: &impl HasSpan, since: PHPVersion, what: &str) {
@@ -708,8 +713,10 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Refused {
         for i in s.items.iter() {
             let v = i.variable();
             if let StaticItem::Concrete(c) = i {
-                let since = SINCE.into_iter().find(|v| c.value.is_constant(v, true)).unwrap_or(PHPVersion::PHP83);
-                self.needs(c.value, since.min(PHPVersion::PHP83), "This value of a static variable");
+                let since = if c.value.is_constant(&PHPVersion::PHP86, true) { self.constant_since(c.value) } else { Some(PHPVersion::PHP83) };
+                if let Some(since) = since {
+                    self.needs(c.value, since.min(PHPVersion::PHP83), "This value of a static variable");
+                }
             }
             if self.version >= PHPVersion::PHP83 && self.functions.last_mut().is_some_and(|f| !f.statics.insert(v.name.to_vec())) {
                 self.report(v, format!("Duplicate declaration of static variable {}", String::from_utf8_lossy(v.name)));

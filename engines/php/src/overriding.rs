@@ -270,6 +270,11 @@ impl<'arena> Checker<'_, 'arena> {
         lists.iter().flat_map(|l| l.attributes.iter()).find(|a| self.full(&a.name).eq_ignore_ascii_case(name)).map(HasSpan::span)
     }
 
+    /// The attribute asks PHP not to look where the others stand.
+    fn is_checked_later(&self, lists: &Sequence<'arena, AttributeList<'arena>>) -> bool {
+        self.has_attribute(lists, "DelayedTargetValidation").is_some()
+    }
+
     fn overriding_attribute(&mut self, own: &Own<'_, 'arena>, lists: &Sequence<'arena, AttributeList<'arena>>, v: Option<&&DirectVariable<'arena>>, above: &Above) {
         let (Some(at), Some(v)) = (self.has_attribute(lists, "Override"), v) else { return };
         if self.version < (8, 5) || !above.whole || own.kind == ClassLikeKind::Trait {
@@ -687,8 +692,12 @@ impl<'arena> Checker<'_, 'arena> {
         body.match_indices(&declared).any(|(i, _)| {
             let is_whole = !body[i + declared.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_');
             let before = &body[..i];
-            let words = &before[before.rfind([';', '{', '}', '/', '=', ']']).map_or(0, |i| i + 1)..];
-            is_whole && !words.contains('$') && words.split_whitespace().any(|w| w.eq_ignore_ascii_case("final"))
+            let from = before.rfind([';', '{', '}', '/', '=', ']']).map_or(0, |i| i + 1);
+            // A comment can have the word too: `// the final $x`.
+            let in_comment = before[..from].ends_with('/') && !before[..from].ends_with("*/");
+            let is_modifier = |w: &str| ["final", "public", "protected", "private", "static", "readonly", "var"].contains(&w.to_ascii_lowercase().split('(').next().unwrap_or_default());
+            let mut modifiers = before[from..].split_whitespace().take_while(|w| is_modifier(w));
+            is_whole && !in_comment && modifiers.any(|w| w.eq_ignore_ascii_case("final"))
         })
     }
 
@@ -702,7 +711,7 @@ impl<'arena> Checker<'_, 'arena> {
 
     fn hooks(&mut self, own: &Own<'_, 'arena>, p: &HookedProperty<'arena>) {
         for h in &p.hook_list.hooks {
-            if let Some(at) = self.has_attribute(&h.attribute_lists, "NoDiscard") {
+            if let Some(at) = self.has_attribute(&h.attribute_lists, "NoDiscard").filter(|_| !self.is_checked_later(&h.attribute_lists)) {
                 self.report_since((8, 5), &at, "#[\\NoDiscard] is not supported for property hooks");
             }
             let Some(given) = h.parameter_list.as_ref().and_then(|l| l.parameters.first()) else { continue };
@@ -719,7 +728,7 @@ impl<'arena> Checker<'_, 'arena> {
     fn constant(&mut self, own: &Own<'_, 'arena>, c: &ClassLikeConstant<'arena>, above: &Above) {
         let is_private = c.modifiers.iter().any(|m| matches!(m, Modifier::Private(_)));
         let is_final = c.modifiers.iter().any(|m| matches!(m, Modifier::Final(_)));
-        let marked = self.has_attribute(&c.attribute_lists, "Override").filter(|_| self.version >= (8, 6) && above.whole && own.kind != ClassLikeKind::Trait);
+        let marked = self.has_attribute(&c.attribute_lists, "Override").filter(|_| self.version >= (8, 6) && above.whole && matches!(own.kind, ClassLikeKind::Class | ClassLikeKind::Interface));
         for item in &c.items {
             let name = text_of(item.name.value);
             if let Some(at) = marked
@@ -772,6 +781,9 @@ impl<'arena> Checker<'_, 'arena> {
 
     /// What can't be an attribute class.
     fn as_attribute(&mut self, lists: &Sequence<'arena, AttributeList<'arena>>, kind: &str, name: &str) {
+        if self.is_checked_later(lists) {
+            return;
+        }
         if let Some(at) = self.has_attribute(lists, "Attribute") {
             self.report_since((8, 5), &at, format!("Cannot apply #[\\Attribute] to {kind} {name}"));
         }
@@ -886,7 +898,7 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Checker<'_, 'arena> {
         if c.modifiers.iter().any(|m| matches!(m, Modifier::Abstract(_))) {
             self.as_attribute(&c.attribute_lists, "abstract class", &own.name);
         }
-        if let Some(at) = self.has_attribute(&c.attribute_lists, "Deprecated") {
+        if let Some(at) = self.has_attribute(&c.attribute_lists, "Deprecated").filter(|_| !self.is_checked_later(&c.attribute_lists)) {
             self.report_since((8, 5), &at, format!("Cannot apply #[\\Deprecated] to class {}", own.name));
         }
         if let Some(id) = own.extends.first()

@@ -280,8 +280,6 @@ const REFUSED: &[&str] = &[
     "$a = [, 1];",
     "$a = [1, , 2];",
     "function f() {} function F() {}",
-    "class Q { public readonly int $a = 1; }",
-    "class A { const B = [1]; public static $b; } A::B->x = 1;",
     "class A { const B = [1]; } isset(A::B);",
     "(new ArrayObject)->x = 1;",
     "(new ArrayObject)[1] = 1;",
@@ -317,7 +315,6 @@ const REFUSED: &[&str] = &[
     r#"function q($a = "x$b") {}"#,
     "fn($a = f()) => 1;",
     "class Q { function a($a = static::X) {} const X = 1; }",
-    "readonly class Q { public int $a = 1; }",
     "$x = & new ArrayObject;",
     r#"$x = &"a";"#,
     "$x = &PHP_EOL;",
@@ -1034,6 +1031,30 @@ function look(Holder $x): int {
 
 /// What a large project of Drupal showed: each of these was told as a mistake.
 #[test]
+fn what_every_version_takes_is_right_for_an_old_one() {
+    let composer = r#"{"require": {"php": ">=7.2"}, "autoload": {"psr-4": {"": "src/"}}}"#;
+    let code = r#"<?php
+trait Has {
+    // The final $values are here.
+    /** Never final $values. */
+    protected $values = [];
+}
+abstract class Model { use Has; const A = 1; const B = self::A . 'b'; }
+class Post extends Model {
+    protected $values = ['id' => 1];
+    public function __construct(string $f = self::B, array $o = [self::A => 'x'], int $n = -1) { static $times = 0, $all = [Model::A]; }
+    public function up() { return get_parent_class(static::class)::zz(); }
+    public function made(string $class) { return (new $class())->go(); }
+}
+"#;
+    let mut e = Engine::new("old", &[("composer.json", composer), ("src/a.php", code)]);
+    e.open("src/a.php");
+    let found = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": e.uri("src/a.php")}}));
+    let told: Vec<&str> = found["items"].as_array().unwrap().iter().filter(|d| d["severity"].as_u64() < Some(3)).filter_map(|d| d["message"].as_str()).collect();
+    assert!(told.is_empty(), "{told:#?}");
+}
+
+#[test]
 fn more_unusual_but_right_code_is_not_told() {
     let text = r##"<?php
 namespace App;
@@ -1616,6 +1637,331 @@ function use_shapes(Square $s, $any): void {
     };
 }
 ";
+
+#[test]
+fn a_closure_has_its_own_variables_wherever_it_stands() {
+    let places = [
+        "return new static(@);",
+        "$x = new self(@);",
+        "throw new \\Exception(@);",
+        "yield @;",
+        "yield 1 => @;",
+        "print f(@);",
+        "return clone f(@);",
+        "return !f(@);",
+        "return \"a {$this->f(@)}\";",
+        "return isset(f(@)->a);",
+        "return new class(@) {};",
+        "return [f(@)];",
+    ];
+    let methods: String = places.iter().enumerate().map(|(i, p)| format!("    function m{i}(?string $key) {{ {} }}\n", p.replace('@', "function () { $key = 1; echo $key; }"))).collect();
+    let code = format!("<?php\nnamespace App;\nclass Places {{\n{methods}    function last(?string $one) {{ for ($i = 0; $i < 3; $two = $this->next()) {{ echo $two; }} }}\n    function next(): ?Places {{ return null; }}\n}}\n");
+    let mut e = Engine::new("closures", &[COMPOSER, ("src/Places.php", &code)]);
+    e.open("src/Places.php");
+    let uri = e.uri("src/Places.php");
+    let mut hover = |line: usize, column: usize| e.ask("textDocument/hover", json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": column}})).to_string();
+    for (i, line) in code.lines().enumerate().filter(|(_, l)| l.contains("echo $key")) {
+        let said = hover(i, line.find("echo $key").unwrap() + 6);
+        assert!(said.contains("$key = 1"), "{line}\n{said}");
+    }
+    let (i, line) = code.lines().enumerate().find(|(_, l)| l.contains("$two = ")).unwrap();
+    let said = hover(i, line.find("$two = ").unwrap() + 1);
+    assert!(said.contains("$two = ?Places"), "{said}");
+}
+
+#[test]
+fn a_class_is_called_where_it_is_made() {
+    let code = "<?php\nnamespace App;\nclass C { public function __construct(int $n) {} }\nclass D extends C { public function __construct() { parent::__construct(1); } }\nclass E {}\nfunction make() { return [new C(2), new E()]; }\n";
+    let mut e = Engine::new("made", &[COMPOSER, ("src/a.php", code)]);
+    e.open("src/a.php");
+    e.check_all();
+    for (at, callers) in [((2, 6), vec!["__construct", "make"]), ((4, 6), vec!["make"])] {
+        let uri = e.uri("src/a.php");
+        let items = e.ask("textDocument/prepareCallHierarchy", json!({"textDocument": {"uri": uri}, "position": {"line": at.0, "character": at.1}}));
+        let calls = e.ask("callHierarchy/incomingCalls", json!({"item": items[0]}));
+        let mut names: Vec<_> = calls.as_array().unwrap().iter().map(|c| c["from"]["name"].as_str().unwrap()).collect();
+        names.sort_unstable();
+        assert_eq!(names, callers, "{items:#}");
+    }
+}
+
+#[test]
+fn a_string_that_looks_like_a_comment_is_none() {
+    let code = "<?php\nclass A {\n    public int $size = 1;\n    function t() {\n        $a = 'src/**';\n        $this->\n    }\n}\n";
+    let mut e = Engine::new("nocomment", &[COMPOSER, ("src/a.php", code)]);
+    e.open("src/a.php");
+    let uri = e.uri("src/a.php");
+    let found = e.ask("textDocument/completion", json!({"textDocument": {"uri": uri}, "position": {"line": 5, "character": 15}}));
+    assert!(found.to_string().contains("size"), "{found}");
+}
+
+#[test]
+fn a_method_of_a_trait_is_used_by_its_other_name() {
+    let code = "<?php\ntrait Tr { public function inc(int $by = 1): static { return $this; } }\nclass Pt { use Tr { inc as protected incr; }\n    function ab() { return $this->incr(by: 2)->inc(by: 3); } }\n";
+    let mut e = Engine::new("alias", &[COMPOSER, ("src/a.php", code)]);
+    e.open("src/a.php");
+    e.check_all();
+    let uri = e.uri("src/a.php");
+    let at = |c: usize| json!({"line": 1, "character": c});
+    let line = code.lines().nth(1).unwrap();
+    let found = e.ask("textDocument/references", json!({"textDocument": {"uri": uri}, "position": at(line.find("inc").unwrap()), "context": {"includeDeclaration": false}}));
+    assert_eq!(found.as_array().unwrap().iter().filter(|r| r["range"]["start"]["line"] == 3).count(), 2, "{found:#}");
+    let edits = e.ask("textDocument/rename", json!({"textDocument": {"uri": uri}, "position": at(line.find("$by").unwrap() + 1), "newName": "$amount"}));
+    assert_eq!(edits.to_string().matches("amount").count(), 3, "{edits:#}");
+}
+
+#[test]
+fn what_overrides_a_method_is_found_below_every_class() {
+    let code = r#"<?php
+interface I { public function m(): int; }
+class A implements I { public function m(): int { return 1; } }
+class B extends A { public function m(): int { return 2; } }
+class C extends B { public function m(): int { return 3; } }
+abstract class S { protected static function t(): int { return 1; } }
+class T extends S { protected static function t(): int { return 1; } }
+class U extends T { protected static function t(): int { return 2; } }
+class V { private function p(): int { return 1; } }
+class W extends V { private function p(): int { return 2; } }
+class X { public function a(B $b): int { return $b->m(); } }
+"#;
+    let mut e = Engine::new("below", &[COMPOSER, ("src/a.php", code)]);
+    e.open("src/a.php");
+    e.check_all();
+    let uri = e.uri("src/a.php");
+    for (line, name, below) in [(1, "m()", vec![2, 3, 4]), (2, "m()", vec![3, 4]), (3, "m()", vec![4]), (4, "m()", vec![]), (5, "t()", vec![6, 7]), (6, "t()", vec![7]), (8, "p()", vec![]), (10, "m()", vec![4])] {
+        let at = json!({"line": line, "character": code.lines().nth(line).unwrap().find(name).unwrap()});
+        let found = e.ask("textDocument/implementation", json!({"textDocument": {"uri": uri}, "position": at}));
+        let list = match found {
+            Value::Array(all) => all,
+            Value::Null => Vec::new(),
+            one => vec![one],
+        };
+        let mut lines: Vec<u64> = list.iter().map(|r| r["range"]["start"]["line"].as_u64().unwrap()).collect();
+        lines.sort_unstable();
+        assert_eq!(lines, below, "{name} in line {line}");
+    }
+}
+
+#[test]
+fn a_check_before_a_call_decides_whose_method_it_is() {
+    let code = r#"<?php
+interface Store { public function put(): void; }
+interface Linked { public function url(string $p): string; }
+class Front {
+    private static ?object $last = null;
+    private static $any;
+    public function __construct(private Store $store) {}
+    public function a(): string { if (! $this->store instanceof Linked) { throw new \LogicException('no'); } return $this->store->url('a'); }
+    public function b(): string { assert($this->store instanceof Linked); return $this->store->url('b'); }
+    public function c(): string { return self::$last instanceof Linked ? self::$last->url('c') : ''; }
+    public function d(): string { if (static::$any instanceof Linked) { return static::$any->url('d'); } return ''; }
+    public function e(): string { if (Front::$any instanceof Linked) { return Front::$any->url('e'); } return ''; }
+}
+"#;
+    let mut e = Engine::new("checked", &[COMPOSER, ("src/a.php", code)]);
+    e.open("src/a.php");
+    e.check_all();
+    let uri = e.uri("src/a.php");
+    let at = json!({"line": 2, "character": code.lines().nth(2).unwrap().find("url").unwrap()});
+    let found = e.ask("textDocument/references", json!({"textDocument": {"uri": uri}, "position": at, "context": {"includeDeclaration": false}}));
+    let mut lines: Vec<u64> = found.as_array().unwrap().iter().map(|r| r["range"]["start"]["line"].as_u64().unwrap()).collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [7, 8, 9, 10, 11], "{found:#}");
+}
+
+#[test]
+fn a_call_on_one_of_several_values_is_a_usage_of_each() {
+    let code = r#"<?php
+class Aa { public ?Aa $next = null; public ?Bb $bb = null; public function m(): int { return 1; } }
+class Bb { public function m(): int { return 2; } }
+function g(?Aa $a, Bb $b, int $k, bool $is): void {
+    ($a ?? $b)->m();
+    ($k ? $a : $b)->m();
+    ($a ?: $b)->m();
+    match ($k) { 1 => $a, 2 => $b, default => throw new Exception }->m();
+    ($a?->next ?? $a?->bb ?? new Bb)->m();
+    ($is ? $is : $b)->m();
+}
+/** @return list<object> */
+function h(string $name): array { $e = strstr($name, '::', true); return $e::cases(); }
+"#;
+    let mut e = Engine::new("either", &[COMPOSER, ("src/a.php", code)]);
+    e.open("src/a.php");
+    let found = e.check_all();
+    assert!(found.iter().all(|(_, codes)| codes.is_empty()), "{found:?}");
+    let uri = e.uri("src/a.php");
+    for (line, used) in [(1, vec![4, 5, 6, 7, 8]), (2, vec![4, 5, 6, 7, 8, 9])] {
+        let at = json!({"line": line, "character": code.lines().nth(line).unwrap().find("m()").unwrap()});
+        let found = e.ask("textDocument/references", json!({"textDocument": {"uri": uri}, "position": at, "context": {"includeDeclaration": false}}));
+        let mut lines: Vec<u64> = found.as_array().unwrap().iter().map(|r| r["range"]["start"]["line"].as_u64().unwrap()).collect();
+        lines.sort_unstable();
+        assert_eq!(lines, used, "{found:#}");
+    }
+}
+
+/// The types come from comments, from what is in an array and from names of classes in variables.
+#[test]
+fn a_call_on_what_is_no_object_by_a_comment_is_a_warning() {
+    let code = r#"<?php
+class Doubted {
+    /** @var string[] */
+    private $nodes = [];
+    private string $class = 'Doubted';
+    /** @var array<string, array{title: string}> */
+    private array $named = [];
+    /** @var int */
+    protected static $counted = [];
+    function a(): mixed { return $this->nodes[1]->label(); }
+    function b(array $d): mixed { return (new $this->class($d))->get(); }
+    function c(): mixed { $p = $this->named; return $p['the first one'][ 'title']->render(); }
+    function d(string $f): mixed { return isset($this->nodes[$f]) ? $this->nodes[$f]->getPublic() : $f; }
+    function e(?callable $c = null): mixed { return isset($c) ? $c->bindTo($this) : null; }
+    function f(string $n): void { static::$counted[$n] = 0; }
+}
+"#;
+    let mut e = Engine::new("doubted", &[COMPOSER, ("src/a.php", code)]);
+    for (_, found) in e.check_all() {
+        assert!(found.is_empty(), "{found:?}");
+    }
+}
+
+/// What throws an `Error` whatever the values are, each tried with PHP.
+#[test]
+fn a_template_knows_what_its_comments_only_say() {
+    let block = "<?php\nclass Block { private $item;\n    /** @return array|null */\n    public function getItem() { return $this->item; } }\n";
+    let page = "<?php /** @var $block \\Block */ ?>\n<?php $item = $block->getItem() ?>\n<p><?= $item->getName() ?></p>\n";
+    let mut e = Engine::new("template", &[COMPOSER, ("src/Block.php", block), ("page.phtml", page)]);
+    e.check_all();
+    assert_eq!(e.errors("page.phtml"), Vec::<String>::new());
+}
+
+#[test]
+fn what_always_fails_when_it_runs_is_told() {
+    let classes = "final class O { public ?O $next = null; function m(): int { return 1; } }\nclass P {}\ninterface I { function m(): int; }\nfinal class F implements ArrayAccess { function offsetExists(mixed $o): bool { return true; } function offsetGet(mixed $o): mixed { return 1; } function offsetSet(mixed $o, mixed $v): void {} function offsetUnset(mixed $o): void {} function __invoke(): int { return 1; } }\nfunction int(int $a): void {}\n";
+    let errors = [
+        "function d(O $o): mixed { return $o[0]; }",
+        "function d(O $o): bool { return isset($o[0]); }",
+        "function d(O $o): void { [$a] = $o; }",
+        "function d(O $o): mixed { return $o(); }",
+        "function d(int $o): mixed { return $o(); }",
+        "function d(): mixed { return clone 5; }",
+        "function d(): void { throw 5; }",
+        "function d(P $o): void { throw $o; }",
+        "function d(P $o): int { return $o + 1; }",
+        "function d(P $o): void { $o++; }",
+        "function d(array $o): int { return $o * 2; }",
+        "function d(array $o, int $n): int { return $n + $o; }",
+        "function d(): int { return 'abc' * 2; }",
+        "function d(int $n): int { return $n % 0; }",
+        "function d(string $s): void { $s[] = 'x'; }",
+        "function d(string $s): string { return $s['x']; }",
+        "function d(string $s): void { unset($s[0]); }",
+        "function d(int $n): void { $n['a'] = 1; }",
+        "function d(P $o): array { return [$o => 1]; }",
+        "function d(array $a, O $o): mixed { return $a[$o]; }",
+        "function d(int $n): array { return [...$n]; }",
+        "function d(int $n): object { return new $n; }",
+        "function d(): Generator { yield from 5; }",
+        "function d(int $n): void { $n->x(); }",
+        "function d(): void { int('a'); }",
+        "function d(): void { int(null); }",
+        "function d(): int { return null; }",
+    ];
+    let warnings = [
+        "function d(P $o): mixed { return $o[0]; }",
+        "function d(P $o): mixed { return $o(); }",
+        "function d(?O $o): mixed { return $o[0]; }",
+        "/** @param O $o */ function d($o) { return $o[0]; }",
+        "function d(?O $o): int { return $o->m(); }",
+        "function d(O $o): int { return $o->next->m(); }",
+        "function d(int $n): void { foreach ($n as $x) { echo $x; } }",
+        "function d(array $a): string { return \"$a\"; }",
+        "function d(int $n): mixed { return $n[0]; }",
+    ];
+    let right = [
+        "function d(F $o): mixed { unset($o[1]); $o[] = 1; $o['a'] = 2; return $o[0] ?? $o(); }",
+        "function d(I $o): mixed { return $o[0]; }",
+        "function d(?O $o): ?int { return $o?->m(); }",
+        "function d(?O $o): int { if (!$o) { return 0; } return $o->m(); }",
+        "function d(?O $o): int { return $o === null ? 0 : $o->m(); }",
+        "function d(?O $o): int { assert($o !== null); return $o->m(); }",
+        "function d(array $a, array $b): array { return $a + $b; }",
+        "function d(array $a, mixed $b): mixed { return $a + $b; }",
+        "function d(string $a, string $b): string { return $a ^ $b; }",
+        "function d(string $s): mixed { return $s[0] . $s['1'] . ($s['x'] ?? ''); }",
+        "function d(string $s): mixed { return $s(); }",
+        "function d(array $c): mixed { return $c(); }",
+        "function d(mixed $o): mixed { return clone $o; }",
+        "function d(SimpleXMLElement $x): mixed { return $x['a'] + $x->b[0] + 1; }",
+        "function d(GMP $x): mixed { return $x + 1; }",
+        "function d(SplObjectStorage $s, O $o): mixed { return $s[$o]; }",
+        "function d(?array $a): mixed { $a[] = 1; return $a[0]; }",
+        "function d(iterable $i): Generator { yield from $i; foreach ($i as $x) { echo $x; } }",
+        "function d(object $o): void { foreach ($o as $x) { echo $x; } }",
+        "function d(Exception $e): void { throw $e; }",
+        "function d(string $n): int { return $n * 2 + '3' + '1e3'; }",
+        "function d(): void { int('12'); }",
+    ];
+    let all: Vec<(&str, Option<u64>)> = errors.iter().map(|c| (*c, Some(1))).chain(warnings.iter().map(|c| (*c, Some(2)))).chain(right.iter().map(|c| (*c, None))).collect();
+    let uses = "use ArrayAccess, Exception, Generator, GMP, SimpleXMLElement, SplObjectStorage;";
+    let files: Vec<(String, String)> = all.iter().enumerate().map(|(i, (code, _))| (format!("src/c{i:03}.php"), format!("<?php\nnamespace N{i};\n{uses}\n{classes}{code}\n"))).collect();
+    let mut given: Vec<(&str, &str)> = files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    given.push(COMPOSER);
+    let mut e = Engine::new("fails", &given);
+    let report = e.ask("workspace/diagnostic", json!({"previousResultIds": []}));
+    let mut wrong = Vec::new();
+    for file in report["items"].as_array().unwrap() {
+        let uri = file["uri"].as_str().unwrap();
+        let (code, severity) = all[uri[uri.len() - 7..uri.len() - 4].parse::<usize>().unwrap()];
+        let found: Vec<_> = file["items"].as_array().unwrap().iter().filter(|d| d["severity"].as_u64() < Some(3)).collect();
+        let worst = found.iter().filter_map(|d| d["severity"].as_u64()).min();
+        if worst != severity {
+            wrong.push(format!("{code}: {worst:?} {:?}", found.iter().map(|d| &d["message"]).collect::<Vec<_>>()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn what_overrides_is_used_where_the_overridden_is_called() {
+    let code = "<?php
+namespace App;
+interface Named { public function name(): string; }
+trait Naming { public function name(): string { return ''; } }
+abstract class Base {
+    protected int $size = 1;
+    abstract protected function build(): int;
+    protected static function make(): int { return 1; }
+    public function run(): int { return $this->build() + static::make() + self::make() + $this->size; }
+}
+class One extends Base {
+    protected int $size = 2;
+    protected function build(): int { return 1; }
+    protected static function make(): int { return parent::make(); }
+}
+class Two extends Base { protected function build(): int { return $this->build(); } }
+class Both implements Named { use Naming; }
+function show(Named $n): string { return $n->name(); }
+class Rule { public function add(int $n): void {} public function lastOne(): int { return 1; } }
+class Rules {
+    /** @var callable(int): bool */
+    private $rule;
+    public function more(): void { if ($this->rule instanceof Rule) { $this->rule->add(1); } }
+    public function last(Rule $r): int { return $r->lastone(); }
+}
+";
+    let mut e = Engine::new("overrides", &[COMPOSER, ("src/a.php", code)]);
+    e.open("src/a.php");
+    e.check_all();
+    let uri = e.uri("src/a.php");
+    let lines: Vec<&str> = code.lines().collect();
+    for (line, name, used) in [(3, "name", vec![17]), (11, "size", vec![8]), (12, "build", vec![8]), (13, "make", vec![8]), (18, "add", vec![22]), (18, "lastOne", vec![23])] {
+        let at = json!({"line": line, "character": lines[line].find(name).unwrap()});
+        let found = e.ask("textDocument/references", json!({"textDocument": {"uri": uri}, "position": at, "context": {"includeDeclaration": false}}));
+        let found: Vec<_> = found.as_array().unwrap().iter().map(|r| r["range"]["start"]["line"].as_u64().unwrap()).collect();
+        assert_eq!(found, used, "{}", lines[line]);
+    }
+}
 
 #[test]
 fn a_property_that_runs_code_is_read_as_often_as_before() {
