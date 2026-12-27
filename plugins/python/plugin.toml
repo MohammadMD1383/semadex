@@ -54,6 +54,14 @@ about = "the project's flake8, Pylint or Ruff"
 problems = ['^@(?P<file>[^:]+):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>\w+): (?P<message>.+?)(?: +\[(?P<code>[^\]]+)\])?$']
 
 [[task]]
+name = "fix"
+when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
+command = ["{plugin}/bin/semadex-python", "run", "fix"]
+about = "[PATH..] [--unsafe-fixes]: mends what Ruff can with the project's rules, and tells what is left"
+problems = ['^@(?P<file>[^:]+):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>\w+): (?P<message>.+?)(?: +\[(?P<code>[^\]]+)\])?$']
+show = true
+
+[[task]]
 name = "format"
 when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
 command = ["{plugin}/bin/semadex-python", "run", "format"]
@@ -84,6 +92,13 @@ name = "remove"
 when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
 command = ["{plugin}/bin/semadex-python", "run", "remove"]
 about = "NAME..: removes packages"
+show = true
+
+[[task]]
+name = "update"
+when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
+command = ["{plugin}/bin/semadex-python", "run", "update"]
+about = "[NAME..]: the newest versions that the project allows, of all packages or of these"
 show = true
 
 [[task]]

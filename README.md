@@ -788,9 +788,10 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   known for sure, in the form that the project's oldest Python reads, and lists what it left open. `--apply` writes it.
 - `run package-api NAME` shows what an installed package or a module offers, with signatures and the first line of each
   description; `run package-api click Command` or `json dumps` shows one thing with all of its text.
+- `run fix` mends what the project's Ruff can by itself, and tells what is left.
 - `run install` makes `.venv` if there is no environment and installs what the project needs, with the groups and extras that its tests
   and development need, with the tool it uses. `run add`,
-  `remove`, `packages`, `outdated`, `why NAME`, `audit` and `build` go to the same tool.
+  `remove`, `update`, `packages`, `outdated`, `why NAME`, `audit` and `build` go to the same tool.
 - `run unused` lists functions, classes, methods and variables that nothing uses, or only tests, files that nothing imports, and
   packages that are asked for and not imported, or the other way round. Public names of a project that others can install count as used
   unless you add `--public`. What decorators register, frameworks load by its place, and settings or templates name is left out.

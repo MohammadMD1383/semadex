@@ -32,6 +32,8 @@ pub fn main(root: &Path, args: &[String]) -> ExitCode {
         "verify" => p.verify(args),
         "install" => p.install(args),
         "add" | "remove" => p.change(task, args),
+        "update" => p.update(args),
+        "fix" => p.fix(args),
         "packages" => p.pip(&["list"], args),
         "outdated" => p.pip(&["list", "--outdated"], args),
         "why" => p.why(args),
@@ -514,6 +516,41 @@ impl Project {
             }
             m => plain(self.need(m)?.arg(task).args(args)),
         }
+    }
+
+    /// The newest versions that the project allows, of all its packages or of these.
+    fn update(&self, args: &[String]) -> Done {
+        match self.manager() {
+            "uv" => {
+                let mut c = self.need("uv")?;
+                c.arg("lock");
+                if args.iter().all(|a| a.starts_with('-')) {
+                    c.arg("--upgrade").args(args);
+                } else {
+                    args.iter().for_each(|a| _ = if a.starts_with('-') { c.arg(a) } else { c.args(["--upgrade-package", a]) });
+                }
+                match plain(&mut c)? {
+                    ExitCode::SUCCESS => self.install(&[]),
+                    failed => Ok(failed),
+                }
+            }
+            "poetry" => plain(self.need("poetry")?.args(["update", "--no-interaction"]).args(args)),
+            m @ ("pdm" | "pipenv") => plain(self.need(m)?.arg("update").args(args)),
+            _ if args.iter().all(|a| a.starts_with('-')) => self.install(&[&["--upgrade".to_string()], args].concat()),
+            _ => self.pip(&["install", "--upgrade"], args),
+        }
+    }
+
+    /// What Ruff can mend by itself, with the project's own rules.
+    fn fix(&self, args: &[String]) -> Done {
+        let p = self.program("ruff").ok_or("no Ruff is installed: `semadex fixes FILE:LINE` has the fix of each finding of `semadex check`")?;
+        let is_path = |a: &String| !a.starts_with('-');
+        let mut c = self.command(p);
+        c.args(["check", "--output-format=concise", "--fix"]).args(args);
+        if !args.iter().any(is_path) {
+            c.arg(".");
+        }
+        ends(&mut c, |l| coded(l, false))
     }
 
     fn pip(&self, what: &[&str], args: &[String]) -> Done {

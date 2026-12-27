@@ -363,6 +363,20 @@ impl Rename<'_> {
 
     /// The parameter in the methods that override its method, and what docstrings and `parametrize` say of it.
     fn parameters(&mut self) -> Result<(), String> {
+        // `@overload` says the same function again and again.
+        let mut again = Vec::new();
+        for (f, r) in self.places() {
+            let s = Source::new(self.db, f);
+            let Kind::Parameter(function) = kind_at(&s, r) else { continue };
+            let list = s.body().iter().find(|b| b.range() == function.range()).map(|_| s.body());
+            let same: Vec<_> = list.into_iter().flatten().filter_map(|b| b.as_function_def_stmt()).filter(|x| x.name.as_str() == function.name.as_str()).collect();
+            if same.iter().any(|x| x.decorator_list.iter().any(|d| s.str(d.range()).ends_with("overload"))) {
+                again.extend(same.iter().flat_map(|x| x.parameters.iter()).filter(|p| p.name().as_str() == self.old).map(|p| (f, p.name().start())));
+            }
+        }
+        if again.len() > 1 {
+            self.follow_all(&again);
+        }
         for (f, r) in self.places() {
             let s = Source::new(self.db, f);
             let Kind::Parameter(function) = kind_at(&s, r) else { continue };
@@ -543,6 +557,10 @@ impl Rename<'_> {
         if !fitting.is_empty() {
             notes.push(format!("not changed, what a protocol ties to it by the name `{}`: {}", self.old, listed(&fitting)));
         }
+        let made_of = if is_local { vec![] } else { self.made_of() };
+        if !made_of.is_empty() {
+            notes.push(format!("not changed, functions named after it: {}", listed(&made_of)));
+        }
         if let Some(place) = self.only_for_types() {
             notes.push(format!("{place} is only there for type checkers: what runs in its place may need the new name too"));
         }
@@ -591,6 +609,30 @@ impl Rename<'_> {
         let fits = |class: &FxHashSet<String>, protocol: &FxHashSet<String>| protocol.is_subset(class);
         let is_told = |(_, names, is_protocol, _): &&&(Place, FxHashSet<String>, bool, String)| own.iter().any(|(_, mine, am_protocol, _)| (*is_protocol && fits(mine, names)) || (*am_protocol && fits(names, mine)));
         others.iter().filter(is_told).map(|(.., place)| place.clone()).collect()
+    }
+
+    /// `visit_Block` for a class `Block`, which `getattr(self, f"visit_{type(node).__name__}")` finds.
+    fn made_of(&self) -> Vec<String> {
+        if !self.old.starts_with(|c: char| c.is_uppercase()) || !self.classes.is_empty() {
+            return vec![];
+        }
+        let (before, after) = (format!("def {}_", self.old), format!("_{}(", self.old));
+        let mut all = Vec::new();
+        for f in self.db.project_files() {
+            let source = source_text(self.db, f);
+            if !source.as_str().contains(&after) && !source.as_str().contains(&before) {
+                continue;
+            }
+            for (n, l) in source.as_str().lines().enumerate() {
+                let Some(name) = l.trim_start().trim_start_matches("async ").strip_prefix("def ").and_then(|l| l.split('(').next()) else { continue };
+                if name.strip_suffix(self.old.as_str()).is_some_and(|b| b.ends_with('_')) || name.strip_prefix(self.old.as_str()).is_some_and(|a| a.starts_with('_')) {
+                    let root = ty_project::Db::project(self.db).root(self.db);
+                    let path = text::disk_path(self.db, f).map_or("", |p| p.strip_prefix(root).unwrap_or(p).as_str());
+                    all.push(format!("`{name}` {path}:{}", n + 1));
+                }
+            }
+        }
+        all
     }
 
     /// Whether the first statements of a file say that it is for a system other than this one:

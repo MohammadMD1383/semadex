@@ -549,6 +549,9 @@ fn a_rename_follows_overrides_strings_and_docstrings() {
     let a = "class A:\n    def go(self, |size=1):\n        \"\"\":param size: the size\"\"\"\n\nclass B(A):\n    def go(self, size=2): return super().go(size=size)\n\nB().go(size=1)\n";
     let now = renamed("n2", &[("a.py", a)], "width").unwrap();
     assert_eq!(now["a.py"], a.replace('|', "").replace("size", "width").replace("the width", "the size"));
+    let a = "from typing import overload\n\n@overload\ndef go(*, |size: int) -> int: ...\n@overload\ndef go(*, size: str) -> str: ...\ndef go(*, size): return size\n\ngo(size=1), go(size='')\n";
+    let now = renamed("n13", &[("a.py", a)], "width").unwrap();
+    assert_eq!(now["a.py"], a.replace('|', "").replace("size", "width"));
     let a = "from functools import partial\n\ndef f(|size): ...\n\ndef g(size): ...\n\npartial(f, size=1), partial(g, size=1)\n";
     let now = renamed("n12", &[("a.py", a)], "width").unwrap();
     assert_eq!(now["a.py"], "from functools import partial\n\ndef f(width): ...\n\ndef g(size): ...\n\npartial(f, width=1), partial(g, size=1)\n");
@@ -1324,6 +1327,22 @@ fn environments_of_a_repository_share_a_library() {
         let defined = e.at("textDocument/definition", &path, &app.replace("class Mine(Tool, Model)", "class Mine(Tool, |Model)"));
         assert!(defined.to_string().contains(&format!("libs/{from}/.venv/")), "{name}: {defined}");
     }
+}
+
+#[test]
+fn a_class_whose_decorator_is_unknown_is_still_a_class() {
+    let a = "import nothere\n\n@nothere.mark()\nclass |Base:\n    def go(self): ...\n\nclass Child(Base): ...\n";
+    let b = "import a\nfrom a import Base as B\n\nclass X(a.Base): ...\n\nclass Y(B):\n    def go(self): ...\n";
+    let mut e = Engine::new("decorated", &[("pyproject.toml", PROJECT), ("a.py", ""), ("b.py", b)]);
+    let items = e.at("textDocument/prepareTypeHierarchy", "a.py", a);
+    let found = e.ask("typeHierarchy/subtypes", json!({"item": items[0]}));
+    let mut names: Vec<&str> = found.as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["Child", "X", "Y"]);
+    let items = e.at("textDocument/prepareTypeHierarchy", "b.py", &b.replace("class Y", "class |Y"));
+    assert_eq!(e.ask("typeHierarchy/supertypes", json!({"item": items[0]}))[0]["name"], "Base");
+    let now = e.at("textDocument/rename", "b.py", &b.replace("def go", "def |go"));
+    assert_eq!(changed(&e, &now).len(), 2);
 }
 
 /// The tutorial of Flask, which is a project of its own below the one of Flask.

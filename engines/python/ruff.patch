@@ -1045,6 +1045,50 @@ index 014e419..037dda9 100644
      let parsed = parsed_module(db, file.python_file(db));
      // Workspace symbol searches scan every project file, so release closed files' ASTs as we go.
      let module = parsed.load_then_clear_on_drop(db);
+diff --git a/crates/ty_ide/src/type_hierarchy.rs b/crates/ty_ide/src/type_hierarchy.rs
+index 207a66b..2ce0a27 100644
+--- a/crates/ty_ide/src/type_hierarchy.rs
++++ b/crates/ty_ide/src/type_hierarchy.rs
+@@ -2,7 +2,7 @@ use crate::Db;
+ use crate::goto::{find_goto_target, find_hierarchy_target};
+ use rayon::prelude::*;
+ use ruff_db::files::File;
+-use ruff_db::parsed::parsed_module;
++use ruff_db::parsed::{ParsedModuleRef, parsed_module};
+ use ruff_python_ast::name::Name;
+ use ruff_text_size::{TextRange, TextSize};
+ use ty_project::parallel::ParallelIteratorExt;
+@@ -37,7 +37,7 @@ pub fn prepare_type_hierarchy(
+     let module = parsed_module(db, file.python_file(db)).load(db);
+     let model = SemanticModel::new(db, file);
+     let goto_target = find_goto_target(&model, &module, offset)?;
+-    let ty = goto_target.inferred_type(&model)?;
++    let ty = class_at(&model, &module, offset, goto_target.inferred_type(&model))?;
+ 
+     let env = model.program_environment();
+     let hierarchy_class = ty_python_semantic::type_hierarchy_prepare(db, &env, ty)?;
+@@ -98,7 +98,20 @@ fn resolve_type_at<'db>(
+     let model = SemanticModel::new(db, file);
+ 
+     let goto_target = find_hierarchy_target(&model, &module, offset)?;
+-    goto_target.inferred_type(&model)
++    class_at(&model, &module, offset, goto_target.inferred_type(&model))
++}
++
++/// The type at a position, or the class there where its decorator hides it.
++fn class_at<'db>(
++    model: &SemanticModel<'db>,
++    module: &ParsedModuleRef,
++    offset: TextSize,
++    ty: Option<Type<'db>>,
++) -> Option<Type<'db>> {
++    let env = model.program_environment();
++    ty.filter(|ty| ty_python_semantic::is_hierarchy_class(model.db(), &env, *ty))
++        .or_else(|| ty_python_semantic::decorated_class_at(model, module, offset))
++        .or(ty)
+ }
+ 
+ fn type_hierarchy_class_to_item<'db>(
 diff --git a/crates/ty_ide/src/unreachable.rs b/crates/ty_ide/src/unreachable.rs
 new file mode 100644
 index 0000000..0da99b0
@@ -1716,10 +1760,31 @@ index 47f05cf..27f11ba 100644
      /// Returns the physical file represented by this program file.
      pub fn file(self, db: &'db dyn Db) -> File {
          self.python_file(db).file(db)
+diff --git a/crates/ty_python_semantic/Cargo.toml b/crates/ty_python_semantic/Cargo.toml
+index abaa3b4..9da63ee 100644
+--- a/crates/ty_python_semantic/Cargo.toml
++++ b/crates/ty_python_semantic/Cargo.toml
+@@ -47,6 +47,7 @@ salsa = { workspace = true, features = ["compact_str", "ordermap"] }
+ schemars = { workspace = true, optional = true }
+ serde = { workspace = true, optional = true }
+ smallvec = { workspace = true }
++stacker = { workspace = true }
+ static_assertions = { workspace = true }
+ strum = { workspace = true }
+ strum_macros = { workspace = true }
 diff --git a/crates/ty_python_semantic/src/lib.rs b/crates/ty_python_semantic/src/lib.rs
-index 468d46c..74ddc68 100644
+index 468d46c..61df8d2 100644
 --- a/crates/ty_python_semantic/src/lib.rs
 +++ b/crates/ty_python_semantic/src/lib.rs
+@@ -46,7 +46,7 @@ pub use ty_site_packages::{
+ pub use types::ide_support::{
+     ImplementationsFinder, ImportAliasResolution, ResolvedDefinition, TypeHierarchyClass,
+     definitions_for_attribute, definitions_for_bin_op, definitions_for_imported_symbol,
+-    definitions_for_name, definitions_for_unary_op, map_stub_definition, type_hierarchy_prepare,
++    definitions_for_name, definitions_for_unary_op, decorated_class_at, is_hierarchy_class, map_stub_definition, type_hierarchy_prepare,
+     type_hierarchy_subtypes, type_hierarchy_supertypes,
+ };
+ pub use types::{
 @@ -152,9 +152,9 @@ impl Default for AnalysisSettings {
  pub enum ReturnTypeInference {
      /// Do not infer return types from function bodies. Unannotated functions
@@ -2818,9 +2883,18 @@ index 0000000..2b582a3
 +    is_standard(db, file).then_some((module_name(db, file)?, name))
 +}
 diff --git a/crates/ty_python_semantic/src/types/class/static_literal.rs b/crates/ty_python_semantic/src/types/class/static_literal.rs
-index 3dc16d4..36c3f51 100644
+index 3dc16d4..ccc0099 100644
 --- a/crates/ty_python_semantic/src/types/class/static_literal.rs
 +++ b/crates/ty_python_semantic/src/types/class/static_literal.rs
+@@ -621,7 +621,7 @@ impl<'db> StaticClassLiteral<'db> {
+     /// ## Note
+     /// Only call this function from queries in the same file or your
+     /// query depends on the AST of another file (bad!).
+-    fn node<'ast>(self, db: &'db dyn Db, module: &'ast ParsedModuleRef) -> &'ast ast::StmtClassDef {
++    pub(crate) fn node<'ast>(self, db: &'db dyn Db, module: &'ast ParsedModuleRef) -> &'ast ast::StmtClassDef {
+         self.body_scope(db).node(db).expect_class().node(module)
+     }
+ 
 @@ -820,7 +820,7 @@ impl<'db> StaticClassLiteral<'db> {
      }
  
@@ -2830,6 +2904,62 @@ index 3dc16d4..36c3f51 100644
          if !self.has_decorators(db) {
              return &[];
          }
+diff --git a/crates/ty_python_semantic/src/types/constraints/solutions.rs b/crates/ty_python_semantic/src/types/constraints/solutions.rs
+index 5a0140a..c152f83 100644
+--- a/crates/ty_python_semantic/src/types/constraints/solutions.rs
++++ b/crates/ty_python_semantic/src/types/constraints/solutions.rs
+@@ -26,6 +26,11 @@ use crate::types::visitor::any_over_type_expanding_aliases;
+ use crate::types::{BoundTypeVarIdentity, BoundTypeVarInstance, Type, UnionType, any_over_type};
+ use crate::{Db, FxIndexMap, FxIndexSet, ProgramEnvironment};
+ 
++/// A path can be as long as there are constraints, and some code has thousands of them.
++fn with_stack<R>(visit: impl FnOnce() -> R) -> R {
++    stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, visit)
++}
++
+ type ProcessNode<'a, 'db, 'budget, B, R> = dyn Fn(
+         &mut SolutionWalker<'db, 'budget>,
+         &mut ConstraintSetStorage<'db>,
+@@ -435,7 +440,9 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
+             node,
+             None,
+             &|this, storage, path, polarity, child| {
+-                this.visit_node_inner(db, env, storage, path, polarity, child, validations)
++                with_stack(|| {
++                    this.visit_node_inner(db, env, storage, path, polarity, child, validations)
++                })
+             },
+         )
+     }
+@@ -931,16 +938,18 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
+                     atom,
+                     Some(fuel),
+                     &|this, storage, path, _, child| {
+-                        this.visit_implied_node(
+-                            db,
+-                            env,
+-                            storage,
+-                            path,
+-                            diagram,
+-                            child,
+-                            fuel,
+-                            process_satisfied,
+-                        )
++                        with_stack(|| {
++                            this.visit_implied_node(
++                                db,
++                                env,
++                                storage,
++                                path,
++                                diagram,
++                                child,
++                                fuel,
++                                process_satisfied,
++                            )
++                        })
+                     },
+                 )
+             }
 diff --git a/crates/ty_python_semantic/src/types/dedicated/pytest.rs b/crates/ty_python_semantic/src/types/dedicated/pytest.rs
 index 04b5464..7f83578 100644
 --- a/crates/ty_python_semantic/src/types/dedicated/pytest.rs
@@ -3421,10 +3551,179 @@ index 0000000..13d915c
 +    })
 +}
 diff --git a/crates/ty_python_semantic/src/types/ide_support.rs b/crates/ty_python_semantic/src/types/ide_support.rs
-index 87479ef..bd98329 100644
+index 87479ef..4e1345b 100644
 --- a/crates/ty_python_semantic/src/types/ide_support.rs
 +++ b/crates/ty_python_semantic/src/types/ide_support.rs
-@@ -2180,7 +2180,19 @@ fn class_literal_to_hierarchy_info<'db>(
+@@ -17,11 +17,12 @@ use crate::types::{
+ use crate::{Db, HasDefinition, HasType, ProgramEnvironment, SemanticModel};
+ use itertools::Either;
+ use ruff_db::files::FileRange;
+-use ruff_db::parsed::parsed_module;
++use ruff_db::parsed::{ParsedModuleRef, parsed_module};
+ use ruff_db::source::source_text;
++use ruff_python_ast::find_node::covering_node;
+ use ruff_python_ast::{self as ast, AnyNodeRef, name::Name};
+ use ruff_python_trivia::NameMatcher;
+-use ruff_text_size::{Ranged, TextRange};
++use ruff_text_size::{Ranged, TextRange, TextSize};
+ use rustc_hash::FxHashSet;
+ use ty_module_resolver::{ImportingFile, Module, ResolverFile};
+ use ty_python_core::definition::{Definition, DefinitionKind};
+@@ -1915,10 +1916,8 @@ pub fn type_hierarchy_supertypes<'db>(
+         return vec![];
+     }
+ 
+-    let mut supertypes: Vec<TypeHierarchyClass<'db>> = class_literal
+-        .explicit_bases(db)
++    let mut supertypes: Vec<TypeHierarchyClass<'db>> = hierarchy_bases(db, env, class_literal)
+         .into_iter()
+-        .filter_map(|base| extract_class_literal(db, env, base))
+         .map(|class_literal| class_literal_to_hierarchy_info(db, class_literal))
+         .collect();
+     // Every class implicitly inherits from `object` when no explicit
+@@ -2006,17 +2005,14 @@ fn direct_subtypes<'db>(
+         let _ast_guard =
+             parsed_module(db, program_file.python_file(db)).load_then_clear_on_drop(db);
+         for &class_ty in reachable_class_literals_in_file(db, program_file) {
+-            let bases = class_ty.explicit_bases(db);
++            let bases = hierarchy_bases(db, &file_env, class_ty);
+             let is_subtype = if target_is_object
+-                && bases.is_empty()
++                && class_ty.explicit_bases(db).is_empty()
+                 && !class_ty.is_known(db, KnownClass::Object)
+             {
+                 true
+             } else {
+-                bases.iter().any(|base| {
+-                    extract_class_literal(db, &file_env, *base)
+-                        .is_some_and(|base_literal| base_literal == target_class)
+-                })
++                bases.contains(&target_class)
+             };
+             if is_subtype {
+                 subtypes.push(class_literal_to_hierarchy_info(db, class_ty));
+@@ -2056,7 +2052,7 @@ fn reachable_class_literals_in_file<'db>(
+         }
+ 
+         // Convert the definition's type into a ClassLiteral, dropping anything that doesn't produce a usable class object.
+-        if let Some(class) = extract_class_literal(db, &env, binding_type(db, definition)) {
++        if let Some(class) = defined_class(db, &env, definition) {
+             classes.push(class);
+         }
+     }
+@@ -2064,6 +2060,111 @@ fn reachable_class_literals_in_file<'db>(
+     classes.into_boxed_slice()
+ }
+ 
++/// The class of a definition, also where nothing tells what its decorator gives back. That nearly
++/// always still is a class with these bases.
++fn defined_class<'db>(
++    db: &'db dyn Db,
++    env: &ProgramEnvironment<'db>,
++    definition: Definition<'db>,
++) -> Option<ClassLiteral<'db>> {
++    if !matches!(definition.kind(db), DefinitionKind::Class(_)) {
++        return None;
++    }
++    extract_class_literal(db, env, binding_type(db, definition)).or_else(|| {
++        let class = infer_definition_types(db, definition).undecorated_type()?;
++        extract_class_literal(db, env, class)
++    })
++}
++
++/// The class that an expression names, whatever its decorator gives back.
++fn named_class<'db>(model: &SemanticModel<'db>, expression: &ast::Expr) -> Option<ClassLiteral<'db>> {
++    let db = model.db();
++    let env = model.program_environment();
++    let definitions = match expression {
++        ast::Expr::Name(name) => definitions_for_name(
++            model,
++            name.id.as_str(),
++            name.into(),
++            ImportAliasResolution::ResolveAliases,
++        ),
++        ast::Expr::Attribute(attribute) => definitions_for_attribute(model, attribute),
++        ast::Expr::Subscript(subscript) => return named_class(model, &subscript.value),
++        _ => return None,
++    };
++    definitions
++        .iter()
++        .filter_map(ResolvedDefinition::definition)
++        .find_map(|definition| defined_class(db, &env, definition))
++}
++
++/// The bases of a class as its project wrote them.
++fn hierarchy_bases<'db>(
++    db: &'db dyn Db,
++    env: &ProgramEnvironment<'db>,
++    class: ClassLiteral<'db>,
++) -> Vec<ClassLiteral<'db>> {
++    let bases = class.explicit_bases(db);
++    let known: Vec<_> = bases
++        .iter()
++        .filter_map(|base| extract_class_literal(db, env, *base))
++        .collect();
++    let (false, Some(class)) = (known.len() == bases.len(), class.as_static()) else {
++        return known;
++    };
++    let file = class.program_file(db);
++    let module = parsed_module(db, file.python_file(db)).load(db);
++    let model = SemanticModel::new(db, file);
++    let mut all = Vec::new();
++    for base in class.node(db, &module).bases() {
++        let named = base
++            .inferred_type(&model)
++            .and_then(|ty| extract_class_literal(db, env, ty))
++            .or_else(|| named_class(&model, base));
++        all.extend(named.filter(|named| !all.contains(named)));
++    }
++    for base in known {
++        if !all.contains(&base) {
++            all.push(base);
++        }
++    }
++    all
++}
++
++/// The class at a position whose type is not known, because nothing tells what its decorator gives back.
++pub fn decorated_class_at<'db>(
++    model: &SemanticModel<'db>,
++    module: &ParsedModuleRef,
++    offset: TextSize,
++) -> Option<Type<'db>> {
++    let db = model.db();
++    let covering = covering_node(module.syntax().into(), TextRange::empty(offset));
++    let class = covering.ancestors().find_map(|node| match node {
++        AnyNodeRef::StmtClassDef(class) => Some(
++            class
++                .name
++                .range()
++                .contains_inclusive(offset)
++                .then(|| defined_class(db, &model.program_environment(), class.definition(model)))
++                .flatten(),
++        ),
++        AnyNodeRef::ExprAttribute(attribute) if attribute.attr.range().contains_inclusive(offset) => {
++            Some(named_class(model, &ast::Expr::Attribute(attribute.clone())))
++        }
++        AnyNodeRef::ExprName(name) => Some(named_class(model, &ast::Expr::Name(name.clone()))),
++        _ => None,
++    });
++    class.flatten().map(Type::ClassLiteral)
++}
++
++/// Whether the type is a class, as far as hierarchies go.
++pub fn is_hierarchy_class<'db>(
++    db: &'db dyn Db,
++    env: &ProgramEnvironment<'db>,
++    ty: Type<'db>,
++) -> bool {
++    extract_class_literal(db, env, ty).is_some()
++}
++
+ /// Extract a `ClassLiteral` from a `Type`, handling various type forms.
+ fn extract_class_literal<'db>(
+     db: &'db dyn Db,
+@@ -2180,7 +2281,19 @@ fn class_literal_to_hierarchy_info<'db>(
  }
  
  pub fn constructor_signature(model: &SemanticModel, call_expr: &ast::ExprCall) -> Option<String> {
@@ -3445,7 +3744,7 @@ index 87479ef..bd98329 100644
      let db = model.db();
      let class_name = function_ty.as_class_literal()?.name(db);
      let env = &model.program_environment();
-@@ -2208,15 +2220,21 @@ pub fn constructor_signature(model: &SemanticModel, call_expr: &ast::ExprCall) -
+@@ -2208,15 +2321,21 @@ pub fn constructor_signature(model: &SemanticModel, call_expr: &ast::ExprCall) -
              .map(|overload| display_sig(&overload.signature));
      }
  

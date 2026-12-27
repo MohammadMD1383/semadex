@@ -17,6 +17,7 @@ struct Debugger {
     output: String,
     logs: Vec<String>,
     answers: Vec<Value>,
+    last: Value,
 }
 
 fn result(m: &Value) -> Result<Value, String> {
@@ -69,7 +70,7 @@ impl Debugger {
                 let _ = sender.send(serde_json::from_slice(&body).unwrap());
             }
         });
-        let mut d = Self { child, to, from, root, seq: 0, output: String::new(), logs: Vec::new(), answers: Vec::new() };
+        let mut d = Self { child, to, from, root, seq: 0, output: String::new(), logs: Vec::new(), answers: Vec::new(), last: Value::Null };
         d.ask("initialize", json!({}));
         d
     }
@@ -94,7 +95,8 @@ impl Debugger {
     }
 
     fn next(&mut self) -> Value {
-        let m = self.from.recv_timeout(Duration::from_secs(90)).expect("the debugger says something");
+        let Ok(m) = self.from.recv_timeout(Duration::from_secs(90)) else { panic!("the debugger says nothing after {:#?}", self.last) };
+        self.last = m.clone();
         if m["event"] == "output" {
             let text = m["body"]["output"].as_str().unwrap();
             if m["body"]["category"] == "console" {
