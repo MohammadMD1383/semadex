@@ -120,6 +120,8 @@ func (s *server) semadexResolve(ctx context.Context, ca *protocol.CodeAction) (b
 	if err := json.Unmarshal(*ca.Data, &data); err != nil || data.Op == "" {
 		return false, nil
 	}
+	ctx, forget := cache.SemadexKeep(ctx)
+	defer forget()
 	refuse := func(err error) (bool, error) {
 		if ctx.Err() != nil {
 			return true, ctx.Err()
