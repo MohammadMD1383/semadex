@@ -674,6 +674,37 @@ fn a_rename_follows_functions_that_are_handed_on() {
 }
 
 #[test]
+fn a_rename_of_a_parameter_sees_through_decorators() {
+    let code = "import functools\n\ndef logged(fn):\n    @functools.wraps(fn)\n    def wrapper(*args, **kwargs): return fn(*args, **kwargs)\n    return wrapper\n\n@logged\ndef total(|price: int, *, count: int = 1): return price * count\n\nclass Cart:\n    @logged\n    def add(self, price: int): return price\n\ntotal(price=2, count=3)\nCart().add(price=1)\n";
+    let now = renamed("wrapped", &[("a.py", code)], "cost").unwrap();
+    assert_eq!(now["a.py"], code.replace("|price: int, *", "cost: int, *").replace("price * count", "cost * count").replace("total(price", "total(cost"));
+    let code = code.replace('|', "").replace("self, price", "self, |price");
+    let now = renamed("wrapped2", &[("a.py", &code)], "cost").unwrap();
+    assert_eq!(now["a.py"], code.replace("|price: int): return price", "cost: int): return cost").replace("add(price", "add(cost"));
+    let mut e = Engine::new("wrapped3", &[("pyproject.toml", PROJECT), ("a.py", "")]);
+    assert_eq!(e.at("textDocument/references", "a.py", &code).as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn a_rename_follows_fixtures_of_the_plugins_that_the_settings_name() {
+    let plugin = "import pytest\n\n@pytest.fixture\ndef clock(): return 1\n";
+    let test = "def test_a(|clock): assert clock\n";
+    let project = format!("{PROJECT}\n[tool.pytest.ini_options]\naddopts = [\"--strict\", \"-p shop.plugin\"]\n");
+    let mut e = Engine::new("plugin", &[("pyproject.toml", &project), ("shop/__init__.py", ""), ("shop/plugin.py", plugin), ("tests/test_b.py", "def test_b(clock): assert clock\n"), ("tests/test_a.py", "")]);
+    assert_eq!(e.at("textDocument/references", "tests/test_a.py", test).as_array().unwrap().len(), 5);
+    let now = e.at("textDocument/rename", "tests/test_a.py", test);
+    assert_eq!(changed(&e, &now).len(), 3);
+}
+
+#[test]
+fn a_rename_follows_a_method_into_what_is_said_of_it() {
+    let a = "class Cart:\n    def |total(self):\n        \"\"\"See help(Cart.total).\"\"\"\n\nclass Big(Cart):\n    \"\"\"`Cart.total(...)` and Bag.total and a.Cart.totals.\"\"\"\n# Cart.total: later\n";
+    let now = renamed("said", &[("a.py", a), ("b.py", "class Cart:\n    \"\"\"Cart.total\"\"\"\n")], "sum").unwrap();
+    assert_eq!(now["a.py"], a.replace('|', "").replace("def total", "def sum").replace("Cart.total)", "Cart.sum)").replace("Cart.total(", "Cart.sum(").replace("Cart.total:", "Cart.sum:"));
+    assert_eq!(now.get("b.py"), None);
+}
+
+#[test]
 fn a_call_through_a_base_class_counts() {
     let code = "class I:\n    def go(self): ...\n    def all(self): self.go()\n\nclass J(I):\n    def |go(self): ...\n\ndef f(i: I, j: J): i.go(), j.go()\n";
     let mut e = Engine::new("through", &[("pyproject.toml", PROJECT), ("a.py", "")]);

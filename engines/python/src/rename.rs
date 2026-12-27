@@ -347,7 +347,7 @@ impl Rename<'_> {
         let all: Vec<&Place> = self.classes.iter().chain(&self.heirs).collect();
         let classes: Vec<_> = all.iter().map(|c| (c.file, c.name)).collect();
         self.found.extend(looked_up(self.db, &self.old, self.keys, &all));
-        self.handed_on(&classes);
+        self.found.extend(named_in_calls(self.db, &self.old, &classes));
         for c in &self.classes {
             let s = Source::new(self.db, c.file);
             for a in members::class_at(&s, c.name).into_iter().flat_map(|c| &c.body).filter_map(|b| b.as_assign_stmt()) {
@@ -401,30 +401,8 @@ impl Rename<'_> {
                 }
             }
         }
-        self.handed_on(&functions);
+        self.found.extend(named_in_calls(self.db, &self.old, &functions));
         Ok(())
-    }
-
-    /// `partial(function, name=1)`, `pool.submit(function, name=1)`, `builds(Class, name=1)`.
-    fn handed_on(&mut self, functions: &[(File, TextRange)]) {
-        if functions.is_empty() {
-            return;
-        }
-        let old = self.old.as_str();
-        let files = self.db.project_files().filter(|f| source_text(self.db, *f).as_str().contains(old));
-        let found = in_each(self.db, files.collect(), |db, file| {
-            let s = Source::new(db, file);
-            let mut p = Partials(old, vec![]);
-            s.body().iter().for_each(|b| p.visit_stmt(b));
-            let targets = |at: TextRange| {
-                let targets = salsa::attach(db, || ty_ide::goto_definition(db, db.program_file(file), at.end() - text::size(1)));
-                targets.into_iter().flat_map(|t| t.value.into_iter()).map(|t| (t.file(), t.focus_range())).collect::<Vec<_>>()
-            };
-            // The function that is called may have a parameter of this name itself.
-            let is_one = |p: &Partial| (p.is_partial || targets(p.name).is_empty()) && p.given.iter().any(|of| targets(*of).iter().any(|t| functions.contains(t)));
-            p.1.into_iter().filter(is_one).map(|p| (file, p.name)).collect::<Vec<_>>()
-        });
-        self.found.extend(found.into_iter().flatten());
     }
 
     /// A stub `a.pyi` next to `a.py` says the same once more.
@@ -559,6 +537,9 @@ impl Rename<'_> {
         if let Some(place) = self.only_for_types() {
             notes.push(format!("{place} is only there for type checkers: what runs in its place may need the new name too"));
         }
+        if let Some((f, r)) = places.iter().find(|(f, _)| self.only_elsewhere(*f)) {
+            notes.push(format!("{} is for another operating system: code that reaches it only there may still use the old name", Source::new(self.db, *f).place(r.start())));
+        }
         if !quoted.is_empty() {
             notes.push(format!("not changed, strings that may mean it: {}", listed(&quoted)));
         }
@@ -566,6 +547,15 @@ impl Rename<'_> {
             notes.push(format!("not changed, documentation that may mean it: {}", listed(&told)));
         }
         Ok((change, (!notes.is_empty()).then(|| notes.join("\n"))))
+    }
+
+    /// Whether the first statements of a file say that it is for a system other than this one:
+    /// `assert sys.platform == "win32" or not TYPE_CHECKING`.
+    fn only_elsewhere(&self, file: File) -> bool {
+        let text = source_text(self.db, file);
+        let here = if cfg!(target_os = "macos") { "darwin" } else { "linux" };
+        let says = |l: &str, how: &str| l.contains(&format!("sys.platform {how} \"{here}\"")) || l.contains(&format!("sys.platform {how} '{here}'"));
+        text.as_str().lines().any(|l| l.starts_with("assert ") && !says(l, "==") && (says(l, "!=") || l.contains("sys.platform == ")))
     }
 
     /// A function in `if TYPE_CHECKING:` that has the name, or a parameter of it.
@@ -668,7 +658,10 @@ impl Rename<'_> {
             let s = Source::new(db, file);
             let mut m = Mentions { s: &s, old: &old, full: &full, is_member, is_home: homes.contains(&file), classes: vec![], edits: vec![], bare: vec![] };
             s.body().iter().for_each(|b| m.visit_stmt(b));
-            s.parsed.tokens(db).iter().filter(|t| t.kind() == ruff_python_ast::token::TokenKind::Comment).for_each(|t| m.paths(t.range()));
+            s.parsed.tokens(db).iter().filter(|t| t.kind() == ruff_python_ast::token::TokenKind::Comment).for_each(|t| {
+                m.paths(t.range());
+                m.members(t.range());
+            });
             (file, m.edits, m.bare.into_iter().map(|r| (r, s.place(r.start()))).collect::<Vec<_>>())
         });
         let mut bare = Vec::new();
@@ -706,6 +699,38 @@ impl Rename<'_> {
         }
         bare.into_iter().filter(|(file, r, _)| !self.found.iter().any(|(f, x)| f == file && r.contains_range(*x))).map(|(_, _, p)| p).collect()
     }
+}
+
+/// The function that takes the parameter at a place.
+pub fn function_of(db: &ProjectDatabase, file: File, at: TextRange) -> Option<TextRange> {
+    match kind_at(&Source::new(db, file), at) {
+        Kind::Parameter(f) => Some(f.name.range()),
+        _ => None,
+    }
+}
+
+/// Where the parameter is named, though ty doesn't see it: `partial(function, name=1)`,
+/// `pool.submit(function, name=1)`, `builds(Class, name=1)`, and `function(name=1)` where a decorator
+/// hides what the function takes.
+pub fn named_in_calls(db: &ProjectDatabase, old: &str, functions: &[(File, TextRange)]) -> Vec<(File, TextRange)> {
+    if functions.is_empty() {
+        return vec![];
+    }
+    let names: Vec<String> = functions.iter().map(|(f, r)| source_text(db, *f).as_str()[*r].to_string()).collect();
+    let files = db.project_files().filter(|f| source_text(db, *f).as_str().contains(old));
+    let found = in_each(db, files.collect(), |db, file| {
+        let s = Source::new(db, file);
+        let mut p = Partials(old, vec![], &names);
+        s.body().iter().for_each(|b| p.visit_stmt(b));
+        let targets = |at: TextRange| {
+            let targets = salsa::attach(db, || ty_ide::goto_definition(db, db.program_file(file), at.end() - text::size(1)));
+            targets.into_iter().flat_map(|t| t.value.into_iter()).map(|t| (t.file(), t.focus_range())).collect::<Vec<_>>()
+        };
+        // The function that is called may have a parameter of this name itself.
+        let is_one = |p: &Partial| (p.is_partial || targets(p.name).is_empty()) && p.given.iter().any(|of| targets(*of).iter().any(|t| functions.contains(t)));
+        p.1.into_iter().filter(is_one).map(|p| (file, p.name)).collect::<Vec<_>>()
+    });
+    found.into_iter().flatten().collect()
 }
 
 /// Classes connected through what they inherit.
@@ -939,12 +964,17 @@ struct Partial {
     is_partial: bool,
 }
 
-struct Partials<'a>(&'a str, Vec<Partial>);
+struct Partials<'a>(&'a str, Vec<Partial>, &'a [String]);
 
 impl<'n> SourceOrderVisitor<'n> for Partials<'_> {
     fn enter_node(&mut self, node: AnyNodeRef<'n>) -> TraversalSignal {
         if let AnyNodeRef::ExprCall(c) = node {
-            let given: Vec<TextRange> = c.arguments.args.iter().filter(|a| matches!(a, Expr::Name(_) | Expr::Attribute(_))).map(|a| a.range()).collect();
+            let is_called = match &*c.func {
+                Expr::Name(n) => self.2.iter().any(|f| *f == n.id.as_str()),
+                Expr::Attribute(a) => self.2.iter().any(|f| *f == a.attr.as_str()),
+                _ => false,
+            };
+            let given: Vec<TextRange> = c.arguments.args.iter().chain(is_called.then_some(&*c.func)).filter(|a| matches!(a, Expr::Name(_) | Expr::Attribute(_))).map(|a| a.range()).collect();
             let is_partial = matches!(&*c.func, Expr::Name(ast::ExprName { id, .. }) | Expr::Attribute(ast::ExprAttribute { attr: ast::Identifier { id, .. }, .. }) if id.starts_with("partial"));
             let named = c.arguments.keywords.iter().filter_map(|k| k.arg.as_ref()).filter(|a| a.as_str() == self.0);
             self.1.extend(named.filter(|_| !given.is_empty()).map(|a| Partial { given: given.clone(), name: a.range(), is_partial }));
@@ -1032,8 +1062,25 @@ impl Mentions<'_, '_, '_> {
         }
     }
 
+    /// `Cart.total(…)` in text, where the module knows the class.
+    fn members(&mut self, at: TextRange) {
+        let text = self.s.str(at);
+        let is_word = |c: char| c == '_' || c.is_alphanumeric();
+        for full in self.full.iter().filter(|_| self.is_member) {
+            let Some(class) = full.rsplit('.').nth(1) else { continue };
+            let short = format!("{class}.{}", self.old);
+            let mut places = text.match_indices(&short).map(|(i, _)| i).filter(|i| !text[..*i].ends_with(|c| is_word(c) || c == '.' || c == '/') && !text[i + short.len()..].starts_with(is_word)).peekable();
+            let is_known = || crate::scopes::bound(self.s.body()).iter().any(|(n, _)| n == class);
+            let has_its_own = || !self.is_home && self.s.body().iter().any(|b| matches!(b, Stmt::ClassDef(c) if c.name.as_str() == class));
+            if places.peek().is_some() && is_known() && !has_its_own() {
+                self.edits.extend(places.map(|i| TextRange::at(at.start() + text::size(i + class.len() + 1), text::size(self.old.len()))));
+            }
+        }
+    }
+
     fn docstring(&mut self, at: TextRange) {
         self.paths(at);
+        self.members(at);
         let text = self.s.str(at);
         let mut from = 0;
         while let Some(i) = text[from..].find('`') {

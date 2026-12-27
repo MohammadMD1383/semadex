@@ -68,6 +68,10 @@ fn members(db: &ProjectDatabase, file: File, at: TextSize, with_declaration: boo
     let (file, own) = *declared.first()?;
     let name = source_text(db, file).as_str()[own].to_string();
     all.extend(rename::fields_looked_up(db, &name, &declared));
+    if name != "self" && name != "cls" {
+        let functions: Vec<_> = declared.iter().filter_map(|(f, r)| Some((*f, rename::function_of(db, *f, *r)?))).collect();
+        all.extend(rename::named_in_calls(db, &name, &functions));
+    }
     let mut seen = FxHashSet::default();
     all.retain(|p| seen.insert(*p));
     // What sets a property is another function of the same name.

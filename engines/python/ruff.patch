@@ -2147,7 +2147,7 @@ index 04b5464..7f83578 100644
      FixtureBinding, FixtureExposure, FixtureNameSource, fixture_bindings_for_parameter,
      fixture_exposures_for_definition, pytest_global_plugin_files, pytest_registered_plugin_files,
 diff --git a/crates/ty_python_semantic/src/types/dedicated/pytest/fixtures.rs b/crates/ty_python_semantic/src/types/dedicated/pytest/fixtures.rs
-index d973aa7..224f1f0 100644
+index d973aa7..e1af87c 100644
 --- a/crates/ty_python_semantic/src/types/dedicated/pytest/fixtures.rs
 +++ b/crates/ty_python_semantic/src/types/dedicated/pytest/fixtures.rs
 @@ -67,12 +67,13 @@ use ty_python_core::{
@@ -2176,10 +2176,25 @@ index d973aa7..224f1f0 100644
  ///
  /// The resolution implemented here matches what pytest will actually resolve at
  /// runtime for context A, but not necessarily for context B. To see why,
-@@ -226,6 +227,19 @@ pub fn fixture_bindings_for_parameter<'db>(
+@@ -226,6 +227,34 @@ pub fn fixture_bindings_for_parameter<'db>(
          }
      }
  
++    // Plugins that the project's settings name.
++    for plugin in pytest_configured_plugin_files(db, conftest_cutoff.to_path_buf(), program)
++        .iter()
++        .rev()
++    {
++        let bindings = bindings_in_search_scope(
++            db,
++            &request,
++            FixtureSearchScope::Scope(global_scope(db, *plugin)),
++        );
++        if !bindings.is_empty() {
++            return bindings;
++        }
++    }
++
 +    // Sixth, search the plugins that other installed packages register. Pytest loads them after its
 +    // own plugins, so their fixtures take precedence.
 +    for plugin in pytest_installed_plugin_files(db, program) {
@@ -2196,7 +2211,7 @@ index d973aa7..224f1f0 100644
      // Finally, search installed core plugins in reverse registration order.
      if !BUILTIN_FIXTURE_NAMES.contains(&request.name.as_str()) {
          return Box::default();
-@@ -251,6 +265,129 @@ pub fn fixture_bindings_for_parameter<'db>(
+@@ -251,6 +280,129 @@ pub fn fixture_bindings_for_parameter<'db>(
      Box::default()
  }
  
@@ -2326,10 +2341,53 @@ index d973aa7..224f1f0 100644
  /// A pytest fixture request and the fixture selected by static fixture lookup.
  #[derive(Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
  pub struct FixtureBinding<'db> {
-@@ -639,6 +776,64 @@ pub fn pytest_global_plugin_files<'db>(
+@@ -639,6 +791,107 @@ pub fn pytest_global_plugin_files<'db>(
          .map_or_default(|file| pytest_global_plugin_files_from_config(db, file))
  }
  
++/// Returns the plugins that the settings of a project name: `addopts = "-p shop.testing"`, and those
++/// that it offers to others through the entry point `pytest11`.
++#[allow(clippy::needless_pass_by_value, reason = "Salsa owns the query key")]
++#[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
++fn pytest_configured_plugin_files<'db>(
++    db: &'db dyn Db,
++    root: SystemPathBuf,
++    program: Program<'db>,
++) -> Box<[ProgramFile<'db>]> {
++    let mut names: Vec<String> = Vec::new();
++    for settings in ["pyproject.toml", "pytest.ini", "pytest.toml", "setup.cfg", "tox.ini"] {
++        let Ok(file) = system_path_to_file(db, root.join(settings)) else {
++            continue;
++        };
++        let text = read_source_text(db, file);
++        let mut is_offered = false;
++        for line in text.as_str().lines().map(str::trim) {
++            if line.starts_with('[') {
++                is_offered = line.contains("entry-points") && line.contains("pytest11");
++            } else if is_offered && let Some((_, name)) = line.split_once('=') {
++                names.push(name.to_owned());
++            }
++            let mut words = line.split(|c: char| c.is_whitespace() || "\"',[]=".contains(c));
++            while let Some(word) = words.next() {
++                if word == "-p" {
++                    names.extend(words.find(|word| !word.is_empty()).map(str::to_owned));
++                } else if let Some(name) = word.strip_prefix("-p").filter(|name| !name.is_empty()) {
++                    names.push(name.to_owned());
++                }
++            }
++        }
++    }
++    names
++        .iter()
++        .filter_map(|name| {
++            let name = name.trim_matches(|c: char| c.is_whitespace() || "\"',".contains(c));
++            let name = ModuleName::new(name.split(':').next()?)?;
++            let module = resolve_real_module_confident(db, program.resolver_environment(db), &name)?;
++            Some(ProgramFile::new(db, module.file(db)?, program))
++        })
++        .collect()
++}
++
 +/// Returns the plugins that installed packages register through the entry point `pytest11`.
 +fn pytest_installed_plugin_files<'db>(
 +    db: &'db dyn Db,
