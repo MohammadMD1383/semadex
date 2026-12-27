@@ -35,6 +35,15 @@ func (c *Cart) Total() (sum int) {
 }
 
 func Crash(c *Cart) int { return len(c.Items) }
+
+type Shape interface{ Area() int }
+type Sq struct{ S int }
+
+func (q Sq) Area() int { return q.S * q.S }
+
+func Hold(s Shape) int {
+	return 1
+}
 `,
 	"shop/shop_test.go": `package shop
 
@@ -47,6 +56,13 @@ func TestTotal(t *testing.T) {
 }
 
 func TestCrash(t *testing.T) { Crash(nil) }
+
+func TestHold(t *testing.T) {
+	var s Shape = Sq{S: 4}
+	if Hold(s) != 1 {
+		t.Fatal()
+	}
+}
 `,
 	"other/other_test.go": "package other\n\nimport \"testing\"\n\nfunc TestOther(t *testing.T) {}\n",
 	"server/main.go": `package main
@@ -108,6 +124,24 @@ func main() {
 	q := &Point{3, 4}
 	fmt.Println(q.Escapes())
 	fmt.Println(total)
+}
+`,
+	"eval/main.go": `package main
+
+import "fmt"
+
+type Shape interface{ Area() int }
+type Sq struct{ S int }
+type Live struct{ N int }
+
+func (q Sq) Area() int    { return q.S * q.S }
+func (l Live) Double() int { return l.N * 2 }
+
+func main() {
+	var s Shape = Sq{S: 3}
+	var l any = Live{N: 5}
+	fmt.Println(l.(Live).Double())
+	fmt.Println(s)
 }
 `,
 	"broken/main.go": "package main\n\nfunc main() { missing() }\n",
@@ -239,6 +273,8 @@ func begin(t *testing.T, program, dir, how string, arguments map[string]any, bre
 	file := "shop/shop.go"
 	if command, _ := arguments["command"].([]string); strings.Contains(strings.Join(command, " "), "limits") {
 		file = "limits/main.go"
+	} else if strings.Contains(strings.Join(command, " "), "eval") {
+		file = "eval/main.go"
 	}
 	c.ask("initialize", map[string]any{"adapterID": "go", "linesStartAt1": true, "columnsStartAt1": true, "pathFormat": "path"})
 	c.send(how, arguments)
@@ -418,4 +454,74 @@ func TestSession(t *testing.T) {
 			t.Errorf("stopped in %s, line %v", name, line)
 		}
 	})
+	t.Run("eval", func(t *testing.T) {
+		// Package main: unqualified type assertion, combined with call, dead interface method, and missing type.
+		c := start(t, program, dir, "go run ./eval", map[string]any{"line": 16})
+		id, _, _ := c.top(c.until("stopped"))
+		if r := c.ask("evaluate", map[string]any{"expression": "s.(Sq).S", "frameId": id}); r["result"] != "3" {
+			t.Errorf("s.(Sq).S: %v", r)
+		}
+		if r := c.ask("evaluate", map[string]any{"expression": "l.(Live).Double()", "frameId": id}); r["result"] != "10" {
+			t.Errorf("l.(Live).Double(): %v", r)
+		}
+		for _, expr := range []string{"s.Area()", "s.(Sq).Area()"} {
+			r := c.ask("evaluate", map[string]any{"expression": expr, "frameId": id})
+			if failed, _ := r["failed"].(string); !strings.Contains(failed, "has no member Area") || !strings.Contains(failed, "never calls is not in it") {
+				t.Errorf("%s: %v", expr, r)
+			}
+		}
+		if r := c.ask("evaluate", map[string]any{"expression": "s.(Sq).Missing", "frameId": id}); strings.Contains(fmt.Sprint(r["failed"]), "never calls is not in it") {
+			t.Errorf("field error should not mention missing function: %v", r)
+		}
+		if r := c.ask("evaluate", map[string]any{"expression": "s.(NoSuch).S", "frameId": id}); !strings.Contains(fmt.Sprint(r["failed"]), "no type entry found") || strings.Contains(fmt.Sprint(r["failed"]), "use 'types'") {
+			t.Errorf("s.(NoSuch).S: %v", r)
+		}
+		c.ask("disconnect", map[string]any{"terminateDebuggee": true})
+
+		// Non-main package (`example.com/m/shop`): unqualified type uses the frame's package.
+		c = start(t, program, dir, "go test ./shop -run TestHold", map[string]any{"line": 25})
+		id, name, _ := c.top(c.until("stopped"))
+		if name != "shop.Hold" {
+			t.Fatalf("stopped in %s", name)
+		}
+		if r := c.ask("evaluate", map[string]any{"expression": "s.(Sq).S", "frameId": id}); r["result"] != "4" {
+			t.Errorf("shop s.(Sq).S: %v", r)
+		}
+		if r := c.ask("evaluate", map[string]any{"expression": "s.Area()", "frameId": id}); !strings.Contains(fmt.Sprint(r["failed"]), "never calls is not in it") {
+			t.Errorf("shop s.Area(): %v", r)
+		}
+		c.ask("disconnect", map[string]any{"terminateDebuggee": true})
+	})
+}
+
+func TestQualifyAndHint(t *testing.T) {
+	for _, tc := range []struct {
+		expr, pkg, want string
+		ok              bool
+	}{
+		{"s.(Sq).S", "main", "s.(main.Sq).S", true},
+		{"call s.(Sq).Area()", "shop", "call s.(shop.Sq).Area()", true},
+		{"s.(*Sq).S", "main", "s.(*main.Sq).S", true},
+		{"s.([]Sq)", "shop", "s.([]shop.Sq)", true},
+		{"s.(int)", "main", "s.(int)", false},
+		{"s.(data)", "main", "s.(data)", false},
+		{"s.(other.Sq).S", "main", "s.(other.Sq).S", false},
+	} {
+		got, ok := qualifyTypes(tc.expr, tc.pkg)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("qualifyTypes(%q, %q) = (%q, %v), want (%q, %v)", tc.expr, tc.pkg, got, ok, tc.want, tc.ok)
+		}
+	}
+	if !missingFunction("s has no member Area", "s.Area()") {
+		t.Error("expected missingFunction for s.Area()")
+	}
+	if !missingFunction("(s).(main.Sq) has no member Area", "call s.(main.Sq).Area()") {
+		t.Error("expected missingFunction for call s.(main.Sq).Area()")
+	}
+	if missingFunction("s has no member Missing", "s.Missing") {
+		t.Error("unexpected missingFunction for field access")
+	}
+	if missingFunction("s has no member Missing", "f(s.Missing)") {
+		t.Error("unexpected missingFunction for field inside call arg")
+	}
 }
