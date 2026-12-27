@@ -102,7 +102,7 @@ impl File<'_> {
         offset(n.end())
     }
 
-    fn slice(&self, n: P<Node>) -> &'static str {
+    pub fn slice(&self, n: P<Node>) -> &'static str {
         &self.text[self.start(n)..self.end(n)]
     }
 

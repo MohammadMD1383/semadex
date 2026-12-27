@@ -287,6 +287,20 @@ impl<'a> Module<'a> {
         self.semantic.symbol_references(s).map(|r| (self.semantic.reference_span(r).start as usize, r.is_write())).collect()
     }
 
+    /// Whether a variable gets another value after the file has loaded. Who takes it with
+    /// `require` keeps the value that it had then.
+    fn changes_later(&self, s: SymbolId) -> bool {
+        self.semantic.symbol_references(s).filter(|r| r.is_write()).any(|r| {
+            self.semantic.nodes().ancestor_kinds(r.node_id()).any(|k| matches!(k, AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)))
+        })
+    }
+
+    /// Where a symbol is used outside of functions.
+    fn uses_at_once(&self, s: SymbolId) -> Vec<usize> {
+        let nested = |r: &&oxc_semantic::Reference| self.semantic.nodes().ancestor_kinds(r.node_id()).any(|k| matches!(k, AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)));
+        self.semantic.symbol_references(s).filter(|r| !nested(r)).map(|r| self.semantic.reference_span(r).start as usize).collect()
+    }
+
     /// From the comments above a statement, if they touch it, to its end.
     pub fn with_comments(&self, at: &Range<usize>) -> Range<usize> {
         let mut start = at.start;
@@ -360,7 +374,7 @@ impl<'a> Module<'a> {
         let first = self.top.iter().take_while(|t| self.text[t.at.clone()].starts_with(['v', 'c', 'l']) && !self.text[t.at.clone()].starts_with("class"));
         match first.filter(|t| !t.requires.is_empty()).last() {
             Some(t) => (t.at.end, true),
-            None => (self.top.first().map_or(self.text.len(), |t| self.with_comments(&t.at).start), false),
+            None => (self.top.first().map_or(self.text.trim_end().len(), |t| self.with_comments(&t.at).start), false),
         }
     }
 
@@ -373,7 +387,7 @@ impl<'a> Module<'a> {
                 e.at.end = at;
                 e.text = lines.to_owned();
             }
-            None => edits.push(Edit { at: at..at, text: if after { format!("\n{lines}") } else { format!("{lines}\n\n") } }),
+            None => edits.push(Edit { at: at..at, text: if after { format!("\n{lines}") } else if self.top.is_empty() { format!("\n\n{lines}") } else { format!("{lines}\n\n") } }),
         }
     }
 
@@ -622,10 +636,20 @@ fn importer(m: &Module, moved: &[String], this: bool, old: &Path, new: &Path) ->
         }
     }
     if let Some(at) = line_at.filter(|_| !needed.is_empty()) {
-        // Joined with a `require` of the same file.
-        let line = m.require_line(&needed, &m.path_to(new));
-        let text = if at.is_empty() { format!("\n{line}") } else { line };
-        out.edits.push(Edit { at, text });
+        // Joined with a `require` of the same file, so that all load in the order they had.
+        let there = m.top.iter().find_map(|t| Some((t, t.requires.iter().find(|r| r.simple && !r.whole && !r.names.is_empty() && leads_to(m.path, &r.module, new))?)));
+        let near = |t: &Top| m.top.iter().filter(|b| b.at.start >= at.start && b.at.end <= t.at.start).all(|b| !b.requires.is_empty() && b.declares.is_empty());
+        if let Some((_, r)) = there.filter(|(t, r)| near(t) && !m.text[r.pattern_at.clone()].contains('\n')) {
+            let now = m.text[r.pattern_at.clone()].trim_end_matches('}').trim_end().trim_end_matches(',');
+            out.edits.push(Edit { at: r.pattern_at.clone(), text: format!("{now}, {} }}", needed.join(", ")) });
+            if !at.is_empty() {
+                out.edits.push(m.lines_out(at));
+            }
+        } else {
+            let line = m.require_line(&needed, &m.path_to(new));
+            let text = if at.is_empty() { format!("\n{line}") } else { line };
+            out.edits.push(Edit { at, text });
+        }
     }
     // `require('./old')` in other places, `import`, mocks, and whatever else names the file.
     for n in m.semantic.nodes().iter() {
@@ -663,7 +687,11 @@ struct Parts {
     code: String,
     /// What the new file has to export, and does not by its own code.
     exports: Vec<String>,
+    /// Names that it had from the file it goes to.
+    home: Vec<String>,
     needs_old: bool,
+    /// Only functions, which are there before anything runs.
+    lazy: bool,
     /// The code has `exports.a = ...` in it.
     own: bool,
 }
@@ -684,6 +712,7 @@ fn split(m: &Module, moved: &Moved, keep: bool, new: &Path) -> Result<Parts, Ref
     let mut edits: Vec<Edit> = Vec::new();
     let mut requires: Vec<(Vec<String>, String)> = Vec::new();
     let mut from_old: Vec<(SymbolId, String)> = Vec::new();
+    let mut home: Vec<String> = Vec::new();
 
     for (i, t) in m.top.iter().enumerate().filter(|(i, _)| !moved.statements.contains(i)) {
         for r in &t.requires {
@@ -708,6 +737,7 @@ fn split(m: &Module, moved: &Moved, keep: bool, new: &Path) -> Result<Parts, Ref
                 if used.iter().any(|b| b.imported.as_deref() != Some(b.local.as_str())) {
                     return Err("it uses names of the other file under other names".into());
                 }
+                home.extend(locals);
                 continue;
             }
             if let Some(name) = package(&r.module).filter(|n| has_package(old, n) && !has_package(new, n)) {
@@ -724,6 +754,9 @@ fn split(m: &Module, moved: &Moved, keep: bool, new: &Path) -> Result<Parts, Ref
                 return Err(format!("it assigns `{name}`, which only works in its own file"));
             }
             if uses.iter().any(|(at, _)| inside(*at)) {
+                if m.changes_later(*s) {
+                    return Err(format!("it uses `{name}`, which changes, and with `require` another file only sees its first value"));
+                }
                 from_old.push((*s, name.clone()));
             }
         }
@@ -753,6 +786,9 @@ fn split(m: &Module, moved: &Moved, keep: bool, new: &Path) -> Result<Parts, Ref
     for &s in &moved.symbols {
         let name = scoping.symbol_name(s);
         let used = m.uses(s).iter().any(|(at, _)| !inside(*at) && !is_entry(*at));
+        if used && m.changes_later(s) {
+            return Err(format!("`{name}` changes, and with `require` the rest of this file would only see its first value"));
+        }
         if used || keep && public.iter().any(|p| p == name) {
             to_old.push(name.to_owned());
         }
@@ -846,12 +882,13 @@ fn split(m: &Module, moved: &Moved, keep: bool, new: &Path) -> Result<Parts, Ref
         }
         code += p;
     }
+    let lazy = moved.statements.iter().all(|i| ["function", "async function"].iter().any(|w| m.text[m.top[*i].at.clone()].starts_with(w)));
     if elsewhere && ["__dirname", "__filename"].iter().any(|w| code.contains(w)) {
         return Err("it uses the place of its own file".into());
     }
     let mut exports: Vec<String> = moved.symbols.iter().map(|s| scoping.symbol_name(*s).to_owned()).filter(|n| public.contains(n) || to_old.contains(n)).collect();
     exports.retain(|n| !own_exports.contains(n));
-    Ok(Parts { old: edits, requires, code, exports, needs_old, own: !own_exports.is_empty() })
+    Ok(Parts { old: edits, requires, code, exports, home, needs_old, lazy, own: !own_exports.is_empty() })
 }
 
 /// Exports more names in the way the file does it.
@@ -900,6 +937,9 @@ fn receive(m: &Module, moved: &[String], this: bool, old: &Path, parts: &Parts) 
     let mut lines: Vec<&str> = Vec::new();
     let scoping = m.semantic.scoping();
     let bound = |n: &str| scoping.symbol_ids().find(|s| scoping.symbol_name(*s) == n && scoping.symbol_scope_id(*s) == scoping.root_scope_id());
+    if let Some(n) = parts.home.iter().find(|n| bound(n).is_some_and(|s| m.changes_later(s))) {
+        return Err(format!("it uses the first value of `{n}`, which changes in that file"));
+    }
     for n in moved {
         let from_old = m.top.iter().flat_map(|t| &t.requires).filter(|r| leads_to(m.path, &r.module, old)).flat_map(|r| &r.names).any(|b| b.local == *n);
         if bound(n).is_some() && !from_old {
@@ -918,19 +958,48 @@ fn receive(m: &Module, moved: &[String], this: bool, old: &Path, parts: &Parts) 
         if let Some(n) = names.iter().find(|n| bound(n).is_some()) {
             return Err(format!("`{n}` means something else in that file"));
         }
+        // `const { a } = require('./b')` is there already.
+        let wanted = line.split_once(" = ").and_then(|(left, _)| left.split_once("{ ")?.1.strip_suffix(" }"));
+        let same = m.top.iter().flat_map(|t| &t.requires).find(|r| r.simple && !r.whole && !r.names.is_empty() && !m.text[r.pattern_at.clone()].contains('\n') && value(&format!("={}", &m.text[r.value_at.clone()])) == value(line));
+        if let (Some(names), Some(r)) = (wanted, same) {
+            let at = &r.pattern_at;
+            let add = |list: &str| format!("{}, {names} }}", list.trim_end_matches('}').trim_end().trim_end_matches(','));
+            if let Some(e) = edits.edits.iter_mut().find(|e| e.at == *at && e.text.ends_with('}')) {
+                e.text = add(&e.text);
+                continue;
+            }
+            if !edits.edits.iter().any(|e| e.at.start < at.end && at.start < e.at.end) {
+                edits.edits.push(Edit { at: at.clone(), text: add(&m.text[at.clone()]) });
+                continue;
+            }
+        }
         lines.push(line);
     }
     if !lines.is_empty() {
         m.add_requires(&mut edits.edits, &lines.join("\n"));
     }
     let more = export_more(m, &parts.exports)?;
-    // Before the list of exports.
+    // What needs it while the file loads comes after it.
+    let early = m.top.iter().filter(|_| !parts.lazy && !parts.own).find(|t| {
+        moved.iter().filter_map(|n| bound(n)).any(|s| m.uses_at_once(s).iter().any(|at| t.at.contains(at)))
+    });
     let last = m.object.as_ref().and_then(|o| m.top.iter().find(|t| t.at.contains(&o.start)));
+    let tight = |at: usize| if m.text[..at].ends_with('\n') && !m.text[..at].ends_with("\n\n") && !m.text[..at].ends_with("\n\r\n") { "\n" } else { "" };
+    if let Some(t) = early.filter(|t| last.is_none_or(|l| l.at != t.at)) {
+        let below = |n: &&String| m.top.iter().filter(|b| b.at.start >= t.at.start && !m.text[b.at.clone()].starts_with("function")).any(|b| b.declares.iter().any(|(_, d)| d == *n));
+        if let Some(n) = parts.home.iter().find(below) {
+            return Err(format!("line {} needs it while that file loads, and it needs `{n}`, which comes later", m.line(t.at.start)));
+        }
+        let at = m.with_comments(&t.at).start;
+        edits.edits.push(Edit { at: at..at, text: format!("{}{}\n\n", tight(at), parts.code.trim_end()) });
+        edits.edits.extend(more);
+        return Ok(edits.edits);
+    }
+    // Before the list of exports.
     match last {
         Some(t) => {
             let at = m.with_comments(&t.at).start;
-            let tight = m.text[..at].ends_with('\n') && !m.text[..at].ends_with("\n\n") && !m.text[..at].ends_with("\n\r\n");
-            edits.edits.push(Edit { at: at..at, text: format!("{}{}\n\n", if tight { "\n" } else { "" }, parts.code.trim_end()) });
+            edits.edits.push(Edit { at: at..at, text: format!("{}{}\n\n", tight(at), parts.code.trim_end()) });
         }
         None => {
             let end = m.text.trim_end().len();
@@ -1064,7 +1133,8 @@ pub fn resolve(e: &Engine, action: &Value, old: &Path, new: &Path) -> Answer {
         let f = f.strip_prefix(e.root()).unwrap_or(&f).display().to_string();
         return Err(failure(format!("the new file would need the old one, which loads `{f}`, which would need the new one")));
     }
-    if let Some(t) = &there {
+    let blank = there.as_ref().is_none_or(|t| t.trim().is_empty());
+    if let Some(t) = there.as_ref().filter(|_| !blank) {
         let allocator = Allocator::default();
         let other = Module::read(&allocator, new, t).ok_or_else(gone)?;
         let edits = receive(&other, &exported, this, old, &parts).map_err(failure)?;
@@ -1083,29 +1153,31 @@ pub fn resolve(e: &Engine, action: &Value, old: &Path, new: &Path) -> Answer {
         changed.push((target.clone(), edits_json(t, edits)));
     }
     let mut out = Vec::new();
-    if there.is_none() {
-        out.push(json!({"kind": "create", "uri": target}));
-        let mut text = String::new();
+    if blank {
+        if there.is_none() {
+            out.push(json!({"kind": "create", "uri": target}));
+        }
+        let mut code = String::new();
         for d in &m.prologue {
-            text += &format!("{d}\n\n");
+            code += &format!("{d}\n\n");
         }
         if !parts.requires.is_empty() {
-            text += &format!("{}\n\n", parts.requires.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n"));
+            code += &format!("{}\n\n", parts.requires.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n"));
         }
-        text += &format!("{}\n", parts.code.trim_end());
+        code += &format!("{}\n", parts.code.trim_end());
         if !parts.exports.is_empty() {
             // As the old file does it, unless the code brings its own.
-            text += "\n";
+            code += "\n";
             match m.each.filter(|_| m.object.is_none() || parts.own) {
-                Some(how) => text.extend(parts.exports.iter().map(|n| format!("{how}.{n} = {n}{}\n", m.semicolon()))),
-                None => text += &format!("module.exports = {{ {} }}{}\n", parts.exports.join(", "), m.semicolon()),
+                Some(how) => code.extend(parts.exports.iter().map(|n| format!("{how}.{n} = {n}{}\n", m.semicolon()))),
+                None => code += &format!("module.exports = {{ {} }}{}\n", parts.exports.join(", "), m.semicolon()),
             }
         }
         if source.contains("\r\n") {
-            text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+            code = code.replace("\r\n", "\n").replace('\n', "\r\n");
         }
-        let start = json!({"line": 0, "character": 0});
-        changed.push((target, json!([{"range": {"start": start, "end": start}, "newText": text}])));
+        let now = there.unwrap_or_default();
+        changed.push((target, json!([{"range": text::range(&now, 0, now.len()), "newText": code}])));
     }
     changed.push((uri.to_owned(), edits_json(&source, parts.old)));
     out.extend(changed.into_iter().map(|(uri, edits)| json!({"textDocument": {"uri": uri, "version": null}, "edits": edits})));

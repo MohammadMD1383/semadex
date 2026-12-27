@@ -1434,6 +1434,41 @@ fn commonjs_code_takes_its_requires_along_and_users_follow() {
 }
 
 #[test]
+fn commonjs_code_moves_to_where_it_means_the_same() {
+    let files = [
+        ("a.js", "const out = [];\nlet total = 0;\nfunction add(n) { total += n; return out; }\nfunction read() { return total; }\nclass Base { constructor(a, b) { this.a = a; } }\nfunction log(v) { out.push(v); }\nmodule.exports = { out, total, add, read, Base, log };\n"),
+        ("b.js", "const { log, Base } = require('./a');\nclass Sub extends Base {}\nmodule.exports = { Sub };\n"),
+        ("c.js", "const { log, total, Base } = require('./a');\nconst { Sub } = require('./b');\nfunction f() { return total; }\nlog(new Base(1, 2));\nmodule.exports = { f, Sub };\n"),
+    ];
+    // `total` has another value by then, which `require` does not tell.
+    assert!(move_to(&files, "a.js", "read", "d").unwrap_err().contains("`total`, which changes"));
+    assert!(move_to(&files, "c.js", "f()", "a").unwrap_err().contains("the first value of `total`"));
+    // What extends it comes after it, and no second `require` of a file.
+    let out = move_to(&files, "a.js", "Base", "b").unwrap();
+    assert!(out["b.js"].starts_with("const { log } = require('./a');\n\nclass Base {") || out["b.js"].starts_with("const { log } = require('./a');\nclass Base {"), "{}", out["b.js"]);
+    assert!(out["c.js"].starts_with("const { log, total } = require('./a');\nconst { Sub, Base } = require('./b');\nfunction"), "{}", out["c.js"]);
+    let out = move_to(&files, "a.js", "log(v)", "b").unwrap();
+    assert!(out["b.js"].starts_with("const { Base, out } = require('./a');\nclass Sub"), "{}", out["b.js"]);
+}
+
+#[test]
+fn what_runs_a_constructor_is_found_through_require() {
+    let mut e = Engine::on(&[
+        ("a.js", "class A {\n  constructor(p, q) { this.p = p; }\n}\nfunction tick(n) { return n; }\nmodule.exports = { A };\nexports.tick = tick;\n"),
+        ("b.js", "const { A, tick } = require('./a');\nclass B extends A { constructor() { super(1, 2); } }\nclass C extends A {}\nconst a = require('./a');\nmodule.exports = [new A(1, 2), new B(), new C(3, 4), new a.A(5, 6), tick(1)];\n"),
+        ("c.js", "const { tick } = require('./a');\ntick(2);\n"),
+    ]);
+    e.open("a.js");
+    let lines = |v: &Value| v.as_array().unwrap().iter().filter(|l| l["uri"].as_str().unwrap().ends_with("b.js")).map(|l| l["range"]["start"]["line"].as_u64().unwrap()).collect::<Vec<_>>();
+    let mut class = lines(&e.at("textDocument/references", "a.js", "A {", json!({"context": {"includeDeclaration": false}})));
+    class.sort();
+    assert_eq!(class, [0, 1, 2, 4, 4]);
+    let mut made = lines(&e.at("textDocument/references", "a.js", "constructor", json!({"context": {"includeDeclaration": false}})));
+    made.sort();
+    assert_eq!(made, [1, 4, 4, 4]);
+}
+
+#[test]
 fn commonjs_code_stays_where_files_would_load_each_other() {
     let files = [
         ("a.js", "const n = 1;\nfunction f() { return n; }\nfunction g() { return f() + n; }\nlet count = 0;\nfunction up() { count++; }\nexports.g = g;\nexports.h = function () { return exports.g(); };\nmodule.exports.k = f;\n"),

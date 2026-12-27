@@ -4,7 +4,7 @@
 //! same declaration are added.
 
 use crate::{Answer, Engine, text};
-use crate::refactor::{File, node_at, with_file};
+use crate::refactor::{File, node_at, scope, with_file};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{AssignmentTargetPropertyIdentifier, BindingProperty};
 use oxc_ast_visit::{Visit, walk};
@@ -12,7 +12,8 @@ use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 use serde_json::{Value, json};
 use std::path::Path;
-use tsrs_ast::Kind;
+use tsrs_ast::{self as ast, Kind, Node};
+use tsrs_core::P;
 
 pub fn is_js(uri: &str) -> bool {
     matches!(Path::new(uri).extension().and_then(|e| e.to_str()), Some("js" | "cjs" | "mjs" | "jsx"))
@@ -50,10 +51,44 @@ fn declared_in_js(e: &Engine, p: &Value) -> Result<Option<(String, Vec<Value>)>,
         twins.extend(twin.map(|(_, name)| json!({"uri": uri, "range": text::range(&source, name, name + word.len())})));
     }
     declared.extend(twins);
+    // From other files, a class leads to its name in `module.exports = { A }`.
+    let mut files: Vec<String> = declared.iter().filter_map(|d| d["uri"].as_str()).filter(|u| is_js(u)).map(str::to_owned).collect();
+    files.sort();
+    files.dedup();
+    for uri in files {
+        for (name, value) in offered(e, &uri, &word)? {
+            let l = json!({"uri": uri, "range": name});
+            if !declared.iter().any(|d| same(d, &l)) && definitions(e, &uri, &value)?.iter().any(|d| declared.iter().any(|k| same(k, d))) {
+                declared.push(l);
+            }
+        }
+    }
     // What ECMAScript modules export, TypeScript finds by itself.
     let mut asked = declared.iter().filter_map(|d| d["uri"].as_str()).filter(|u| is_js(u));
     let js = !word.is_empty() && asked.any(|u| e.text(u).is_some_and(|t| t.contains("exports") || !crate::untyped::pairs(u, &t, Some(&word)).is_empty()));
     Ok(js.then_some((word, declared)))
+}
+
+/// Where `module.exports = { word }` or `{ word: word }` offers a name, and where its value starts.
+fn offered(e: &Engine, uri: &str, word: &str) -> Result<Vec<(Value, Value)>, Value> {
+    if word.is_empty() || e.text(uri).is_none_or(|t| !t.contains("exports")) {
+        return Ok(Vec::new());
+    }
+    with_file(e, uri, |f| {
+        let text = f.text;
+        let places = text::mentions(text, word).filter_map(|at| {
+            let n = node_at(f, &(at..at + word.len()))?;
+            let p = n.parent().filter(|p| p.name() == Some(n))?;
+            let value = match p.kind() {
+                Kind::ShorthandPropertyAssignment => n,
+                Kind::PropertyAssignment => p.initializer().filter(|v| v.kind() == Kind::Identifier && v.text() == word)?,
+                _ => return None,
+            };
+            let to = p.parent()?.parent().filter(|b| b.kind() == Kind::BinaryExpression)?;
+            matches!(f.slice(to.as_binary_expression().left), "module.exports" | "exports").then(|| (text::range(text, at, at + word.len()), text::position(text, f.start(value))))
+        });
+        places.collect()
+    })
 }
 
 /// Mentions of `word` in JavaScript files that resolve to one of `declared` and are not `known`.
@@ -88,7 +123,73 @@ pub fn references(e: &Engine, p: &Value) -> Answer {
     }
     let more = crate::through::missing(e, p, &found)?;
     found.extend(more);
+    for l in constructed(e, p)? {
+        if !found.iter().any(|k| same(k, &l)) {
+            found.push(l);
+        }
+    }
     Ok(Value::Array(found))
+}
+
+/// What runs the constructor at a position: `new A()` and `super()`, where files take the class
+/// with `require`. TypeScript finds only those in files that import it.
+fn constructed(e: &Engine, p: &Value) -> Result<Vec<Value>, Value> {
+    let uri = p["textDocument"]["uri"].as_str().unwrap_or("");
+    let named = |f: &File, class: P<Node>| {
+        let name = class.name().or_else(|| class.parent().filter(|p| p.kind() == Kind::VariableDeclaration).and_then(|p| p.name()))?;
+        Some(text::position(f.text, f.start(name)))
+    };
+    if !is_js(uri) || e.text(uri).is_none_or(|t| text::word_at(&t, text::offset(&t, &p["position"])) != "constructor") {
+        return Ok(Vec::new());
+    }
+    let first = with_file(e, uri, |f| {
+        let at = text::offset(f.text, &p["position"]);
+        let n = ast::find_ancestor(node_at(f, &(at..at))?, |n| n.kind() == Kind::Constructor)?;
+        named(f, n.parent()?)
+    })?;
+    let mut classes: Vec<(String, Value)> = first.map(|at| (uri.to_owned(), at)).into_iter().collect();
+    let (mut out, mut next) = (Vec::new(), 0);
+    while let Some((uri, at)) = classes.get(next).cloned() {
+        next += 1;
+        let of = references(e, &json!({"textDocument": {"uri": uri}, "position": at, "context": {"includeDeclaration": false}}))?;
+        for l in list(of) {
+            let uri = l["uri"].as_str().unwrap_or("").to_owned();
+            if !is_js(&uri) {
+                continue;
+            }
+            let (calls, below) = with_file(e, &uri, |f| {
+                let range = text::offset(f.text, &l["range"]["start"])..text::offset(f.text, &l["range"]["end"]);
+                let Some(name) = node_at(f, &range) else { return (Vec::new(), None) };
+                let whole = name.parent().filter(|p| p.kind() == Kind::PropertyAccessExpression && p.name() == Some(name)).unwrap_or(name);
+                let Some(user) = whole.parent() else { return (Vec::new(), None) };
+                match user.kind() {
+                    Kind::NewExpression if user.expression() == Some(whole) => (vec![l["range"].clone()], None),
+                    Kind::ExpressionWithTypeArguments => {
+                        let Some(class) = ast::find_ancestor(user, |n| matches!(n.kind(), Kind::ClassDeclaration | Kind::ClassExpression)) else { return (Vec::new(), None) };
+                        if !class.members().iter().any(|m| m.kind() == Kind::Constructor) {
+                            return (Vec::new(), named(f, class));
+                        }
+                        let mut supers = Vec::new();
+                        scope::walk(class, &mut |n| {
+                            if n.kind() == Kind::CallExpression && n.expression().is_some_and(|c| c.kind() == Kind::SuperKeyword) {
+                                let start = f.start(n);
+                                supers.push(text::range(f.text, start, start + "super".len()));
+                            }
+                            // Those of a class within it are its own.
+                            n == class || !matches!(n.kind(), Kind::ClassDeclaration | Kind::ClassExpression)
+                        });
+                        (supers, None)
+                    }
+                    _ => (Vec::new(), None),
+                }
+            })?;
+            out.extend(calls.into_iter().map(|r| json!({"uri": uri, "range": r})));
+            if let Some(at) = below.map(|at| (uri.clone(), at)).filter(|c| !classes.contains(c)) {
+                classes.push(at);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Where a rename edits a file, whichever of the two forms of `WorkspaceEdit` it uses.
@@ -215,12 +316,14 @@ fn renamed(e: &Engine, p: &Value) -> Answer {
     let mut more = crate::through::missing(e, p, &edited(&edit))?;
     let (word, declared) = declared_in_js(e, p)?.unwrap_or_default();
     // Only `exports.name = ...`. For `module.exports = { name }` tsrs keeps the exported name.
-    let exported = declared.iter().any(|d| {
+    // And not for a variable that takes the name out of the module, which is renamed alone.
+    let now = edited(&edit);
+    let exported = declared.iter().filter(|d| now.iter().any(|n| same(n, d))).any(|d| {
         let source = d["uri"].as_str().and_then(|u| e.text(u)).unwrap_or_default();
         source[..text::offset(&source, &d["range"]["start"])].ends_with("exports.")
     });
     if exported {
-        more.extend(missing(e, &word, &declared, &edited(&edit))?);
+        more.extend(missing(e, &word, &declared, &now)?);
     }
     for l in more {
         let uri = l["uri"].as_str().unwrap_or("");
