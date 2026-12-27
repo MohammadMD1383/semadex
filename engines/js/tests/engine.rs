@@ -654,6 +654,8 @@ fn a_variable_is_inlined_with_the_parentheses_it_needs() {
     // Without semicolons `g()\n(...)` would be a call.
     let out = refactor("a.ts", "declare const g: () => void\nconst h«» = () => {}\ng()\nh()\n", inline).unwrap();
     assert_eq!(out, "declare const g: () => void\ng()\n;(() => {})()\n");
+    let out = refactor("a.ts", "declare const c: boolean\nconst h«» = () => {}\nif (c)\n  h()\n", inline).unwrap();
+    assert_eq!(out, "declare const c: boolean\nif (c)\n  (() => {})()\n");
     let refused = |code: &str| refactor("a.ts", code, inline).unwrap_err();
     assert!(refused("let i = 0;\nconst j«» = i + 1;\ni++;\nconsole.log(j);\n").contains("depends on `i`"));
     assert!(refused("const l«»: number[] = [];\nl.push(1);\nconsole.log(l);\n").contains("anew each time"));
@@ -689,6 +691,212 @@ fn an_inlined_variable_keeps_the_order_of_what_is_done() {
     refused("  const a«» = tick(1);\n  return c && a;", "may not run");
     refused("  const a«» = tick(1);\n  if (c) return 0;\n  return a;", "may leave");
     ok("  const a«» = [1, 2].map((x) => x * 2).join();\n  const s = \"x\".trim();\n  return c ? a : s;", "return c ? [1, 2].map((x) => x * 2).join() : s;");
+}
+
+/// Issue 129.
+#[test]
+fn overloads_become_one_signature() {
+    let join = |code: &str| refactor("a.ts", code, "Join ").unwrap();
+    assert_eq!(join("export function «»f(a: string): void;\nexport function f(a: string, b: number): void;\nexport function f(a: string, b?: number) {}\n"), "export function f(a: string, b?: number): void;\nexport function f(a: string, b?: number) {}\n");
+    assert_eq!(join("export interface I {\n  /** One. */\n  f(a: string): void;\n  /**\n   * Two.\n   */\n  «»f(a: () => void): void;\n  g: 1;\n}\n"), "export interface I {\n  /**\n   * One.\n   *\n   * Two.\n   */\n  f(a: string | (() => void)): void;\n  g: 1;\n}\n");
+    assert_eq!(join("export class C {\n  constructor«»();\n  constructor(a: string, b: number);\n  constructor(...a: unknown[]) {}\n}\n"), "export class C {\n  constructor(...args: [] | [a: string, b: number]);\n  constructor(...a: unknown[]) {}\n}\n");
+    let refused = refactor("a.ts", "declare function «»f(a: string): string;\ndeclare function f(a: number): number;\n", "Join ").unwrap_err();
+    assert!(refused.contains("line 2 returns something else"), "{refused}");
+}
+
+#[test]
+fn what_a_parent_class_has_in_another_form_can_be_repaired() {
+    let mut e = Engine::on(&[("a.ts", "class A {\n  n = 1;\n  get v() { return 1; }\n  set v(x: number) {}\n}\nexport class B extends A {\n  v = 3;\n  f() { return super.n; }\n}\n")]);
+    for (name, title) in [("v = 3", "Convert to getter and setter"), ("n; }", "Read it from `this`")] {
+        let p = e.at("textDocument/diagnostic", "a.ts", name, json!({}));
+        let line = if name == "n; }" { 7 } else { 6 };
+        let d = p["items"].as_array().unwrap().iter().find(|d| d["range"]["start"]["line"] == line).unwrap().clone();
+        let offers = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": e.uri("a.ts")}, "range": d["range"], "context": {"diagnostics": [d]}}));
+        assert!(offers.as_array().unwrap().iter().any(|o| o["title"] == title && o["kind"] == "quickfix"), "{offers}");
+    }
+}
+
+#[test]
+fn a_constant_does_not_come_before_what_was_done_first() {
+    let head = "declare function tick(n: number): number;\nclass G {\n  n = 0;\n  k = 1;\n  get w() { return ++this.n; }\n}\ndeclare const g: G;\n";
+    let extract = |line: &str| refactor("a.ts", &format!("{head}export function f(x: number) {{\n  {line}\n}}\n"), "Extract to constant in enclosing");
+    for ok in ["return tick(1) + «tick(2) * 0»;", "return x + «tick(2)»;", "return g.k + «tick(2)»;", "g.n = «tick(2)»;", "console.log(\"a\", «g.w»);"] {
+        let r = extract(ok);
+        assert_eq!(r.is_ok(), !ok.contains("tick(1)"), "{ok}: {r:?}");
+    }
+    for bad in ["return tick(1) + «g.w»;", "return g.n - «tick(2)»;", "g.n += «g.w»;", "return tick(1) + «g.n»;"] {
+        let r = extract(bad);
+        assert!(r.as_ref().is_err_and(|e| e.contains("comes before it")), "{bad}: {r:?}");
+    }
+    assert!(refactor("a.ts", &format!("{head}export function f() {{\n  const «»o = new G();\n  return o.w + o.w;\n}}\n"), "Destructure").unwrap_err().contains("each time it is read"));
+}
+
+/// jQuery's own minified file, which TypeScript 7 can't read.
+#[test]
+fn in_is_an_operator_in_a_function_in_the_head_of_a_for() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"allowJs": true}}"#),
+        ("a.js", "var n, e = {};\nfor (!(function () { n in e || 1; })(); ; ) break;\nfor (var x = () => { if (n) n in e; else 2; for (n in e); }; ; ) break;\n"),
+    ]);
+    assert_eq!(errors(&mut e, "a.js"), Vec::<String>::new());
+}
+
+#[test]
+fn an_extracted_assignment_keeps_the_value_it_starts_from() {
+    let r = refactor("a.ts", "declare function g(n: number): number;\nexport function f(c: boolean) {\n  let a: number;\n  if (c) a = 1;\n  else a = 2;\n  «[a, a] = [g(a), 0];»\n  return a;\n}\n", "Extract to function in module scope").unwrap();
+    assert!(r.contains("a = fresh(a);") && r.contains("function fresh(a: number) {\n  [a, a] = [g(a), 0];\n  return a;"), "{r}");
+    let r = refactor("a.ts", "export function* f() {\n  «yield 1»;\n}\n", "Extract to constant in enclosing").unwrap();
+    assert!(r.contains("const fresh: unknown = yield 1;"), "{r}");
+}
+
+#[test]
+fn an_inlined_object_keeps_the_type_it_was_declared_with() {
+    let at = |line: &str| refactor("a.ts", &format!("interface R {{ a: number; b?: number; f?: (n: number) => number }}\ndeclare function g(r: R): void;\nexport function h() {{\n  const r«»: R = {{ a: 1, f: (n) => n }};\n  {line}\n}}\n"), "Inline variable").unwrap();
+    assert!(at("return r.b;").contains("return ({ a: 1, f: (n) => n } as R).b;"), "{}", at("return r.b;"));
+    assert!(at("g(r);").contains("g({ a: 1, f: (n) => n });"), "{}", at("g(r);"));
+    assert!(at("return r;").contains("return ({ a: 1, f: (n) => n } as R);"), "{}", at("return r;"));
+}
+
+#[test]
+fn what_is_extracted_shares_nothing_that_changes() {
+    let r = refactor("a.ts", "declare function t(n: number): number;\nexport function f(n: number) {\n  const g = () => n;\n  «n--;\n  t(g());»\n  return n;\n}\n", "Extract to function in module scope");
+    assert!(r.as_ref().is_err_and(|e| e.contains("line 3 shares `n`")), "{r:?}");
+    let r = refactor("a.js", "function f() {\n  for (let i = 0; i < 3; «i++») f();\n}\n", "Extract to function in module scope");
+    assert!(r.as_ref().is_err_and(|e| e.contains("used elsewhere")), "{r:?}");
+    let later = "declare function later(n: number): Promise<number>;\nexport async function f() {\n";
+    let r = refactor("a.ts", &format!("{later}  return «later(await later(1))».then((x) => x);\n}}\n"), "Extract to function in module scope");
+    assert!(r.as_ref().is_err_and(|e| e.contains("promise")), "{r:?}");
+    let r = refactor("a.ts", &format!("{later}  «const p = later(await later(1));»\n  return p.then((x) => x);\n}}\n"), "Extract to function in module scope");
+    assert!(r.as_ref().is_err_and(|e| e.contains("promise")), "{r:?}");
+    let r = refactor("a.js", "function T() {}\nObject.defineProperty(T.prototype, \"g\", { get: function () { return 1; } });\nfunction f() {\n  const «»o = new T();\n  return o.g + o.p;\n}\n", "Destructure");
+    assert!(r.as_ref().is_err_and(|e| e.contains("each time")), "{r:?}");
+}
+
+/// Issue 291.
+#[test]
+fn a_rename_leaves_what_a_re_export_goes_on_offering() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "module": "esnext", "target": "esnext", "moduleResolution": "bundler", "types": []}}"#),
+        ("a.ts", "export function one() { return 1 }\n"),
+        ("i.ts", "export { one } from \"./a\";\n"),
+        ("s.ts", "export * from \"./a\";\n"),
+        ("use.ts", "import { one } from \"./i\";\nimport * as ns from \"./i\";\nimport * as a from \"./a\";\nimport * as s from \"./s\";\none(); ns.one(); a.one(); s.one(); type T = typeof ns.one;\nexport async function f() {\n  const { one } = await import(\"./i\");\n  import(\"./i\").then((m) => m.one());\n  import(\"./i\").then(({ one }) => one());\n  const { one: o } = a;\n  return [one, o];\n}\nexport type U = T;\n"),
+    ]);
+    e.open("use.ts");
+    let r = e.at("textDocument/rename", "a.ts", "one", json!({"newName": "ONE"}));
+    let text = |f: &str| {
+        applied(&std::fs::read_to_string(e.root.join(f)).unwrap(), &r["changes"][e.uri(f)])
+    };
+    assert_eq!(text("i.ts"), "export { ONE as one } from \"./a\";\n");
+    let used = text("use.ts");
+    assert!(used.contains("one(); ns.one(); a.ONE(); s.ONE(); type T = typeof ns.one;"), "{used}");
+    assert!(used.contains("const { one } = await") && used.contains("m.one()") && used.contains("({ one }) => one()") && used.contains("const { ONE: o } = a;"), "{used}");
+}
+
+/// Issue 294: without types only what is plain to see.
+#[test]
+fn plain_javascript_that_always_throws_is_told() {
+    let code = "\
+class O { constructor(a) { this.x = a } static s() {} }
+O(); Map();
+const q = undefined; q.x;
+const [x] = 5; for (const y of 5) {}
+const s = 1; s();
+new (() => 1)();
+x1; let x1 = 1;
+1n + 1;
+class C extends O { constructor() { this.x = 1 } }
+new RegExp(\"(\");
+const ob = { a: 1 }; for (const k of ob) ob();
+E1; class E1 {}
+";
+    let fine = "\
+class O { constructor(a) { this.x = a } }
+class D extends O { constructor() { return {}; } }
+class E extends O { constructor() { throw new Error(\"abstract\"); } }
+let z = 1; z = () => 2; z();
+function later() { return t2; } const t2 = 1; later();
+const m = new Map(); for (const [a, b] of m) z(a, b);
+const f = function () { this.a = 1; }; new f();
+const w = {}; w[Symbol.iterator] = function* () {}; for (const v of w) z(v);
+new RegExp(\"[\\\\w-]+\", \"g\"); new RegExp(z);
+const nn = null; nn?.y;
+";
+    let mut e = Engine::on(&[("package.json", r#"{"dependencies": {"gone": "1"}}"#), ("a.js", code), ("b.js", fine)]);
+    let found = errors(&mut e, "a.js");
+    let lines: std::collections::BTreeSet<&str> = found.iter().map(|f| f.split(' ').next().unwrap()).collect();
+    assert_eq!(lines.len(), 11, "{found:?}");
+    assert_eq!(errors(&mut e, "b.js"), Vec::<String>::new());
+}
+
+#[test]
+fn a_move_makes_no_files_wait_for_each_other() {
+    let files = [
+        ("lib.ts", "export function log(s: string) { return s; }\nexport class Thing {}\nexport function lone() { return 1; }\n"),
+        ("box.ts", "import { Thing, log } from \"./lib\";\n\nexport class Box extends Thing {\n  a = log(\"a\");\n}\n"),
+        ("use.ts", "import { Box } from \"./box\";\nimport { log } from \"./lib\";\nexport const use = () => [new Box(), log(\"u\")];\n"),
+        ("far.ts", "import { log } from \"./lib\";\nexport const far = () => log(\"f\");\n"),
+    ];
+    // `lib.ts` would load `box.ts`, which extends a class of it, or `box.ts` one that is loading it.
+    let lib = [files[0], files[1], files[2], files[3], ("late.ts", "import { log } from \"./lib\";\nimport { Box } from \"./box\";\nexport function make() { return [new Box(), log(\"m\")]; }\n")];
+    let r = move_to(&lib, "late.ts", "make", "lib");
+    assert!(r.as_ref().is_err_and(|e| e.contains("`box.ts` needs `Thing` of `lib.ts`")), "{r:?}");
+    let r = move_to(&files, "lib.ts", "Thing", "use");
+    assert!(r.as_ref().is_err_and(|e| e.contains("`box.ts` needs `Thing` of `use.ts`")), "{r:?}");
+    // A circle in which the right one always comes first does no harm.
+    let two = [("a.ts", "export const one = 1;\nexport function give() { return one; }\nexport const g = () => give();\n"), ("b.ts", "import { g, give } from \"./a\";\nexport const n = [g(), give()];\n")];
+    move_to(&two, "a.ts", "give", "b").unwrap();
+    let out = move_to(&files, "lib.ts", "Thing", "box").unwrap();
+    assert!(out["box.ts"].find("class Thing").unwrap() < out["box.ts"].find("class Box").unwrap(), "{}", out["box.ts"]);
+    assert!(move_to(&files, "lib.ts", "lone", "far").is_ok());
+}
+
+/// A lone `\r` is no end of a line for the core, so it must be none for the engine.
+#[test]
+fn a_lone_carriage_return_moves_nothing() {
+    let mut e = Engine::on(&[("a.ts", "let a = 1;\r let b = a;\nexport const c: string = b;\n")]);
+    assert_eq!(errors(&mut e, "a.ts"), ["2 2322"]);
+}
+
+/// Issue 286.
+#[test]
+fn callers_of_a_constructor_are_those_of_super_too() {
+    let mut e = Engine::on(&[("a.ts", "export class C {\n  constructor(n: number) {}\n}\nclass D extends C {\n  constructor() { super(1); }\n}\nclass E extends C {}\nexport const make = () => new C(2);\nexport const other = () => new E(3);\n")]);
+    for name in ["constructor(n", "C {"] {
+        let item = e.at("textDocument/prepareCallHierarchy", "a.ts", name, json!({}))[0].clone();
+        let found = e.ask("callHierarchy/incomingCalls", json!({"item": item}));
+        let mut names: Vec<&str> = found.as_array().unwrap().iter().map(|c| c["from"]["name"].as_str().unwrap()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["constructor", "make", "other"], "{found}");
+    }
+}
+
+#[test]
+fn a_config_far_away_wins_over_a_guess() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"files": [], "references": [{"path": "./src/tsconfig.node.json"}]}"#),
+        ("src/tsconfig.node.json", r#"{"compilerOptions": {"composite": true}, "include": ["node"], "references": [{"path": "./tsconfig.src.json"}]}"#),
+        ("src/tsconfig.src.json", r#"{"compilerOptions": {"composite": true}, "include": ["core"]}"#),
+        ("src/node/n.ts", "export {};\n"),
+        ("src/core/a.ts", "export const a = { b: 1 };\na.c;\n"),
+        ("scripts/s.ts", "import { a } from \"../src/core/a\";\nconsole.log(a);\n"),
+    ]);
+    let found = e.at("textDocument/diagnostic", "src/core/a.ts", "a.c", json!({}));
+    assert!(found["items"][0]["message"].as_str().is_some_and(|m| !m.contains("a guess")), "{found}");
+}
+
+#[test]
+fn a_method_takes_a_mapped_type_along_without_its_key() {
+    let code = "class C {\n  f<A extends string, N extends { a: 1 } & { [K in A]: number[] }>(n: N, a: A) {\n    return «n[a].map((x) => x + n.a)»;\n  }\n}\n";
+    let out = refactor("a.ts", code, "Extract to method").unwrap();
+    assert!(out.contains("<N extends { a: 1 } & { [K in A]: number[] }, A extends string>("), "{out}");
+}
+
+#[test]
+fn a_name_out_of_an_unknown_object_is_declared_where_it_stands() {
+    let mut e = Engine::on(&[("a.ts", "declare const v: any;\nexport const { payload } = v;\n")]);
+    let found = e.at("textDocument/definition", "a.ts", "payload", json!({}));
+    assert_eq!(found[0]["range"]["start"], json!({"line": 1, "character": 15}), "{found}");
 }
 
 #[test]
@@ -1223,6 +1431,41 @@ fn commonjs_code_takes_its_requires_along_and_users_follow() {
     let out = move_to(&more, "a.js", "add", "add").unwrap();
     assert!(out["a.js"].contains("const { add } = require('./add')\n") && out["a.js"].contains("  add,\n"), "{}", out["a.js"]);
     assert_eq!(out["c.js"], files[3].1);
+}
+
+#[test]
+fn commonjs_code_moves_to_where_it_means_the_same() {
+    let files = [
+        ("a.js", "const out = [];\nlet total = 0;\nfunction add(n) { total += n; return out; }\nfunction read() { return total; }\nclass Base { constructor(a, b) { this.a = a; } }\nfunction log(v) { out.push(v); }\nmodule.exports = { out, total, add, read, Base, log };\n"),
+        ("b.js", "const { log, Base } = require('./a');\nclass Sub extends Base {}\nmodule.exports = { Sub };\n"),
+        ("c.js", "const { log, total, Base } = require('./a');\nconst { Sub } = require('./b');\nfunction f() { return total; }\nlog(new Base(1, 2));\nmodule.exports = { f, Sub };\n"),
+    ];
+    // `total` has another value by then, which `require` does not tell.
+    assert!(move_to(&files, "a.js", "read", "d").unwrap_err().contains("`total`, which changes"));
+    assert!(move_to(&files, "c.js", "f()", "a").unwrap_err().contains("the first value of `total`"));
+    // What extends it comes after it, and no second `require` of a file.
+    let out = move_to(&files, "a.js", "Base", "b").unwrap();
+    assert!(out["b.js"].starts_with("const { log } = require('./a');\n\nclass Base {") || out["b.js"].starts_with("const { log } = require('./a');\nclass Base {"), "{}", out["b.js"]);
+    assert!(out["c.js"].starts_with("const { log, total } = require('./a');\nconst { Sub, Base } = require('./b');\nfunction"), "{}", out["c.js"]);
+    let out = move_to(&files, "a.js", "log(v)", "b").unwrap();
+    assert!(out["b.js"].starts_with("const { Base, out } = require('./a');\nclass Sub"), "{}", out["b.js"]);
+}
+
+#[test]
+fn what_runs_a_constructor_is_found_through_require() {
+    let mut e = Engine::on(&[
+        ("a.js", "class A {\n  constructor(p, q) { this.p = p; }\n}\nfunction tick(n) { return n; }\nmodule.exports = { A };\nexports.tick = tick;\n"),
+        ("b.js", "const { A, tick } = require('./a');\nclass B extends A { constructor() { super(1, 2); } }\nclass C extends A {}\nconst a = require('./a');\nmodule.exports = [new A(1, 2), new B(), new C(3, 4), new a.A(5, 6), tick(1)];\n"),
+        ("c.js", "const { tick } = require('./a');\ntick(2);\n"),
+    ]);
+    e.open("a.js");
+    let lines = |v: &Value| v.as_array().unwrap().iter().filter(|l| l["uri"].as_str().unwrap().ends_with("b.js")).map(|l| l["range"]["start"]["line"].as_u64().unwrap()).collect::<Vec<_>>();
+    let mut class = lines(&e.at("textDocument/references", "a.js", "A {", json!({"context": {"includeDeclaration": false}})));
+    class.sort();
+    assert_eq!(class, [0, 1, 2, 4, 4]);
+    let mut made = lines(&e.at("textDocument/references", "a.js", "constructor", json!({"context": {"includeDeclaration": false}})));
+    made.sort();
+    assert_eq!(made, [1, 4, 4, 4]);
 }
 
 #[test]

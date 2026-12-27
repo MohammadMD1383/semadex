@@ -26,9 +26,9 @@ Kept: everything needed to build and test, plus the Kotlin engine's Gradle expor
 Each folder is its own Cargo workspace, because the two use different versions of `salsa`
 and share crate names.
 
-`js/` uses tsrs (https://github.com/oxc-project/tsrs, Apache-2.0) 7.1.0 from crates.io. One of its
-crates, `tsrs_project`, is a changed copy in `js/vendor/`. With a new version, copy that crate again
-and look for `semadex:` in the old one.
+`js/` uses tsrs (https://github.com/oxc-project/tsrs, Apache-2.0) 7.1.0 from crates.io. Two of
+its crates, `tsrs_project` and `tsrs_parser`, are changed copies in `js/vendor/`. With a new version,
+copy those crates again and look for `semadex:` in the old ones.
 
 ## Changes made here
 
@@ -40,12 +40,17 @@ List every change to engine code here, so upstream fixes can still be merged.
   so that a file that was not checked can be told from one without problems.
 - `js/vendor/tsrs_project/src/overlayfs.rs`, `snapshotfs.rs`: an open file keeps its place in the
   project's list, because what TypeScript makes of merged interfaces depends on the order.
+  Only `\n` ends a line in the positions that go in and out, not a lone `\r`.
 - `js/vendor/tsrs_project/src/configfileregistrybuilder.rs`: a config that another one extends learns
   of new files, too.
 - `js/vendor/tsrs_project/src/snapshot.rs`, `session.rs`: what is known for auto imports is brought up
   to date when one is asked for, not with every file that is opened or changed.
 - `js/vendor/tsrs_project/src/projectcollection.rs`: of several projects that have a file, the one
   whose config includes it wins, then the one with the nearest config, not the first by name.
+  A project made up for files that no config includes (`tsconfig.semadex.json`) comes last
+  (`is_only_imported`, also in `projectcollectionbuilder.rs`).
+- `js/vendor/tsrs_parser/src/parser_2.rs`: `in` is an operator again in the body of a function that
+  stands in the head of a `for` loop. TypeScript 7 itself has this bug.
 - `php/phpantom.patch`: a way to check the whole project in one call, to tell mismatches with
   native types from those with docblocks, a cache for the calls of a long method, and a project's
   own function winning over one of an extension that is not part of PHP (`defer` of Swoole),

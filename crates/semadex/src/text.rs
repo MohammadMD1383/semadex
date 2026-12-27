@@ -9,6 +9,30 @@ pub fn line(text: &str, n: usize) -> Option<&str> {
     text.split('\n').nth(n).map(|l| l.strip_suffix('\r').unwrap_or(l))
 }
 
+/// A line without the space around it and, if it is very long as in minified code, only what is around a column.
+pub fn around(line: &str, col: usize) -> String {
+    const BEFORE: usize = 100;
+    const MOST: usize = 300;
+    let short = line.trim();
+    if short.len() <= MOST || short.chars().nth(MOST).is_none() {
+        return short.to_owned();
+    }
+    let from = col.saturating_sub(BEFORE + 1);
+    let part: String = if line.is_ascii() { line[from.min(line.len())..].chars().take(MOST).collect() } else { line.chars().skip(from).take(MOST).collect() };
+    let more = from + part.len() < line.len();
+    format!("{}{}{}", if from > 0 { "… " } else { "" }, part.trim(), if more { " …" } else { "" })
+}
+
+/// Text whose very long lines are cut.
+pub fn narrow(text: &str) -> String {
+    const MOST: usize = 1000;
+    let cut = |l: &str| match l.char_indices().nth(MOST) {
+        Some((at, _)) => format!("{} … ({} more characters)", &l[..at], l[at..].chars().count()),
+        None => l.to_owned(),
+    };
+    text.split('\n').map(cut).collect::<Vec<_>>().join("\n")
+}
+
 /// 1-based character column to a 0-based UTF-16 one.
 pub fn to_utf16(line: &str, col: usize) -> usize {
     line.chars().take(col.saturating_sub(1)).map(char::len_utf16).sum()
@@ -16,6 +40,10 @@ pub fn to_utf16(line: &str, col: usize) -> usize {
 
 /// 0-based UTF-16 column to a 1-based character one.
 pub fn from_utf16(line: &str, col: usize) -> usize {
+    // A line of minified code can have thousands of names.
+    if line.is_ascii() {
+        return col.min(line.len()) + 1;
+    }
     let mut units = 0;
     line.chars()
         .take_while(|c| {
@@ -209,6 +237,17 @@ pub fn words(line: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn of_a_very_long_line_only_a_part_is_shown() {
+        assert_eq!(around("  short line ", 3), "short line");
+        let long = format!("{}name{}", "a;".repeat(500), "b;".repeat(500));
+        let shown = around(&long, 1001);
+        assert!(shown.starts_with("… a;") && shown.contains("a;nameb;") && shown.ends_with(" …") && shown.chars().count() < 310, "{shown}");
+        assert_eq!(around(&long.replace('b', "é"), 1001).chars().count(), shown.chars().count());
+        assert!(around(&long, 1).starts_with("a;a;"));
+        assert_eq!(narrow(&format!("ab\n{}", "é".repeat(1001))), format!("ab\n{} … (1 more characters)", "é".repeat(1000)));
+    }
 
     #[test]
     fn code_put_in_belongs_to_what_is_around_it() {

@@ -185,6 +185,8 @@ def semadex_follow():
     from gdb.dap import bt, events, next
 
     def stopped(event):
+        if semadex_side.busy:
+            return
         reason = event.details.get("reason") if hasattr(event, "details") else None
         back = semadex_kids["back"]
         if reason == "exec":

@@ -11,6 +11,13 @@ use tsrs_ast::{self as ast, Kind, ModifierFlags, Node};
 use tsrs_checker::{Type, TypeFlags};
 use tsrs_core::P;
 
+/// `super.a` as `this.a`: only methods are there through `super`.
+fn from_this(f: &File, n: P<Node>) -> Option<Vec<Edit>> {
+    let access = ast::find_ancestor(n, |n| matches!(n.kind(), Kind::PropertyAccessExpression | Kind::ElementAccessExpression))?;
+    let of = access.expression().filter(|e| e.kind() == Kind::SuperKeyword)?;
+    Some(vec![Edit { at: f.start(of)..f.end(of), text: "this".into() }])
+}
+
 /// The repairs for an error, by its code.
 pub fn of(f: &mut File, code: i64, message: &str, n: P<Node>, range: &Range<usize>) -> Found {
     let one = |title: &str, edits: Option<Vec<Edit>>| -> Found { edits.map(|e| (title.to_owned(), e)).into_iter().collect() };
@@ -18,6 +25,8 @@ pub fn of(f: &mut File, code: i64, message: &str, n: P<Node>, range: &Range<usiz
     let replaced = |text: &str| Some(vec![Edit { at: range.clone(), text: text.into() }]);
     match code {
         1375 | 1431 | 2853 => one("Make the file a module (`export {}`)", Some(vec![as_module(f)])),
+        2340 | 2855 => one("Read it from `this`", from_this(f, n)),
+        2610 => one("Convert to getter and setter", property(n).and_then(|p| super::rewrite::accessors(f, p).ok())),
         2612 => one("Add `declare`", property(n).map(|p| vec![insert(f.start(p), "declare ")])),
         1329 => one("Call the decorator", decorator(n).map(|e| vec![insert(f.end(e), "()")])),
         1497 => one("Put the decorator in parentheses", decorator(n).map(|e| vec![insert(f.start(e), "("), insert(f.end(e), ")")])),

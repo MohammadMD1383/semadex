@@ -137,11 +137,21 @@ impl Project {
             };
         }
         let mut c = self.test_command(&args)?;
-        if self.runs_django() {
-            return ends(&mut c, traceback);
+        let done = if self.runs_django() { ends(&mut c, traceback) } else { self.pytest(&mut c) };
+        if done.as_ref().is_ok_and(|e| *e != ExitCode::SUCCESS) && env::chosen(&self.root).is_none() && self.lists_packages() {
+            println!("{} has no environment of its own, so packages may be missing: `semadex run install` makes one", self.root.display());
         }
+        done
+    }
+
+    /// Whether it says which packages it needs.
+    fn lists_packages(&self) -> bool {
+        self.pyproject.contains_key("project") || self.tool("poetry").is_some() || self.has("Pipfile") || self.has("requirements.txt") || self.has("setup.py")
+    }
+
+    fn pytest(&self, c: &mut Command) -> Done {
         // Our own reporter has named the failed tests already.
-        ends(&mut c, |l| if ["FAILED ", "ERROR ", "=====", "!!!!!"].iter().any(|s| l.starts_with(s)) { String::new() } else { l.to_string() })
+        ends(c, |l| if ["FAILED ", "ERROR ", "=====", "!!!!!"].iter().any(|s| l.starts_with(s)) { String::new() } else { l.to_string() })
     }
 
     /// The tests that a change can break; none if there are none.
@@ -204,6 +214,13 @@ impl Project {
     }
 
     fn missing(&self, tool: &str) -> String {
+        let is_tool = |p: &String| p.strip_prefix(tool).is_some_and(|rest| !rest.starts_with(|c: char| c == '-' || c == '_' || c.is_alphanumeric()));
+        let groups = self.pyproject.get("dependency-groups").and_then(toml::Value::as_table);
+        if self.manager() == "uv"
+            && let Some(group) = groups.into_iter().flat_map(toml::Table::keys).find(|g| self.group(g, &mut vec![]).iter().any(is_tool))
+        {
+            return format!("{tool} is not installed for {}: it is in the group `{group}`, which `semadex run install -- --group {group}` adds", self.python.display());
+        }
         format!("{tool} is not installed for {}: try `semadex run install` or `semadex run add {tool}`", self.python.display())
     }
 
@@ -313,7 +330,20 @@ impl Project {
 
     fn install(&self, args: &[String]) -> Done {
         match self.manager() {
-            "uv" => plain(self.need("uv")?.arg("sync").args(args)),
+            "uv" => {
+                let mut c = self.need("uv")?;
+                c.arg("sync").args(args);
+                // uv takes the group `dev` by itself.
+                let uv = self.tool("uv");
+                if args.is_empty() && uv.is_none_or(|t| t.get("conflicts").is_none()) {
+                    if uv.is_none_or(|t| t.get("default-groups").is_none()) {
+                        self.for_developers(self.pyproject.get("dependency-groups")).into_iter().filter(|g| *g != "dev").for_each(|g| _ = c.args(["--group", g]));
+                    }
+                    let extras = self.pyproject.get("project").and_then(|p| p.get("optional-dependencies"));
+                    self.for_developers(extras).into_iter().for_each(|e| _ = c.args(["--extra", e]));
+                }
+                plain(&mut c)
+            }
             "poetry" => plain(self.need("poetry")?.args(["install", "--no-interaction"]).args(args)),
             "pdm" => plain(self.need("pdm")?.arg("sync").args(args)),
             "pipenv" => plain(self.need("pipenv")?.args(["install", "--dev"]).args(args)),

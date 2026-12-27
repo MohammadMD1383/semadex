@@ -134,7 +134,8 @@ fn around(f: &File, uri: &str, call: P<Node>) -> Value {
         if p.kind() == Kind::Constructor {
             let start = f.start(p);
             let word = text::range(f.text, start, start + f.text[start..].find('(').unwrap_or(0));
-            return json!({"name": "constructor", "kind": CONSTRUCTOR, "uri": uri, "range": text::range(f.text, start, f.end(p)), "selectionRange": word});
+            let class = p.parent().and_then(|c| c.name()).map_or("", |n| n.text());
+            return json!({"name": "constructor", "detail": class, "kind": CONSTRUCTOR, "uri": uri, "range": text::range(f.text, start, f.end(p)), "selectionRange": word});
         }
         inside |= ast::is_function_like(p);
         n = p;
@@ -150,6 +151,37 @@ fn add(out: &mut Vec<Value>, side: &str, item: Value, range: Value) {
     match out.iter_mut().find(same).and_then(|c| c["fromRanges"].as_array_mut()) {
         Some(ranges) => ranges.push(range),
         None => out.push(json!({side: item, "fromRanges": [range]})),
+    }
+}
+
+/// Where the constructor of an item starts, if that is a class or a constructor.
+pub fn constructor(e: &Engine, item: &Value) -> Option<Value> {
+    let uri = item["uri"].as_str()?;
+    with_file(e, uri, |f| {
+        let at = text::offset(f.text, &item["selectionRange"]["start"]);
+        let class = ast::find_ancestor(node_at(f, &(at..at))?, |n| n.kind() == Kind::Constructor || ast::is_class_like(n) || ast::is_function_like(n))?;
+        let of = match class.kind() {
+            Kind::Constructor => class,
+            _ if ast::is_class_like(class) => class.members().iter().copied().find(|m| m.kind() == Kind::Constructor && m.body().is_some())?,
+            _ => return None,
+        };
+        let start = f.start(of);
+        Some(text::position(f.text, start + f.text[start..f.end(of)].find("constructor")?))
+    })
+    .ok()?
+}
+
+/// Adds callers to those that are known.
+pub fn merge(known: &mut Value, more: Value) {
+    let Value::Array(more) = more else { return };
+    if !known.is_array() {
+        *known = json!([]);
+    }
+    let known = known.as_array_mut().expect("just made");
+    for c in more {
+        for r in c["fromRanges"].as_array().into_iter().flatten() {
+            add(known, "from", c["from"].clone(), r.clone());
+        }
     }
 }
 

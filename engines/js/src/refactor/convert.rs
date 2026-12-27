@@ -95,6 +95,9 @@ fn return_type(f: &mut File, function: P<Node>) -> Result<Vec<Edit>, Refusal> {
         let head = if t.is_some() { all.find(" is ").map_or(&*all, |i| &all[..i + 4]) } else { &all };
         text.insert_str(0, head);
     }
+    if text.contains("unique symbol") {
+        return Err("the type is that of one certain symbol, which can't be written here".into());
+    }
     if text.contains("import(") {
         return Err("the type has a name that is taken here, or that its module does not export".into());
     }

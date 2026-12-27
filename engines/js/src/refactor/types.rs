@@ -66,7 +66,7 @@ fn selected(f: &File, range: &Range<usize>) -> Option<P<Node>> {
     }
     let mut n = f.file.as_node();
     loop {
-        if f.start(n) == start && f.end(n) == end && ast::is_type_node(n) && n.kind() != Kind::ExpressionWithTypeArguments {
+        if f.start(n) == start && f.end(n) == end && ast::is_type_node(n) && !matches!(n.kind(), Kind::ExpressionWithTypeArguments | Kind::TemplateLiteralTypeSpan) {
             return Some(n);
         }
         n = n.iter_children().into_iter().find(|c| f.start(*c) <= start && f.end(*c) >= end)?;

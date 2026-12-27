@@ -368,6 +368,8 @@ fn rename_made(edits: &mut [Value], content: &str, old: &str, new: &str, functio
         done = to;
     }
     whole.push_str(content.get(done..).unwrap_or(""));
+    // `S { a }` says both what the field is called and what is in it.
+    let short = short_fields(&whole);
     // What the new variable stands for is code that was there before.
     let declared = whole.match_indices(old).map(|(i, _)| i).find(|&i| {
         ["let ", "let mut ", "const ", "type "].iter().any(|w| whole[..i].ends_with(w))
@@ -384,13 +386,32 @@ fn rename_made(edits: &mut [Value], content: &str, old: &str, new: &str, functio
         for i in at.into_iter().rev() {
             let end = i + old.len();
             let (before, after) = (whole[..start + i].trim_end(), whole[start + end..].trim_start());
-            if field && before.ends_with(['{', ',']) && after.starts_with([',', '}']) {
+            if short.contains(&(start + i)) || (field && before.ends_with(['{', ',']) && after.starts_with([',', '}'])) {
                 t.insert_str(end, &format!(": {new}"));
             } else {
                 t.replace_range(i..end, new);
             }
         }
     }
+}
+
+/// Where fields get the variable of the same name.
+fn short_fields(code: &str) -> Vec<usize> {
+    #[derive(Default)]
+    struct Fields(Vec<usize>);
+    impl<'a> syn::visit::Visit<'a> for Fields {
+        fn visit_field_value(&mut self, f: &'a syn::FieldValue) {
+            if f.colon_token.is_none() {
+                self.0.push(syn::spanned::Spanned::span(&f.member).byte_range().start);
+            }
+            syn::visit::visit_field_value(self, f);
+        }
+    }
+    let mut found = Fields::default();
+    if let Ok(f) = syn::parse_file(code) {
+        syn::visit::visit_file(&mut found, &f);
+    }
+    found.0
 }
 
 /// Whether this is a list of items, and moving them would leave no files of modules behind.
@@ -473,6 +494,9 @@ fn plain_edits(mut v: Value) -> Value {
                 {
                     *t = plain(t).0;
                 }
+                if let Some(Value::String(t)) = o.get_mut("newText") {
+                    *t = stable_atomics(t);
+                }
                 o.values_mut().for_each(walk);
             }
             Value::Array(a) => a.iter_mut().for_each(walk),
@@ -481,6 +505,30 @@ fn plain_edits(mut v: Value) -> Value {
     }
     walk(&mut v);
     v
+}
+
+/// `AtomicBool` stands for `Atomic<bool>`, which only a nightly compiler takes.
+fn stable_atomics(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    let mut rest = t;
+    while let Some(i) = rest.find("Atomic<") {
+        let (before, after) = rest.split_at(i);
+        out.push_str(before);
+        let kind = after["Atomic<".len()..].split('>').next().unwrap_or("");
+        let whole = "Atomic<".len() + kind.len() + 1;
+        let known = ["bool", "usize", "isize", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"].contains(&kind);
+        let own = !before.ends_with(text::is_name_char) && after.len() >= whole;
+        rest = if own && known {
+            out.push_str("Atomic");
+            out.push_str(&kind[..1].to_uppercase());
+            out.push_str(&kind[1..]);
+            &after[whole..]
+        } else {
+            out.push_str("Atomic<");
+            &after["Atomic<".len()..]
+        };
+    }
+    out + rest
 }
 
 /// The name a refactoring made up. The snippet has a stop there, so that people can type another.
@@ -574,6 +622,12 @@ mod tests {
         ] {
             assert_eq!(plain(s), (t.to_owned(), n.iter().map(|s| s.to_string()).collect()), "{s}");
         }
+    }
+
+    #[test]
+    fn atomics_get_the_names_that_every_compiler_knows() {
+        let t = "a: &std::sync::atomic::Atomic<bool>, b: Arc<Atomic<usize>>, c: MyAtomic<u8>, d: Atomic<*mut T>";
+        assert_eq!(stable_atomics(t), "a: &std::sync::atomic::AtomicBool, b: Arc<AtomicUsize>, c: MyAtomic<u8>, d: Atomic<*mut T>");
     }
 
     #[test]

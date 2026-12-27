@@ -91,7 +91,6 @@ fn parents<'a>(files: &Files, words: &'a [Word], w: &Word) -> Vec<&'a Word> {
     words.iter().filter(|w| w.declares && w.name == parent).collect()
 }
 
-/// Names of one file that nothing declares.
 /// What is wrong with `toy.settings`, which must be empty.
 fn settings() -> Value {
     let path = std::env::current_dir().unwrap_or_default().join("toy.settings");
@@ -103,12 +102,14 @@ fn settings() -> Value {
     json!({format!("file://{}", path.display()): {"kind": "full", "items": [item]}})
 }
 
+/// Names of one file that nothing declares. In files called `soft…` it is only a warning.
 fn problems(words: &[Word], uri: &str) -> Vec<Value> {
+    let severity = if uri.contains("/soft") { 2 } else { 1 };
     let known = |n: &str| words.iter().any(|w| w.declares && w.name == n);
     words
         .iter()
         .filter(|w| w.uri == uri && !w.declares && !known(&w.name))
-        .map(|w| json!({"range": w.range(), "severity": 1, "code": "unknown", "message": format!("`{}` is not declared", w.name)}))
+        .map(|w| json!({"range": w.range(), "severity": severity, "code": "unknown", "message": format!("`{}` is not declared", w.name)}))
         .collect()
 }
 
@@ -169,7 +170,7 @@ fn main() {
                     "codeActionProvider": true, "definitionProvider": true, "referencesProvider": true, "renameProvider": true, "documentFormattingProvider": true, "documentRangeFormattingProvider": true,
                     "completionProvider": {}, "diagnosticProvider": {"interFileDependencies": true, "workspaceDiagnostics": true},
                     "workspace": {"fileOperations": {"willRename": {"filters": []}}},
-                    "experimental": {"expandMacro": true, "newErrors": true}}})
+                    "experimental": {"expandMacro": true, "newErrors": std::env::var_os("TOY_PLAIN").is_none()}}})
             }
             "textDocument/didOpen" => {
                 late = false;
@@ -303,6 +304,9 @@ fn main() {
                 let words: Vec<&str> = p["args"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 if words == ["slowly"] {
                     std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+                if words == ["for", "ever"] {
+                    std::thread::sleep(std::time::Duration::from_secs(600));
                 }
                 let mut answer = json!({"ok": !words.is_empty(), "text": words.join(" "), "data": {"words": words}});
                 // `write FILE TEXT` puts the text at the start of the file.

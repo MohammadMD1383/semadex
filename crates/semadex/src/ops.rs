@@ -23,7 +23,7 @@ use crate::text;
 use crate::unused;
 use crate::workspace::{self, Place, Workspace, last_part, repeats};
 use serde_json::{Map, Value, json};
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -43,12 +43,14 @@ struct View {
     session: Arc<Session>,
     params: Value,
     name: Option<String>,
+    /// Files in which the name stands, if the engine is of a project that only depends on the symbol's.
+    files: Vec<PathBuf>,
 }
 
 /// Some engines have an error for the callers of what is no function, or the subtypes of what is no
 /// type, where others find nothing.
 fn nothing_if_unfit(answer: Result<Value>) -> Result<Value> {
-    const UNFIT: [&str; 4] = ["is not a function", "not a type", "not a method", "not an interface"];
+    const UNFIT: [&str; 6] = ["is not a function", "not a type", "not a method", "not an interface", "no identifier found", "identifier not found"];
     match answer {
         Err(e) if UNFIT.iter().any(|u| e.message.contains(u)) => Ok(Value::Null),
         other => other,
@@ -64,22 +66,32 @@ pub struct Call<'a> {
     settings: OnceCell<Settings>,
     /// Whether a name can only mean a type.
     types: Cell<bool>,
+    /// Files of other projects in which the name stands, and of which no engine could tell more.
+    uncovered: RefCell<Vec<PathBuf>>,
 }
 
 pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
-    let c = Call { ws, params, settings: OnceCell::new(), types: Cell::new(false) };
+    let c = Call { ws, params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default() };
     // A draft is visible to the whole engine, so nothing else may run while one is shown.
     let drafting = op == "complete" && params["expr"].is_string();
     let _alone = drafting.then(|| ws.drafts.write().unwrap_or_else(|e| e.into_inner()));
     let _shared = (!drafting).then(|| ws.drafts.read().unwrap_or_else(|e| e.into_inner()));
     let mut answer = c.answer(op);
-    if let Ok(v) = &mut answer {
-        name_projects(ws, v);
+    match &mut answer {
+        Ok(v) => name_projects(ws, v),
+        // A refusal names files as well.
+        Err(e) => {
+            let from = ws.sessions().iter().map(|s| from_root(&ws.root, &s.root, &e.message)).find(|m| *m != e.message);
+            e.message = from.unwrap_or_else(|| std::mem::take(&mut e.message));
+        }
     }
-    let mut notes: Vec<String> = Vec::new();
-    for note in ws.sessions().iter().flat_map(|s| s.client.take_notes()) {
-        if !notes.contains(&note) {
-            notes.push(note);
+    let mut notes: Vec<String> = c.note_uncovered().into_iter().collect();
+    for s in ws.sessions() {
+        for note in s.client.take_notes() {
+            let note = from_root(&ws.root, &s.root, &note);
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
         }
     }
     match &mut answer {
@@ -94,6 +106,42 @@ pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
         _ => {}
     }
     answer
+}
+
+/// An engine names files from the root of its own project, and who reads it stands in the one around it.
+fn from_root(root: &Path, project: &Path, said: &str) -> String {
+    let Ok(inside) = project.strip_prefix(root) else { return said.to_owned() };
+    if inside.as_os_str().is_empty() {
+        return said.to_owned();
+    }
+    let around = |c: char| c.is_whitespace() || "`'\"(),;".contains(c);
+    let whole = |word: &str| {
+        let file = word.split(':').next().unwrap_or("");
+        let there = file.contains(['/', '.']) && !file.starts_with(['/', '.']) && project.join(file).exists() && !root.join(file).exists();
+        if there { format!("{}/{word}", inside.display()) } else { word.to_owned() }
+    };
+    said.split_inclusive(around)
+        .map(|part| {
+            let word = part.trim_end_matches(around);
+            whole(word) + &part[word.len()..]
+        })
+        .collect()
+}
+
+/// The same for the data of a task.
+fn paths_from_root(root: &Path, project: &Path, data: &mut Value) {
+    match data {
+        Value::Array(all) => all.iter_mut().for_each(|v| paths_from_root(root, project, v)),
+        Value::Object(all) => {
+            for (k, v) in all {
+                match v {
+                    Value::String(file) if k == "path" || k == "file" => *file = from_root(root, project, file),
+                    _ => paths_from_root(root, project, v),
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Says of every result which project it is in, if not all are in the root's.
@@ -133,7 +181,7 @@ impl Call<'_> {
             "impl" => self.implementations(),
             "refs" => self.refs(),
             "doc" => self.doc(),
-            "body" => self.body(),
+            "body" => self.body().map(|b| self.readable(b)),
             "complete" => self.complete(),
             "signature" => self.signature(),
             "expand" => self.expand(),
@@ -184,6 +232,15 @@ fn line_of(pos: &Value) -> u64 {
 
 /// From here on an outline leaves out what functions have inside.
 const OUTLINE_LIMIT: usize = 100;
+
+/// How many files that still say a changed name are looked at for new errors.
+const LEFT_ALONE: usize = 12;
+
+/// More than this is only shown when asked for.
+const OUTLINE_MOST: usize = 300;
+
+/// Members are left out as long as this many declarations stay.
+const OUTLINE_LEAST: usize = 20;
 
 const KINDS: [&str; 26] = [
     "file", "module", "namespace", "package", "class", "method", "property", "field", "constructor", "enum",
@@ -320,10 +377,12 @@ impl Call<'_> {
         let Some(p) = text::path_of(uri) else {
             return json!({"path": uri, "line": line, "col": ch + 1});
         };
+        let p = self.ws.real(p);
         let (p, line, ch) = self.ws.unstub(p, line as usize - 1, ch);
         let line = line as u64 + 1;
         let l = lines.get(&p, line as usize - 1).unwrap_or("");
-        json!({"path": self.ws.shown(&p), "line": line, "col": text::from_utf16(l, ch), "text": l.trim()})
+        let col = text::from_utf16(l, ch);
+        json!({"path": self.ws.shown(&p), "line": line, "col": col, "text": text::around(l, col)})
     }
 
     fn location_list(&self, answer: &Value) -> Vec<Value> {
@@ -412,6 +471,44 @@ impl Call<'_> {
         fn count(v: &[Value]) -> usize {
             v.iter().map(|s| 1 + s["children"].as_array().map_or(0, |c| count(c))).sum()
         }
+        fn depth(v: &[Value]) -> usize {
+            v.iter().map(|s| 1 + s["children"].as_array().map_or(0, |c| depth(c))).max().unwrap_or(0)
+        }
+        /// How many there are down to a depth.
+        fn at_depth(v: &[Value], to: usize) -> usize {
+            if to == 0 { 0 } else { v.iter().map(|s| 1 + s["children"].as_array().map_or(0, |c| at_depth(c, to - 1))).sum() }
+        }
+        /// Leaves only the number of what is deeper.
+        fn close(v: &mut [Value], to: usize) {
+            for s in v {
+                let Some(inner) = s.get_mut("children").and_then(Value::as_array_mut) else { continue };
+                if to > 1 {
+                    close(inner, to - 1);
+                } else {
+                    s["inside"] = json!(count(inner));
+                    s.as_object_mut().map(|o| o.remove("children"));
+                }
+            }
+        }
+        /// Keeps the first `left`.
+        fn cut(v: &mut Vec<Value>, left: &mut usize) {
+            let mut kept = 0;
+            for s in v.iter_mut() {
+                if *left == 0 {
+                    break;
+                }
+                (*left, kept) = (*left - 1, kept + 1);
+                if let Some(inner) = s.get_mut("children").and_then(Value::as_array_mut) {
+                    let all = count(inner);
+                    cut(inner, left);
+                    let gone = all - count(inner);
+                    if gone > 0 {
+                        s["inside"] = json!(gone);
+                    }
+                }
+            }
+            v.truncate(kept);
+        }
         fn fold(v: &mut Value) {
             let holds_members =
                 ["class", "interface", "enum", "struct", "object", "module", "namespace", "package", "type", "file"];
@@ -432,7 +529,24 @@ impl Call<'_> {
                 (_, all) => all.iter_mut().for_each(fold),
             }
         }
-        Ok(json!({"path": self.ws.shown(path), "symbols": symbols}))
+        // Of a file as long as a book, members go too.
+        let most = self.limit().max(OUTLINE_MOST);
+        let total = count(&symbols);
+        while count(&symbols) > most {
+            let deepest = depth(&symbols);
+            if deepest < 2 || at_depth(&symbols, deepest - 1) < OUTLINE_LEAST {
+                break;
+            }
+            close(&mut symbols, deepest - 1);
+        }
+        // Or one type has nearly all of them.
+        let mut left = most;
+        cut(&mut symbols, &mut left);
+        let mut answer = json!({"path": self.ws.shown(path), "symbols": symbols});
+        if count(answer["symbols"].as_array().map_or(&[], Vec::as_slice)) < total {
+            answer["declarations"] = json!(total);
+        }
+        Ok(answer)
     }
 
     fn search(&self) -> Result<Value> {
@@ -579,13 +693,53 @@ impl Call<'_> {
         Ok(uri.as_str().and_then(text::path_of).map(|path| (path, range["start"].clone())))
     }
 
+    /// The symbol at a place, in its own engine and in those of the projects of this repository that depend on its
+    /// project.
+    fn views_of_projects(&self, s: Arc<Session>, place: Place, p: Value) -> Result<Vec<View>> {
+        /// Engines take memory, and time to start.
+        const MOST: usize = 6;
+        let (path, start) = self.declaration(&s, &p)?.unwrap_or((place.path, p["position"].clone()));
+        let path = path.canonicalize().unwrap_or(path);
+        let as_asked = |s, params| Ok(vec![View { session: s, params, name: None, files: Vec::new() }]);
+        if !path.starts_with(&self.ws.root) || !self.ws.handles(&s.spec, &path) {
+            return as_asked(s, p);
+        }
+        let content = session::read(&path)?;
+        let (line, character) = (line_of(&start) as usize - 1, start["character"].as_u64().unwrap_or(0) as usize);
+        let Some(name) = text::word_at(&content, line, character).filter(|n| !n.is_empty()) else { return as_asked(s, p) };
+        let mut dependents = self.ws.dependents(&path, name);
+        if dependents.is_empty() {
+            return as_asked(s, p);
+        }
+        let home = self.ws.session_for(&path)?;
+        home.open(&path)?;
+        // Nobody else sees what is local to a function.
+        let tree = home.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(&path)}}))?;
+        fn has(tree: &Value, name: &str) -> bool {
+            tree.as_array().into_iter().flatten().any(|t| last_part(workspace::name_of(t)) == name || has(&t["children"], name))
+        }
+        if !has(&tree, name) {
+            return as_asked(s, p);
+        }
+        let left = dependents.split_off(dependents.len().min(MOST));
+        self.uncovered.borrow_mut().extend(left.into_iter().flat_map(|(_, files)| files));
+        let here = json!({"textDocument": {"uri": text::uri(&path)}, "position": start});
+        let mut views = vec![View { session: home.clone(), params: here.clone(), name: None, files: Vec::new() }];
+        for (root, files) in dependents {
+            let session = self.ws.session(&home.spec, &root)?;
+            session.open(&path)?;
+            views.push(View { session, params: here.clone(), name: None, files });
+        }
+        Ok(views)
+    }
+
     /// The symbol at the place asked about, in every engine that knows uses of it. The first is
     /// the engine of the language it is declared in.
     fn views(&self) -> Result<Vec<View>> {
         let (s, place, p) = self.at()?;
-        let alone = |s, params| Ok(vec![View { session: s, params, name: None }]);
+        let alone = |s, params| Ok(vec![View { session: s, params, name: None, files: Vec::new() }]);
         let Some((reader, writer)) = self.ws.pair(&s)? else {
-            return alone(s, p);
+            return self.views_of_projects(s, place, p);
         };
         let (path, start) = self.declaration(&s, &p)?.unwrap_or((place.path, p["position"].clone()));
         let number = |k: &str| start[k].as_u64().unwrap_or(0) as usize;
@@ -594,7 +748,7 @@ impl Call<'_> {
             return alone(s, p);
         }
         let here = json!({"textDocument": {"uri": text::uri(&path)}, "position": text::position(line, character)});
-        let view = |s: &Arc<Session>, params: Value, name| View { session: s.clone(), params, name };
+        let view = |s: &Arc<Session>, params: Value, name| View { session: s.clone(), params, name, files: Vec::new() };
         if reader.spec.language_of(&path).is_some() {
             reader.open(&path)?;
             return Ok(vec![view(&reader, here.clone(), None), view(&writer, here, None)]);
@@ -609,6 +763,15 @@ impl Call<'_> {
         Ok(views)
     }
 
+    fn note_uncovered(&self) -> Option<String> {
+        const NAMED: usize = 5;
+        let files = self.uncovered.take();
+        let shown: Vec<String> = files.iter().take(NAMED).map(|f| self.ws.shown(f)).collect();
+        let more = if files.len() > NAMED { format!(" and {} more", files.len() - NAMED) } else { String::new() };
+        let count = if files.len() == 1 { "a file".to_owned() } else { format!("{} files", files.len()) };
+        (!files.is_empty()).then(|| format!("the name also stands in {count} of other projects here that depend on this one, which this doesn't cover: {}{more}", shown.join(", ")))
+    }
+
     /// Asks every view that can answer, and puts the lists together.
     fn ask_views(&self, method: &str, provider: &str, more: Value) -> Result<Vec<Value>> {
         let views = self.views()?;
@@ -617,7 +780,13 @@ impl Call<'_> {
         for v in views.into_iter().filter(|v| v.session.client.supports(provider)) {
             let mut p = v.params;
             more.as_object().into_iter().flatten().for_each(|(k, x)| p[k] = x.clone());
-            match nothing_if_unfit(v.session.query(method, p))? {
+            let answer = nothing_if_unfit(v.session.query(method, p))?;
+            // The packages of that project may not be installed.
+            let known = |l: &Value| target(l).0.as_str().and_then(text::path_of).is_some_and(|f| v.files.contains(&self.ws.real(f)));
+            if !answer.as_array().is_some_and(|a| a.iter().any(known)) {
+                self.uncovered.borrow_mut().extend(v.files);
+            }
+            match answer {
                 Value::Array(a) => all.extend(a),
                 Value::Null => {}
                 one => all.push(one),
@@ -626,10 +795,28 @@ impl Call<'_> {
         Ok(all)
     }
 
+    /// What to say of a symbol with an empty answer, or that there is no symbol: a place that is off by a line would
+    /// else look like code that nobody uses.
+    fn nothing(&self, about: String) -> String {
+        // A name that was found is one.
+        if self.str("at").and_then(|a| a.rsplit(':').next()).is_none_or(|last| last.parse::<usize>().is_err()) {
+            return about;
+        }
+        let Ok((s, place, p)) = self.at() else { return about };
+        let asked = |provider: &str, method: &str| s.client.supports(provider) && s.query(method, p.clone()).is_ok_and(|v| !empty(&v));
+        if !s.client.supports("definitionProvider") || asked("definitionProvider", "textDocument/definition") || asked("hoverProvider", "textDocument/hover") {
+            return about;
+        }
+        let content = session::read(&place.path).unwrap_or_default();
+        let line = text::line(&content, place.line).unwrap_or("").trim();
+        let line = if line.is_empty() { "an empty line".to_owned() } else { format!("where the line is `{line}`") };
+        format!("the engine knows no symbol at `{}`, {line}", self.str("at").unwrap_or(""))
+    }
+
     fn implementations(&self) -> Result<Value> {
         let all = self.ask_views("textDocument/implementation", "implementationProvider", json!({}))?;
         let items = self.location_list(&json!(all));
-        some(items, || format!("nothing implements or overrides `{}`", self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
+        some(items, || self.nothing(format!("nothing implements or overrides `{}`", self.str("at").unwrap_or("")))).and_then(|i| self.page(i))
     }
 
     fn refs(&self) -> Result<Value> {
@@ -638,7 +825,7 @@ impl Call<'_> {
         // What the stubs mention, the engine that wrote them has found in the source.
         all.retain(|l| !self.ws.is_stub_uri(&l["uri"]));
         let items = self.location_list(&json!(all));
-        some(items, || format!("`{}` is not used", self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
+        some(items, || self.nothing(format!("`{}` is not used", self.str("at").unwrap_or("")))).and_then(|i| self.page(i))
     }
 
     fn doc(&self) -> Result<Value> {
@@ -753,7 +940,7 @@ impl Call<'_> {
     /// Asks one operation about one place.
     fn ask(&self, op: &str, at: &Spot) -> Result<Vec<Spot>> {
         let params = json!({"at": format!("{}:{}:{}", at.0.display(), at.1, at.2), "cwd": self.ws.root, "limit": 0});
-        let answer = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false) }.answer(op);
+        let answer = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default() }.answer(op);
         let all = match answer {
             Ok(v) => v["items"].as_array().cloned().unwrap_or_default(),
             Err(e) if e.kind == Kind::NotFound || e.kind == Kind::NoEngine => Vec::new(),
@@ -769,6 +956,25 @@ impl Call<'_> {
         let content = s.open(path)?;
         let tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(path)}}))?;
         Ok((s, content, tree))
+    }
+
+    /// What fits into a head: lines of a normal length, and not a whole book of them.
+    fn readable(&self, mut body: Value) -> Value {
+        const MOST: usize = 40_000;
+        if self.params["limit"] == json!(0) {
+            return body;
+        }
+        let code = text::narrow(body["code"].as_str().unwrap_or(""));
+        let mut end = code.len();
+        if end > MOST {
+            end = code.char_indices().map(|(i, _)| i).take_while(|i| *i <= MOST).last().unwrap_or(0);
+            end = code[..end].rfind('\n').unwrap_or(end);
+            let shown = code[..end].lines().count() as u64;
+            let from = body["line"].as_u64().unwrap_or(1);
+            body["notices"] = json!([format!("this ends at line {} of {}; --limit 0 shows all", from + shown - 1, body["end"])]);
+        }
+        body["code"] = json!(code[..end]);
+        body
     }
 
     fn source(&self, place: &Place, content: &str, tree: &Value) -> Option<Value> {
@@ -914,6 +1120,9 @@ impl Call<'_> {
         let mut start = Vec::new();
         for v in views.into_iter().filter(|v| v.session.client.supports(&provider)) {
             let found = nothing_if_unfit(v.session.query(&prepare, v.params))?;
+            if found.as_array().is_none_or(Vec::is_empty) {
+                self.uncovered.borrow_mut().extend(v.files);
+            }
             start.extend(found.as_array().into_iter().flatten().map(|i| (v.session.clone(), i.clone())));
         }
         let mut lines = Lines::default();
@@ -939,7 +1148,7 @@ impl Call<'_> {
         }
         sort_locations(&mut items);
         let hint = if step == "incomingCalls" { "; `refs` lists all usages" } else { "" };
-        some(items, || format!("no {} of `{}`{hint}", step_name(step), self.str("at").unwrap_or(""))).and_then(|i| self.page(i))
+        some(items, || self.nothing(format!("no {} of `{}`{hint}", step_name(step), self.str("at").unwrap_or("")))).and_then(|i| self.page(i))
     }
 
     /// Files named by the call, those git says changed, or all of them.
@@ -1271,14 +1480,14 @@ impl Call<'_> {
             for part in &parts {
                 self.change_reader(&reader, part, &mut edit)?;
             }
-            return self.finish_checked(Plan::from_workspace_edit(&edit.into_workspace_edit())?, &[reader, writer], &path);
+            return self.finish_checked(Plan::from_workspace_edit(&edit.into_workspace_edit())?, &[reader, writer], &path, &[]);
         }
         let mut plan = Plan::from_workspace_edit(&a["edit"])?;
         plan.drop_unchanged();
         if plan.is_empty() && self.params["name"].is_null() && a["data"].get("newName").is_some() {
             return Err(Error::usage(format!("without a new name this changes nothing; say in `name` what you want ({})", a["title"].as_str().unwrap_or(""))));
         }
-        self.finish_checked(plan, std::slice::from_ref(&s), &path)
+        self.finish_checked(plan, std::slice::from_ref(&s), &path, &[])
     }
 
     /// Changes the code of the language that reads the stubs along with a declaration that they are
@@ -1385,19 +1594,46 @@ impl Call<'_> {
         Err(Error::usage(format!("{file}:{line} uses it and would not be changed with it")))
     }
 
-    /// Like `finish`, and says what the change broke in the files it touched.
-    fn finish_checked(&self, plan: Plan, engines: &[Arc<Session>], near: &Path) -> Result<Value> {
+    /// The files that a change leaves alone though they say the old name of what it renames or moves: some may
+    /// mean it, by a path that no engine follows for one.
+    fn left_alone(&self, plan: &Plan, engines: &[Arc<Session>], names: &[String]) -> Vec<PathBuf> {
+        let changed: HashSet<&Path> = plan.paths().collect();
+        let source = |p: &Path| engines.iter().any(|s| s.spec.language_of(p).is_some());
+        let imports = |l: &str| ["import", "export", "from ", "use ", "require", "include"].iter().any(|w| l.contains(w));
+        let mut found: Vec<(bool, PathBuf)> = Vec::new();
+        for f in session::walk(&self.ws.root, source) {
+            if names.is_empty() || changed.contains(f.as_path()) {
+                continue;
+            }
+            let Ok(t) = session::read(&f) else { continue };
+            if names.iter().any(|n| !n.is_empty() && t.contains(n.as_str())) {
+                let mut lines = t.lines().filter(|l| names.iter().any(|n| text::find_word(l, n).is_some())).peekable();
+                if lines.peek().is_some() {
+                    found.push((!lines.any(imports), f));
+                }
+            }
+        }
+        // Where an import says it, it is most likely meant.
+        found.sort();
+        found.into_iter().map(|(_, f)| f).take(LEFT_ALONE).collect()
+    }
+
+    /// Like `finish`, and says what the change broke in the files it touched, and in others that say one of `names`.
+    fn finish_checked(&self, plan: Plan, engines: &[Arc<Session>], near: &Path, names: &[String]) -> Result<Value> {
         let of = |s: &Session, f: &Path| s.spec.language_of(f).is_some();
-        let files: Vec<PathBuf> = plan.paths().map(Path::to_owned).filter(|f| engines.iter().any(|s| of(s, f))).collect();
-        let later: Vec<PathBuf> = files.iter().map(|f| plan.after(f)).collect();
+        let mut files: Vec<PathBuf> = plan.paths().map(Path::to_owned).filter(|f| engines.iter().any(|s| of(s, f))).collect();
         let itself = |s: &Session| s.client.capabilities["experimental"]["newErrors"] == json!(true);
         let errors = |s: &Session, files: &[PathBuf]| {
             let there = files.iter().filter(|f| of(s, f) && f.exists());
-            let error = |d: &Value| matches!(d["severity"].as_u64(), None | Some(1));
-            there.map(|f| (f.clone(), s.diagnostics(f).unwrap_or_default().into_iter().filter(error).collect())).collect::<Vec<(PathBuf, Vec<Value>)>>()
+            let told = |d: &Value| d["severity"].as_u64().is_none_or(|n| n <= 2);
+            there.map(|f| (f.clone(), s.diagnostics(f).unwrap_or_default().into_iter().filter(told).collect())).collect::<Vec<(PathBuf, Vec<Value>)>>()
         };
         // More files take longer than the answer is worth.
         let compare = self.flag("apply") && files.len() <= 20;
+        if compare && !engines.iter().all(|s| itself(s)) {
+            files.extend(self.left_alone(&plan, engines, names));
+        }
+        let later: Vec<PathBuf> = files.iter().map(|f| plan.after(f)).collect();
         let before: Vec<Vec<(PathBuf, Vec<Value>)>> =
             engines.iter().map(|s| if compare && !itself(s) { errors(s, &files) } else { Vec::new() }).collect();
         let mut v = self.finish(plan)?;
@@ -1405,6 +1641,7 @@ impl Call<'_> {
             return Ok(v);
         }
         let mut new: Option<Vec<Value>> = None;
+        let mut warnings: Vec<Value> = Vec::new();
         // The first engine may read what another writes down of the changed files.
         for (s, before) in engines.iter().zip(before) {
             let found = if itself(s) {
@@ -1418,7 +1655,17 @@ impl Call<'_> {
                     }
                     None => true,
                 };
-                Some(errors(s, &later).into_iter().map(|(f, all)| (f, all.into_iter().filter(&mut is_new).collect())).collect())
+                let after = errors(s, &later);
+                let more = more_warnings(before.iter().flat_map(|(_, all)| all), after.iter().flat_map(|(_, all)| all));
+                let mut found: Vec<(PathBuf, Vec<Value>)> =
+                    after.into_iter().map(|(f, all)| (f, all.into_iter().filter(&mut is_new).collect())).collect();
+                for (f, all) in &mut found {
+                    let (w, e): (Vec<Value>, Vec<Value>) = std::mem::take(all).into_iter().partition(|d| d["severity"] == json!(2));
+                    *all = e;
+                    let w: Vec<Value> = w.into_iter().filter(|d| more.contains(&code_of(d))).collect();
+                    warnings.extend(self.problems(s, f, &w));
+                }
+                Some(found)
             } else {
                 None
             };
@@ -1426,10 +1673,42 @@ impl Call<'_> {
                 new.get_or_insert_default().extend(found.iter().flat_map(|(f, all)| self.problems(s, f, all)));
             }
         }
-        if let Some(new) = new {
-            v["new_errors"] = json!(new);
+        match new {
+            Some(new) => v["new_errors"] = json!(new),
+            None if !compare && !files.is_empty() => v["notices"] = json!(["so many files changed that they weren't looked at for new errors; `check --all` does it"]),
+            None => {}
+        }
+        if !warnings.is_empty() {
+            v["new_warnings"] = json!(warnings);
         }
         Ok(v)
+    }
+
+    /// What a library declares can't get another name here: the next installation brings the old one back, and other
+    /// projects may share its files. Who asks at a place in a library means it.
+    fn refuse_libraries(&self, plan: &Plan) -> Result<()> {
+        let library = |p: &Path| match p.strip_prefix(&self.ws.root) {
+            Ok(inside) => {
+                let mut around = PathBuf::new();
+                inside.components().any(|c| {
+                    around.push(c);
+                    let dir = self.ws.root.join(&around);
+                    match c.as_os_str().to_str() {
+                        // The name is also used for source.
+                        Some("vendor") => dir.join("modules.txt").exists() || dir.join("composer").is_dir(),
+                        Some(c) => crate::trace::LIBRARIES.contains(&c) && c != "rustc",
+                        None => false,
+                    }
+                })
+            }
+            Err(_) => true,
+        };
+        let file = |at: &str| at.split([':', '#']).next().and_then(|f| [self.cwd().join(f), self.ws.root.join(f)].into_iter().find(|p| p.is_file()));
+        let asked = || self.str("at").and_then(file).is_some_and(|f| library(&f));
+        match plan.paths().find(|p| library(p)) {
+            Some(p) if !asked() => Err(Error::usage(format!("{} belongs to a library and would have to change; nothing was changed", self.ws.shown(p)))),
+            _ => Ok(()),
+        }
     }
 
     /// Shows a plan as a diff, and writes it when the call says so.
@@ -1437,6 +1716,7 @@ impl Call<'_> {
         if plan.is_empty() {
             return Ok(json!({"files": [], "applied": false, "diff": ""}));
         }
+        self.refuse_libraries(&plan)?;
         let apply = self.flag("apply");
         if apply {
             plan.apply(&self.ws.root)?;
@@ -1444,7 +1724,7 @@ impl Call<'_> {
         let files: Vec<String> = plan.paths().map(|p| self.ws.shown(&if apply { plan.after(p) } else { p.to_owned() })).collect();
         let moved: Vec<Value> = plan.moved().iter().map(|(from, to)| json!({"from": self.ws.shown(from), "to": self.ws.shown(to)})).collect();
         let moved = if moved.is_empty() { Value::Null } else { json!(moved) };
-        Ok(tidy(json!({"moved": moved, "files": files, "applied": apply, "diff": plan.diff(&self.ws.root)})))
+        Ok(tidy(json!({"moved": moved, "files": files, "applied": apply, "diff": text::narrow(&plan.diff(&self.ws.root))})))
     }
 
     /// The file or folder that `at` names, when it is one. A bare word is a symbol.
@@ -1533,7 +1813,12 @@ impl Call<'_> {
             edit.add(&answer, |u| !self.ws.is_stub_uri(u) && !u.as_str().and_then(text::path_of).is_some_and(|p| foreign(&p)))?;
         }
         let plan = moving(Plan::from_workspace_edit(&edit.into_workspace_edit())?);
-        self.finish_checked(plan, &sessions, &pairs[0].1)
+        // `src/cart/index.ts` is imported as `cart`.
+        let names: Vec<String> = pairs.iter().filter_map(|(from, _)| {
+            let stem = |p: &Path| Some(p.file_name()?.to_str()?.split('.').next()?.to_owned());
+            stem(from).filter(|n| !["index", "mod", "__init__", "main", "lib"].contains(&n.as_str())).or_else(|| stem(from.parent()?))
+        }).filter(|n| !n.is_empty()).collect();
+        self.finish_checked(plan, &sessions, &pairs[0].1, &names)
     }
 
     /// The package that `at` stands for, by its name or by a place in a line `package a.b`: there `a` is the
@@ -1600,7 +1885,15 @@ impl Call<'_> {
             if r.is_null() {
                 return Err(Error::usage("this can't be renamed"));
             }
-            from = Some(r.get("range").unwrap_or(&r).clone());
+            let range = r.get("range").unwrap_or(&r);
+            // Asked at `import`, some engines take the name after it.
+            if range["start"].is_object() && !holds(&p["textDocument"]["uri"], range, &p) {
+                let path = p["textDocument"]["uri"].as_str().and_then(text::path_of).unwrap_or_default();
+                let name = text::between(&session::read(&path)?, range).unwrap_or_default();
+                let at = format!("{}:{}:{}", self.ws.shown(&path), line_of(&range["start"]), range["start"]["character"].as_u64().unwrap_or(0) + 1);
+                return Err(Error::usage(format!("there is no name at this place; if you mean `{name}`, that is {at}")));
+            }
+            from = Some(range.clone());
         }
         let ask = |s: &Session, p: &Value, to: &str| {
             let mut p = p.clone();
@@ -1610,21 +1903,25 @@ impl Call<'_> {
         let mut edit = Merged::default();
         let own = ask(&s, &p, &to)?;
         let others: Vec<View> = views.collect();
-        if others.is_empty() {
-            let near = p["textDocument"]["uri"].as_str().and_then(text::path_of).unwrap_or_default();
-            return self.finish_checked(Plan::from_workspace_edit(&own)?, std::slice::from_ref(&s), &near);
-        }
-        let path = p["textDocument"]["uri"].as_str().and_then(text::path_of).unwrap_or_default();
-        let source = session::read(&path)?;
-        let at = |k: &str| p["position"][k].as_u64().unwrap_or(0) as usize;
-        let from = match from {
-            Some(r) => text::between(&source, &r),
-            None => text::word_at(&source, at("line"), at("character")).map(str::to_owned),
+        let old_name = |path: &Path| -> Result<String> {
+            let source = session::read(path)?;
+            let at = |k: &str| p["position"][k].as_u64().unwrap_or(0) as usize;
+            let from = match &from {
+                Some(r) => text::between(&source, r),
+                None => text::word_at(&source, at("line"), at("character")).map(str::to_owned),
+            };
+            Ok(from.ok_or_else(|| Error::usage("this can't be renamed"))?.trim_matches('`').to_owned())
         };
-        let from = from.ok_or_else(|| Error::usage("this can't be renamed"))?;
-        let from = from.trim_matches('`');
+        let path = p["textDocument"]["uri"].as_str().and_then(text::path_of).unwrap_or_default();
+        if others.is_empty() {
+            let old = old_name(&path).unwrap_or_default();
+            return self.finish_checked(Plan::from_workspace_edit(&own)?, std::slice::from_ref(&s), &path, &[old]);
+        }
+        let from = &old_name(&path)?;
         edit.add(&own, |u| !self.ws.is_stub_uri(u))?;
+        let mut engines = vec![s];
         for v in others {
+            engines.push(v.session.clone());
             match &v.name {
                 // Declared in the language the stubs are made of.
                 Some(name) => {
@@ -1635,7 +1932,11 @@ impl Call<'_> {
                 None => self.rename_uses(&v, &own, from, &to, &mut edit)?,
             }
         }
-        self.finish(Plan::from_workspace_edit(&edit.into_workspace_edit())?)
+        let plan = Plan::from_workspace_edit(&edit.into_workspace_edit())?;
+        if engines.iter().any(|e| e.spec.id != engines[0].spec.id) {
+            return self.finish(plan);
+        }
+        self.finish_checked(plan, &engines, &path, std::slice::from_ref(from))
     }
 
     /// Renames what the writer of the stubs knows of a symbol of the reader's language: its uses,
@@ -1657,15 +1958,17 @@ impl Call<'_> {
                 }
             }
         }
+        let mut any = false;
         for mut p in asks {
             p["context"] = json!({"includeDeclaration": true});
             for l in v.session.query("textDocument/references", p)?.as_array().into_iter().flatten() {
-                let Some(path) = l["uri"].as_str().and_then(text::path_of) else {
+                let Some(path) = l["uri"].as_str().and_then(text::path_of).map(|p| self.ws.real(p)) else {
                     continue;
                 };
                 if v.session.spec.language_of(&path).is_none() || !path.starts_with(&self.ws.root) {
                     continue;
                 }
+                any |= v.files.contains(&path);
                 let now = text::between(&session::read(&path)?, &l["range"]).unwrap_or_default();
                 let new = if now.trim_matches('`') == from {
                     to.to_owned()
@@ -1677,8 +1980,11 @@ impl Call<'_> {
                 } else {
                     continue;
                 };
-                edit.add(&json!({"changes": {l["uri"].as_str().unwrap_or(""): [{"range": l["range"], "newText": new}]}}), |_| true)?;
+                edit.add(&json!({"changes": {text::uri(&path): [{"range": l["range"], "newText": new}]}}), |_| true)?;
             }
+        }
+        if !any {
+            self.uncovered.borrow_mut().extend(v.files.iter().cloned());
         }
         Ok(())
     }
@@ -1812,7 +2118,7 @@ impl Call<'_> {
             v["seconds"] = json!((begin.elapsed().as_secs_f64() * 10.0).round() / 10.0);
             return Ok(v);
         }
-        let Some(engine) = &t.engine else { return crate::tasks::run(self.ws, &t, args) };
+        let Some(engine) = &t.engine else { return crate::tasks::run(self.ws, &t, args, self.params["within"].as_u64().map(|s| Duration::from_secs(s.max(1)))) };
         let begin = std::time::Instant::now();
         let spec = self.ws.specs().find(|e| e.id == *engine).ok_or_else(|| Error::internal(format!("no engine `{engine}`")))?;
         // `rust:unused` in a project with several languages.
@@ -1822,6 +2128,10 @@ impl Call<'_> {
         let s = if t.early { self.ws.started(spec, &root)? } else { self.ws.session(spec, &root)? };
         let params = json!({"task": own, "args": args, "cwd": self.cwd()});
         let mut v = s.client.request_within("semadex/task", params, std::time::Duration::from_secs(600))?;
+        if let Some(text) = v["text"].as_str() {
+            v["text"] = json!(from_root(&self.ws.root, &s.root, text));
+        }
+        paths_from_root(&self.ws.root, &s.root, &mut v["data"]);
         if !v["edit"].is_null() {
             self.write_for(&s, &mut v)?;
         }
@@ -1839,17 +2149,20 @@ impl Call<'_> {
 
     fn write_planned(&self, plan: Plan, engines: &[Arc<Session>], near: &Path, v: &mut Value) -> Result<()> {
         let params = json!({"apply": true, "cwd": self.params["cwd"]});
-        let done = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false) }.finish_checked(plan, engines, near)?;
+        let done = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default() }.finish_checked(plan, engines, near, &[])?;
         let mut text = v["text"].as_str().unwrap_or("").trim_end().to_owned();
         text += "\n";
         text += &match &done["new_errors"] {
             Value::Null => "not checked, because so many files changed; `semadex check` does it".to_owned(),
-            new => crate::render::text("rename", &json!({"moved": [], "applied": true, "new_errors": new})),
+            new => crate::render::text("rename", &json!({"moved": [], "applied": true, "new_errors": new, "new_warnings": done["new_warnings"]})),
         };
         v["text"] = json!(text.trim_end());
         if v["data"].is_object() {
             v["data"]["applied"] = json!(true);
             v["data"]["new_errors"] = done["new_errors"].clone();
+            if !done["new_warnings"].is_null() {
+                v["data"]["new_warnings"] = done["new_warnings"].clone();
+            }
         }
         Ok(())
     }
@@ -1939,7 +2252,25 @@ fn some(items: Vec<Value>, none: impl FnOnce() -> String) -> Result<Vec<Value>> 
     if items.is_empty() { Err(Error::not_found(none())) } else { Ok(items) }
 }
 
+fn empty(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.get("contents").is_some_and(|c| markup(c).trim().is_empty()),
+        _ => false,
+    }
+}
+
 /// The name of a check, which some engines give as a number.
+/// The kinds of warnings that there are more of than before. One that was there may only say another name now.
+fn more_warnings<'a>(before: impl Iterator<Item = &'a Value>, after: impl Iterator<Item = &'a Value>) -> HashSet<String> {
+    let mut n: HashMap<String, i64> = HashMap::new();
+    let of = |d: &&Value| d["severity"] == json!(2);
+    before.filter(of).for_each(|d| *n.entry(code_of(d)).or_default() -= 1);
+    after.filter(of).for_each(|d| *n.entry(code_of(d)).or_default() += 1);
+    n.into_iter().filter(|(_, n)| *n > 0).map(|(code, _)| code).collect()
+}
+
 fn code_of(d: &Value) -> String {
     match &d["code"] {
         Value::Number(n) => n.to_string(),
@@ -2013,6 +2344,20 @@ fn indentation(content: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_name_files_from_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, project) = (dir.path(), dir.path().join("libs/core"));
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(project.join("src/a.py"), "").unwrap();
+        let note = "not changed: src/a.py:19, src/b.py:2, `src/a.py`, version 1.2";
+        assert_eq!(from_root(root, &project, note), "not changed: libs/core/src/a.py:19, src/b.py:2, `libs/core/src/a.py`, version 1.2");
+        assert_eq!(from_root(&project, &project, note), note);
+        let mut data = json!({"unused": [{"path": "src/a.py", "name": "src/a.py"}]});
+        paths_from_root(root, &project, &mut data);
+        assert_eq!(data, json!({"unused": [{"path": "libs/core/src/a.py", "name": "src/a.py"}]}));
+    }
 
     #[test]
     fn the_smallest_declaration_wins() {
