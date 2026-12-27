@@ -40,6 +40,28 @@ fn is_of_library(f: &File, s: P<Symbol>) -> bool {
     s.declarations().first().and_then(|&d| ast::get_source_file_of_node(d)).is_some_and(|d| f.program.is_source_file_default_library(d.path()))
 }
 
+/// Whether something changes this property, as far as can be told without going through the project:
+/// here, or in the file that declares it.
+fn changes(f: &mut File, s: P<Symbol>) -> bool {
+    if is_of_library(f, s) {
+        return matches!(s.name(), "length" | "size" | "value" | "current" | "lastIndex");
+    }
+    let mut files = vec![f.file];
+    files.extend(s.declarations().iter().filter_map(|d| ast::get_source_file_of_node(*d)).filter(|o| *o != f.file));
+    files.dedup();
+    files.into_iter().any(|file| f.checker.get_references_to_symbol_in_file(file, s).into_iter().any(|r| ast::is_write_access(r) && !s.declarations().iter().any(|d| d.name() == Some(r))))
+}
+
+/// Whether `a.b` is a property that nothing seems to change.
+fn stays(f: &mut File, n: P<Node>) -> bool {
+    n.kind() == Kind::PropertyAccessExpression && n.name().and_then(|m| f.checker.get_symbol_at_location_exported(m)).is_some_and(|s| !changes(f, s))
+}
+
+/// Whether an expression can go when nothing asks for its value.
+pub fn can_go(f: &mut File, n: P<Node>) -> bool {
+    (scope::is_pure(n) || super::inline::reads(n)) && !has_getter(f, n)
+}
+
 /// Whether reading this property runs code of its own.
 pub fn is_getter(s: P<Symbol>) -> bool {
     s.flags().intersects(SymbolFlags::GetAccessor) && s.declarations().iter().any(|d| ast::get_source_file_of_node(*d).is_some_and(|f| !f.is_declaration_file()))
@@ -52,7 +74,7 @@ pub fn has_getter(f: &mut File, n: P<Node>) -> bool {
         if n.kind() == Kind::PropertyAccessExpression {
             found |= n.name().and_then(|m| f.checker.get_symbol_at_location_exported(m)).is_some_and(is_getter);
         }
-        !found
+        !found && !ast::is_function_like(n)
     });
     found
 }
@@ -137,6 +159,48 @@ pub fn of(f: &mut File, n: P<Node>) -> Doing {
     all
 }
 
+/// `a.b` in `a.b = value`, which nothing reads, or in `a.b += value`, which is read first and changed last.
+fn target_of(n: P<Node>, value: P<Node>) -> Option<bool> {
+    let p = n.parent().filter(|p| p.kind() == Kind::BinaryExpression && p.end() >= value.end())?;
+    let b = p.as_binary_expression();
+    (b.left == n && ast::is_assignment_expression(p, false)).then(|| b.operator_token.kind() != Kind::EqualsToken)
+}
+
+/// Refuses when an expression can't be evaluated before the statement, or the expression, it is in.
+pub fn earlier(f: &mut File, around: P<Node>, e: P<Node>) -> Result<(), Refusal> {
+    let does = of(f, e);
+    if !does.acts && !does.looks {
+        return Ok(());
+    }
+    let to = f.start(e);
+    let mut found = None;
+    walk(around, &mut |n| {
+        if found.is_some() || f.start(n) >= to || ast::is_part_of_type_node(n) || ast::is_function_like(n) {
+            return false;
+        }
+        if n.end() > e.pos() && f.end(n) > to {
+            return true;
+        }
+        let one = match target_of(n, e) {
+            Some(read) => Doing { acts: false, looks: read },
+            None => alone(f, n),
+        };
+        if one.acts || does.acts && one.looks && !stays(f, n) {
+            found = Some(tidy(f.slice(n)));
+        }
+        found.is_none()
+    });
+    match found {
+        Some(n) => Err(format!("`{n}` comes before it, and would come after the constant")),
+        None => Ok(()),
+    }
+}
+
+fn tidy(s: &str) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() > 40 { format!("{}..", s.chars().take(38).collect::<String>()) } else { s }
+}
+
 /// Refuses when the value of the variable `d` can't be evaluated where `at` is, in the same function.
 pub fn later(f: &mut File, d: P<Node>, value: P<Node>, at: P<Node>) -> Result<(), Refusal> {
     let does = of(f, value);
@@ -172,14 +236,13 @@ pub fn later(f: &mut File, d: P<Node>, value: P<Node>, at: P<Node>) -> Result<()
         if found.is_some() || n.end() <= from || f.start(n) as u32 >= to || ast::is_part_of_type_node(n) || ast::is_function_like(n) {
             return false;
         }
+        let target = target_of(n, at);
         let over = n.pos() < from || n.end() > at.end() || f.end(n) as u32 > to;
-        // `a.b = value`: what is assigned to is not read, and is changed at the end.
-        let target = n.parent().is_some_and(|p| p.kind() == Kind::BinaryExpression && p.as_binary_expression().left == n && p.as_binary_expression().operator_token.kind() == Kind::EqualsToken && p.end() >= at.end());
-        if over || target {
+        if over || target == Some(false) {
             return true;
         }
         let leaves = matches!(n.kind(), Kind::ReturnStatement | Kind::ThrowStatement | Kind::BreakStatement | Kind::ContinueStatement);
-        let one = alone(f, n);
+        let one = if target.is_some() { Doing { acts: false, looks: true } } else { alone(f, n) };
         if one.acts || does.acts && (one.looks || leaves) {
             found = Some((f.line(f.start(n)), one.acts, leaves));
         }

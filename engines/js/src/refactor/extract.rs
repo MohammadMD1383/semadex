@@ -3,7 +3,7 @@
 //! more refusals: where TypeScript would silently change what the program does.
 
 use super::scope::{self, Facts, Picked, Selection, Use, same, visible};
-use super::{Edit, File, Refactoring, Refusal};
+use super::{order, Edit, File, Refactoring, Refusal};
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::ops::Range;
@@ -566,6 +566,7 @@ fn near_constant(f: &mut File, s: &Selection, facts: &Facts, e: P<Node>, name: &
         Before::Statement(n) | Before::Bare(n) => n,
         Before::Arrow(a) => a.body().unwrap_or(a),
     };
+    order::earlier(f, around, e)?;
     // Function-level constants move past nothing they need.
     for u in facts.outer(f, s) {
         if scope::declarations(f, u.symbol).any(|d| around.pos() <= d.pos() && d.end() <= around.end() && d != around) {

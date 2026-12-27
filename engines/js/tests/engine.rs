@@ -716,6 +716,21 @@ fn what_a_parent_class_has_in_another_form_can_be_repaired() {
     }
 }
 
+#[test]
+fn a_constant_does_not_come_before_what_was_done_first() {
+    let head = "declare function tick(n: number): number;\nclass G {\n  n = 0;\n  k = 1;\n  get w() { return ++this.n; }\n}\ndeclare const g: G;\n";
+    let extract = |line: &str| refactor("a.ts", &format!("{head}export function f(x: number) {{\n  {line}\n}}\n"), "Extract to constant in enclosing");
+    for ok in ["return tick(1) + «tick(2) * 0»;", "return x + «tick(2)»;", "return g.k + «tick(2)»;", "g.n = «tick(2)»;", "console.log(\"a\", «g.w»);"] {
+        let r = extract(ok);
+        assert_eq!(r.is_ok(), !ok.contains("tick(1)"), "{ok}: {r:?}");
+    }
+    for bad in ["return tick(1) + «g.w»;", "return g.n - «tick(2)»;", "g.n += «g.w»;", "return tick(1) + «g.n»;"] {
+        let r = extract(bad);
+        assert!(r.as_ref().is_err_and(|e| e.contains("comes before it")), "{bad}: {r:?}");
+    }
+    assert!(refactor("a.ts", &format!("{head}export function f() {{\n  const «»o = new G();\n  return o.w + o.w;\n}}\n"), "Destructure").unwrap_err().contains("each time it is read"));
+}
+
 /// Issue 286.
 #[test]
 fn callers_of_a_constructor_are_those_of_super_too() {
