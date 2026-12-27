@@ -845,7 +845,7 @@ fn a_move_makes_no_files_wait_for_each_other() {
     assert!(r.as_ref().is_err_and(|e| e.contains("`box.ts` needs `Thing` of `use.ts`")), "{r:?}");
     // A circle in which the right one always comes first does no harm.
     let two = [("a.ts", "export const one = 1;\nexport function give() { return one; }\nexport const g = () => give();\n"), ("b.ts", "import { g, give } from \"./a\";\nexport const n = [g(), give()];\n")];
-    assert!(move_to(&two, "a.ts", "give", "b").is_ok());
+    move_to(&two, "a.ts", "give", "b").unwrap();
     let out = move_to(&files, "lib.ts", "Thing", "box").unwrap();
     assert!(out["box.ts"].find("class Thing").unwrap() < out["box.ts"].find("class Box").unwrap(), "{}", out["box.ts"]);
     assert!(move_to(&files, "lib.ts", "lone", "far").is_ok());

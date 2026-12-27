@@ -104,18 +104,17 @@ impl Files<'_> {
         out
     }
 
-    /// The files of a circle that others ask for first. One that nobody loads is where a program starts.
+    /// The files of a circle that others ask for first. One that nobody loaded is where a program starts.
     fn entries(&mut self, members: &HashSet<PathBuf>) -> HashSet<PathBuf> {
         let all: HashSet<PathBuf> = self.graph.files.iter().map(|f| f.path.clone()).chain(self.changed.keys().cloned()).collect();
-        let mut alone = members.clone();
+        let mut alone: HashSet<PathBuf> = members.iter().filter(|m| self.graph.at(m).is_some()).cloned().collect();
         let mut out = HashSet::new();
         for f in all {
-            let next = self.after(&f);
-            for n in &next {
-                alone.remove(n);
+            for n in self.before(&f) {
+                alone.remove(&n);
             }
             if !members.contains(&f) {
-                out.extend(next.into_iter().find(|n| members.contains(n)));
+                out.extend(self.after(&f).into_iter().find(|n| members.contains(n)));
             }
         }
         out.extend(alone);

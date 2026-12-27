@@ -4,7 +4,7 @@
 use super::scope::{self, walk};
 use super::{File, Refusal};
 use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, Symbol, SymbolFlags};
-use tsrs_checker::TypeFlags;
+use tsrs_checker::{SignatureKind, TypeFlags};
 use tsrs_core::P;
 
 /// What evaluating something has to do with everything else.
@@ -179,7 +179,16 @@ pub fn calls(f: &mut File, n: P<Node>) -> bool {
     let mut found = false;
     walk(n, &mut |n| {
         let one = match n.kind() {
-            Kind::CallExpression | Kind::NewExpression => alone(f, n).acts || n.arguments().iter().any(|a| !scope::is_plain(*a)),
+            // Those of packages only run what they are given.
+            Kind::CallExpression | Kind::NewExpression => {
+                let symbol = n.expression().and_then(|c| f.checker.get_symbol_at_location_exported(c.name().filter(|_| c.kind() == Kind::PropertyAccessExpression).unwrap_or(c)));
+                let from_outside = symbol.is_some_and(|s| s.declarations().first().and_then(|d| ast::get_source_file_of_node(*d)).is_some_and(|s| s.is_declaration_file()));
+                let given = |f: &mut File, a: P<Node>| {
+                    let t = f.checker.get_type_at_location(a);
+                    !f.checker.get_signatures_of_type_exported(t, SignatureKind::Call).is_empty()
+                };
+                !from_outside || n.arguments().iter().any(|a| given(f, *a))
+            }
             Kind::AwaitExpression | Kind::YieldExpression | Kind::TaggedTemplateExpression => true,
             Kind::ForOfStatement => n.expression().is_some_and(|e| !scope::is_plain(e)),
             Kind::PropertyAccessExpression => n.name().is_some_and(|m| gets(f, m)),
