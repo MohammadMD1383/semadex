@@ -159,7 +159,7 @@ fn imported(e: &Engine, p: &Value, known: &[Value]) -> Result<Vec<Value>, Value>
                     continue;
                 }
                 // As TypeScript does, an import counts as a declaration.
-                if p["context"]["includeDeclaration"] == false && n.parent().is_some_and(|p| p.kind() == Kind::ImportSpecifier) {
+                if p["context"]["includeDeclaration"] == false && n.parent().is_some_and(|p| p.kind() == Kind::ImportSpecifier || ast::is_declaration(p) && p.name() == Some(n) && p.symbol().is_some_and(|s| keys(s).iter().any(|k| declared.contains(k)))) {
                     continue;
                 }
                 // Asked of a file that passes the name on, it keeps the one that is offered there.

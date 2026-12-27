@@ -242,7 +242,7 @@ pub fn known_callees(e: &Engine, p: &Value) -> Answer {
     });
     let from = &p["item"];
     let uri = from["uri"].as_str().unwrap_or("");
-    if is_js(uri) {
+    {
         let known = |r: &Value, all: &[Value]| all.iter().any(|c| c["fromRanges"].as_array().is_some_and(|a| a.iter().any(|k| k["start"] == r["start"] || k["end"] == r["end"])));
         let mut by_name = false;
         for range in called(e, from)? {
@@ -250,7 +250,24 @@ pub fn known_callees(e: &Engine, p: &Value) -> Answer {
                 continue;
             }
             let place = json!({"textDocument": {"uri": uri}, "position": range["start"]});
-            if !definitions(e, &place)?.is_empty() {
+            let at = definitions(e, &place)?;
+            if !at.is_empty() {
+                // `const { load } = await import("./load")`, `let load = () => ..`
+                let is_known = |to: &Value| to.as_array().is_some_and(|a| a.iter().any(|t| t["kind"] != VARIABLE));
+                let mut to = prepare(e, &place)?;
+                if !is_known(&to) && let [one] = at.as_slice() {
+                    let there = json!({"textDocument": {"uri": one["uri"]}, "position": one["range"]["start"]});
+                    let next = definitions(e, &there)?;
+                    if let Some(d) = next.first().filter(|d| !crate::commonjs::same(d, one)) {
+                        to = prepare(e, &json!({"textDocument": {"uri": d["uri"]}, "position": d["range"]["start"]}))?;
+                    }
+                }
+                for to in to.as_array().into_iter().flatten().filter(|t| t["kind"] != VARIABLE) {
+                    add(&mut found, "to", to.clone(), range.clone());
+                }
+                continue;
+            }
+            if !is_js(uri) {
                 continue;
             }
             for to in crate::untyped::declarations(e, &place)?.iter().filter_map(|l| declared(e, l)) {
