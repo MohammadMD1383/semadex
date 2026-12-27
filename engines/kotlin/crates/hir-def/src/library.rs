@@ -19,7 +19,7 @@ use crate::item_tree::{
 use crate::library_tree_store::KeptTree;
 
 /// semadex: goes up when the same archive gives other declarations.
-pub const INDEX_REVISION: u32 = 3;
+pub const INDEX_REVISION: u32 = 6;
 
 /// Where an archive entry's declarations belong (their package is the one
 /// they declare).
@@ -31,8 +31,9 @@ struct EntryPlace {
 /// The package (and JDK module) of an archive entry that holds
 /// declarations; `None` for anything else.
 fn place_of(kind: &ArchiveKind, is_runtime_image: bool, name: &str) -> Option<EntryPlace> {
-    let is_declarations =
-        name.ends_with(".class") || name.ends_with(".sig") || name.ends_with(".kotlin_builtins");
+    let is_declarations = [".class", ".sig", ".kotlin_builtins", ".knm"]
+        .iter()
+        .any(|extension| name.ends_with(extension));
     if !is_declarations
         || name.starts_with("META-INF/")
         || name.ends_with("module-info.class")

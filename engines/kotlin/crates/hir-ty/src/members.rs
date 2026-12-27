@@ -7,7 +7,7 @@ use std::sync::Arc;
 use base_db::{SourceDatabase, SourceFile, SourceSet};
 use hir_def::item_tree::{ClassKind, ItemKind, Modifiers, Signature, TypeRef};
 use hir_def::{ItemContainer, ItemLocation, item_tree};
-use intern::Name;
+use intern::{Name, Path};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::lower::{TypeScope, builtin, lower_supertype, lower_type};
@@ -67,14 +67,52 @@ fn class_seen_from(
         item = parent;
     }
     names.reverse();
-    match hir_def::resolver::resolve_qualified(db, *file, package.package(db), &names) {
-        hir_def::resolver::Resolution::Declaration(seen)
-            if matches!(seen.container, ItemContainer::Library(_)) =>
-        {
-            seen
-        }
-        _ => class,
-    }
+    let seen_in =
+        |package: &Path| match hir_def::resolver::resolve_qualified(db, *file, package, &names) {
+            hir_def::resolver::Resolution::Declaration(seen)
+                if matches!(seen.container, ItemContainer::Library(_))
+                    && item_tree(db, seen.container).item(seen.item).kind
+                        != ItemKind::TypeAlias =>
+            {
+                Some(seen)
+            }
+            _ => None,
+        };
+    let package = package.package(db);
+    // Common code is read with the JVM's libraries, where `kotlin.Exception` is another name for
+    // `java.lang.Exception`; elsewhere it is a class.
+    let is_java = package
+        .segments()
+        .first()
+        .is_some_and(|it| it.as_str() == "java");
+    let elsewhere = || {
+        (is_java && !hir_def::def_map::sees_jdk_from(db, *file))
+            .then(|| {
+                [
+                    "kotlin",
+                    "kotlin.collections",
+                    "kotlin.text",
+                    "kotlin.coroutines.cancellation",
+                ]
+                .iter()
+                .find_map(|package| seen_in(&Path::parse(package)))
+            })
+            .flatten()
+    };
+    seen_in(package).or_else(elsewhere).unwrap_or(class)
+}
+
+/// Whether the files of `source_set` see this class of a library. JavaScript and Native code
+/// doesn't see what the common code it is built on has from the JVM alone.
+#[salsa::tracked(returns(copy), lru = 8192)]
+fn sees_library_class(db: &dyn SourceDatabase, source_set: SourceSet, class: ItemLocation) -> bool {
+    let (ItemContainer::Library(package), Some(file)) =
+        (class.container, source_set.files(db).first())
+    else {
+        return true;
+    };
+    hir_def::def_map::sees_jdk_from(db, *file)
+        || hir_def::def_map::libraries_of(db, *file).contains(&package.library(db))
 }
 
 /// Type questions asked from one file — whose classpath library types
@@ -361,7 +399,11 @@ impl<'db> Types<'db> {
                 .iter()
                 .map(|supertype| supertype.class),
         );
+        let here = self.shared_by();
         let complete = classes.iter().all(|class| {
+            if here.is_some_and(|here| !sees_library_class(self.db, here, *class)) {
+                return false;
+            }
             let tree = item_tree(self.db, class.container);
             let item = tree.item(class.item);
             if item.modifiers.contains(Modifiers::ADDED_MEMBERS) {

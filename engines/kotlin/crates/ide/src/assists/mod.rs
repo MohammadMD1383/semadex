@@ -855,13 +855,26 @@ impl<'db> Changes<'db> {
             if carried.iter().any(|(word, _)| *word == name.to_string()) {
                 continue;
             }
-            if let Some(import) = there.import_of(declaration) {
+            let tree = hir::item_tree(owner.db, declaration.container);
+            let import = there.import_of(declaration);
+            means_the_same(
+                &there,
+                name.as_str(),
+                &qualified(&tree.package.to_string(), name.as_str()),
+                import.is_some(),
+            )?;
+            if let Some(import) = import {
                 self.import(file, import);
             }
         }
-        for (_, import) in carried {
-            if !known.iter().any(|(_, k)| *k == import) && !is_directly_in(&import, &package) {
-                self.import(file, import);
+        for (name, import) in carried {
+            if !known.iter().any(|(_, k)| *k == import) {
+                let is_new = !is_directly_in(&import, &package);
+                let path = import.split(" as ").next().unwrap_or(&import).trim();
+                means_the_same(&there, &name, path, is_new)?;
+                if is_new {
+                    self.import(file, import);
+                }
             }
         }
         Ok(())
@@ -980,6 +993,53 @@ fn imports_in(context: &Context<'_>) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+fn qualified(package: &str, name: &str) -> String {
+    match package {
+        "" => name.to_owned(),
+        _ => format!("{package}.{name}"),
+    }
+}
+
+/// Refuses a name that code moved to `there` has for `path` when it is something else in that
+/// file: by an import there, or in code there that an import of `path` would give another meaning.
+fn means_the_same(there: &Context<'_>, name: &str, path: &str, is_new: bool) -> Result<(), String> {
+    let refused = |other: &str| {
+        Err(format!(
+            "it uses `{path}`, and `{name}` is `{other}` in that file; import one of them under another name first"
+        ))
+    };
+    let known = imports_in(there);
+    let other = known.iter().find(|(known, import)| {
+        known == name
+            && import
+                .split(" as ")
+                .next()
+                .is_none_or(|it| it.trim() != path)
+    });
+    if let Some((_, other)) = other {
+        return refused(other);
+    }
+    if !is_new {
+        return Ok(());
+    }
+    let words = syntax::descendants(there.parse.root()).filter(|n| {
+        (is_name(*n) || n.kind() == "type_identifier")
+            && there.text(*n).trim_matches('`') == name
+            && is_unqualified(*n)
+    });
+    for word in words {
+        for found in crate::references::declared_at(there.db, there.file(), word.start_byte()) {
+            let tree = hir::item_tree(there.db, found.container);
+            let item = tree.item(found.item);
+            let other = qualified(&tree.package.to_string(), item.name.as_str());
+            if item.parent.is_none() && item.name.as_str() == name && other != path {
+                return refused(&other);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The imports of `owner` that `code` needs.

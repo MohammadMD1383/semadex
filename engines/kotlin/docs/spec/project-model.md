@@ -120,8 +120,13 @@ reported in it (diagnostics.md).
      (`api`/`implementation`/`compileOnly`), as their same-named, `commonMain`
      and `main` source sets. Libraries: the classpath of a JVM or Android
      compilation the source set is part of (its own one first), so
-     `commonMain` gets the JVM's; a source set built only for Native or JS
-     gets the standard library alone (their klibs aren't read).
+     `commonMain` gets the JVM's. A source set built only for JavaScript, Wasm
+     or Native gets the klibs of the first platform it is built for, and for
+     Native what the installed Kotlin/Native has itself (`~/.konan`,
+     `KONAN_DATA_DIR`): the standard library and the platform's (`posix`,
+     `UIKit`). Without it the classpath is partial. A klib's declarations are
+     its `default/linkdata/**/*.knm` files, which have the form of
+     `.kotlin_builtins`; an installed one is a folder, others are zip files.
    - **Android** (AGP) — `android.sourceSets`. One debug variant stands for
      the module (`debug`, else the first `<flavours>Debug`): its source sets
      (`main`, the flavours', the build type's) see one another, tests

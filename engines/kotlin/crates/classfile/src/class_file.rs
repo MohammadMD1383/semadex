@@ -805,7 +805,7 @@ fn read_kotlin_deprecation(bytes: &mut Bytes<'_>, pool: &[Constant]) -> Option<D
 /// Whether an annotation's class may be an opt-in marker: not the JDK's,
 /// nullability's or the compiler's own, which are on nearly every
 /// declaration.
-fn may_mark_opt_in(internal: &str) -> bool {
+pub(crate) fn may_mark_opt_in(internal: &str) -> bool {
     const NEVER: [&str; 8] = [
         "java/",
         "javax/",

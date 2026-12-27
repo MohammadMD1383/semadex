@@ -76,8 +76,9 @@ pub fn parse(text: Arc<str>, language: Language) -> Parse {
         .expect("the bundled grammar matches the tree-sitter version");
     let parsed_text = match language {
         Language::Kotlin => {
-            let text =
-                without_leading_parentheses(with_infix_accessors(soft_keywords_as_names(&text)));
+            let text = without_supertype_annotations(without_leading_parentheses(
+                with_infix_accessors(soft_keywords_as_names(&text)),
+            ));
             with_separated_declarations(with_joined_constructors(with_joined_loops(
                 with_joined_arrows(with_separated_blocks(with_guarded_else(text))),
             )))
@@ -467,6 +468,74 @@ fn parenthesized_length(text: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// semadex: `text` with spaces for the annotations of a class's supertypes (`class A : I,
+/// @Suppress("x") J`), which the grammar doesn't have.
+fn without_supertype_annotations(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    let is_name_char = |char: char| char.is_alphanumeric() || char == '_' || char == '`';
+    let mut found: Vec<std::ops::Range<usize>> = Vec::new();
+    for (start, keyword) in text
+        .match_indices("class ")
+        .chain(text.match_indices("interface "))
+    {
+        let line = &text[text[..start].rfind('\n').map_or(0, |at| at + 1)..start];
+        if line.chars().next_back().is_some_and(is_name_char)
+            || line.contains("//")
+            || line.trim_start().starts_with('*')
+            || is_inside_string(line)
+        {
+            continue;
+        }
+        let mut at = start + keyword.len();
+        let mut angles = 0usize;
+        let mut in_supertypes = false;
+        while let Some(char) = text[at..].chars().next() {
+            let mut next = at + char.len_utf8();
+            match char {
+                '(' => match parenthesized_length(&text[at..]) {
+                    Some(length) => next = at + length,
+                    None => break,
+                },
+                '<' => angles += 1,
+                '>' => angles = angles.saturating_sub(1),
+                '{' | '}' | '=' | ';' | '"' => break,
+                '/' if text[at..].starts_with("//") || text[at..].starts_with("/*") => break,
+                '\n' if !text[..at].trim_end().ends_with([',', ':'])
+                    && !text[at..].trim_start().starts_with([',', ':', '(']) =>
+                {
+                    break;
+                }
+                ':' | ',' if angles == 0 => {
+                    in_supertypes |= char == ':';
+                    next = text.len() - text[next..].trim_start().len();
+                    while in_supertypes && text[next..].starts_with('@') {
+                        let from = next;
+                        let name = text[from + 1..]
+                            .find(|char| !is_name_char(char) && char != '.')
+                            .map_or(text.len(), |length| from + 1 + length);
+                        let end = name + parenthesized_length(&text[name..]).unwrap_or(0);
+                        found.push(from..end);
+                        next = text.len() - text[end..].trim_start().len();
+                    }
+                }
+                _ => {}
+            }
+            at = next;
+        }
+    }
+    if found.is_empty() {
+        return text;
+    }
+    let mut replaced = text.into_owned();
+    for range in found {
+        let spaces: String = replaced[range.clone()]
+            .bytes()
+            .map(|byte| if byte == b'\n' { '\n' } else { ' ' })
+            .collect();
+        replaced.replace_range(range, &spaces);
+    }
+    std::borrow::Cow::Owned(replaced)
 }
 
 /// semadex: `text` with spaces for the parentheses of `(name) infix …`, `(name) ?: …`, `(name).member`
@@ -953,6 +1022,22 @@ mod tests {
         let tree = parse.debug_tree();
         assert_eq!(tree.matches("infix_expression").count(), 2, "{tree}");
         assert_eq!(tree.matches("etter").count(), 2, "{tree}");
+    }
+
+    #[test]
+    fn a_supertype_may_have_annotations() {
+        let text = "class A : I, @Suppress(\"x\") Comparable<Int> { val a = 1 }\n\
+             class B : @T I\nclass C<X, Y>(val a: Int, @T val b: Int = f(1)) :\n    I,\n    @a.T @U B()\n\
+             class D(i: I) : @Suppress(\"x\") I by i\nclass E(@T val x: Int)\n@T class F : I";
+        let parse = parse(text.into(), Language::Kotlin);
+        assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+        let supertypes = descendants(parse.root())
+            .filter(|node| node.kind() == "delegation_specifier")
+            .map(|node| &text[node.byte_range()]);
+        assert_eq!(
+            supertypes.collect::<Vec<_>>(),
+            ["I", "Comparable<Int>", "I", "I", "B()", "I by i", "I"]
+        );
     }
 
     #[test]

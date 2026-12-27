@@ -1981,3 +1981,52 @@ public interface Op { default boolean ready() { return true; } }
         "{text}"
     );
 }
+
+#[test]
+fn a_name_that_means_something_else_in_the_other_file_keeps_a_function_where_it_is() {
+    let files = "\
+//- /app/p/D.kt
+package p
+val k = 5
+//- /app/q/E.kt
+package q
+val k = 7
+val other = 1
+//- /app/a/Main.kt
+package a
+import p.k
+
+fun f2() = k
+fun q() = listOf(1)
+fun fine() = q.other
+//- /app/a/T.kt
+package a
+import q.k
+
+val z = k
+//- /app/q/W.kt
+package q
+fun listOf(s: Int) = 0
+val zz = listOf(1)
+";
+    let fixture = Fixture::with_mini_stdlib(files);
+    let analysis = Analysis {
+        db: fixture.database.clone(),
+    };
+    let moved = |name: &str, path: &str| {
+        let file = fixture.file("/app/a/Main.kt");
+        let start = fixture.vfs.contents(file).unwrap().find(name).unwrap() + 4;
+        let range = TextRange::new(start, start);
+        let to = Some(fixture.file(path));
+        let [from, path] = ["/app/a/Main.kt", path].map(std::path::Path::new);
+        let change = analysis.relocated(file, range, from, path, to, false);
+        change.unwrap().map(|_| ())
+    };
+    let refused = |name: &str, path: &str| moved(name, path).unwrap_err();
+    let why = refused("fun f2", "/app/a/T.kt");
+    assert!(why.starts_with("it uses `p.k`, and `k` is `q.k`"), "{why}");
+    let why = refused("fun q()", "/app/q/W.kt");
+    assert!(why.contains("and `listOf` is `q.listOf`"), "{why}");
+    assert_eq!(moved("fun q()", "/app/a/T.kt"), Ok(()));
+    assert_eq!(moved("fun fine", "/app/a/T.kt"), Ok(()));
+}
