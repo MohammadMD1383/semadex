@@ -36,6 +36,21 @@ pub(super) struct IndexedTarget {
 }
 
 impl Inferrer<'_> {
+    /// Remembers which function of an interface a lambda is, or a function reference.
+    pub(super) fn record_conversion(&mut self, node: SyntaxNode<'_>, expected: Option<&Ty>) {
+        let range = TextRange::of(node);
+        let own = expected
+            .and_then(Ty::class)
+            .map(|class| class.class)
+            .filter(|class| matches!(class.container, ItemContainer::File(_)));
+        let key = (range.start, range.end);
+        // One that is inferred again can be something else.
+        match own.and_then(|class| self.types.functional_method(class)) {
+            Some(method) => self.result.converted.insert(key, method),
+            None => self.result.converted.remove(&key),
+        };
+    }
+
     /// As `operator_result`, and remembers what the sign at `at` calls.
     pub(super) fn implicit_call(
         &mut self,

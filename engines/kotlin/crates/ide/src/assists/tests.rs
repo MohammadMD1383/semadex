@@ -1459,12 +1459,58 @@ fn calls_among_the_arguments_of_a_changed_call_are_changed_too() {
     let files = format!("//- /app/a/Main.kt\npackage a\n{code}");
     let text = after(&files, "first", "signature", Some("b, a, c: Int = 0"));
     assert!(
-        text.contains("val x = first(first(first(5, 4, 0), 3, 0), first(2, 1, 0), 0)"),
+        text.contains("val x = first(a = first(2, 1, 0), b = first(first(5, 4, 0), 3, 0), c = 0)"),
         "{text}"
     );
     let text = after(&files, "second", "signature", Some("n, done"));
     assert!(
         text.contains("val y = second(3, { second(2, { 1 }) })"),
+        "{text}"
+    );
+}
+
+#[test]
+fn lambdas_and_the_order_of_arguments_follow_a_changed_signature() {
+    let code = "\
+fun interface Sender { fun go(a: String, b: String): String }
+val s = Sender { a, b -> a + b }
+fun take(sender: Sender) = sender.go(x(), y())
+fun x() = \"x\"
+fun y() = \"y\"
+val t = take { p, q -> p + q }
+val u = take { _, q -> s.go(\"1\", q) }
+";
+    let files = format!("//- /app/a/Main.kt\npackage a\n{code}");
+    let text = after(&files, "go", "signature", Some("b, a, c: Int = 0"));
+    assert_eq!(
+        text.trim_start_matches("package a\n"),
+        "\
+fun interface Sender { fun go(b: String, a: String, c: Int): String }
+val s = Sender { b, a, _ -> a + b }
+fun take(sender: Sender) = sender.go(a = x(), b = y(), c = 0)
+fun x() = \"x\"
+fun y() = \"y\"
+val t = take { q, p, _ -> p + q }
+val u = take { q, _, _ -> s.go(q, \"1\", 0) }
+"
+    );
+    let text = after(&files, "go", "signature", Some("b"));
+    assert_eq!(text, "refused: the function in line 3 uses `a`");
+    let one = "\
+fun interface Op { fun run(n: Int): Int }
+val a = Op { it + 1 }
+val b = Op { 2 }
+fun with(op: Op) = op.run(1)
+fun plain(n: Int) = n
+";
+    let files = format!("//- /app/a/Main.kt\npackage a\n{one}");
+    let text = after(&files, "run", "signature", Some("s: String = \"\", n"));
+    assert!(text.contains("val a = Op { _, it -> it + 1 }"), "{text}");
+    assert!(text.contains("val b = Op { _, _ -> 2 }"), "{text}");
+    let files = format!("{files}val c = with(::plain)\n");
+    let text = after(&files, "run", "signature", Some("s: String = \"\", n"));
+    assert!(
+        text.starts_with("refused: the function in line 7 is no lambda"),
         "{text}"
     );
 }

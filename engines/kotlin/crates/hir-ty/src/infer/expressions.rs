@@ -93,6 +93,17 @@ impl Inferrer<'_> {
             None => self.typed_inner(node, expectation.hint),
         };
         self.depth -= 1;
+        let is_plain = matches!(
+            node.kind(),
+            "callable_reference"
+                | "anonymous_function"
+                | "simple_identifier"
+                | "navigation_expression"
+                | "call_expression"
+        );
+        if is_plain && matches!(typed, Typed::Value(Ty::Function(_))) {
+            self.record_conversion(node, expectation.hint);
+        }
         typed
     }
 
@@ -2232,6 +2243,7 @@ impl Inferrer<'_> {
         expected: Option<&Ty>,
         label: Option<Name>,
     ) -> Ty {
+        self.record_conversion(node, expected);
         let certain = std::mem::take(&mut self.certain_lambda_parameters);
         let expected_function = match expected {
             Some(Ty::Function(function)) => Some((**function).clone()),

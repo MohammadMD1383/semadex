@@ -270,7 +270,7 @@ const PURE: &[(&str, &[&str])] = &[
 ];
 
 /// Whether a call or a read of a property can do something, or give something else each time.
-fn acts(context: &Context<'_>, node: SyntaxNode<'_>) -> bool {
+pub(super) fn acts(context: &Context<'_>, node: SyntaxNode<'_>) -> bool {
     match node.kind() {
         "object_literal" | "assignment" => true,
         "postfix_expression" | "prefix_expression" => {

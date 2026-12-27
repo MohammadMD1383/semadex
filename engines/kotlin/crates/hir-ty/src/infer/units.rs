@@ -648,6 +648,10 @@ impl InferenceResult {
             let key = (offset(*start), offset(*end), *name);
             self.implicit_calls.insert(key, functions.clone());
         }
+        for ((start, end), method) in &unit.converted {
+            self.converted
+                .insert((offset(*start), offset(*end)), *method);
+        }
         for missing in unit.missing_operators.values() {
             let placed = super::MissingOperator {
                 range: range(missing.range),
