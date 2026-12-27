@@ -4482,7 +4482,8 @@ fn uses_by_a_sign_are_references_and_keep_the_name() {
         setValue: 33 `by`
         minusAssign: 32 `-=`
         next: 26 `in`
-        hasNext: 26 `in`"#]].assert_eq(&lines.join("\n"));
+        hasNext: 26 `in`"#]]
+    .assert_eq(&lines.join("\n"));
     // What a data class is given is taken apart, and may have another name.
     let left = text.find("left").unwrap();
     assert_eq!(analysis.references(file, left, false).unwrap().len(), 1);
@@ -4558,7 +4559,8 @@ enum class E(val q: Int) { A(1), B(2) }
         constructor(), constructor: S x1, ref x1
         var size, size: type x1
         class R, R: Q x1
-        class E, E: E x2"#]].assert_eq(&lines.join("\n"));
+        class E, E: E x2"#]]
+    .assert_eq(&lines.join("\n"));
     let j = text.find("run(): Int = 1").unwrap();
     assert_eq!(analysis.references(file, j, false).unwrap().len(), 3);
 }
@@ -4586,7 +4588,8 @@ fun use(v: V) = v + v
         import b.V
         import b.plus
         fun use(v: V) = v + v
-    "#]].assert_eq(&files_after_rename(
+    "#]]
+    .assert_eq(&files_after_rename(
         fixture,
         &[("/app/a/Ops.kt", "Ops", "b")],
     ));
@@ -4841,6 +4844,49 @@ class Account {
             .unwrap(),
         Err(crate::RenameError::NothingToRename)
     );
+}
+
+/// The Java engine changes the Java files.
+#[test]
+fn renaming_a_member_with_java_overrides_changes_the_kotlin_files() {
+    let source = |at: &str| {
+        let text = r#"
+//- /app/a/Payments.kt
+package a
+interface Payment { fun settle(times: Int) }
+class Cash : JavaPayment() { override fun settle(times: Int) {} }
+class Task : JavaTask() { override fun work() {} }
+fun use(payment: JavaPayment, task: JavaTask) { payment.settle(1); task.work() }
+//- /app/a/JavaPayment.java
+package a;
+public class JavaPayment implements Payment { public void settle(int times) {} }
+//- /app/a/JavaTask.java
+package a;
+public abstract class JavaTask { public abstract void work(); }
+"#;
+        Fixture::with_mini_stdlib(&text.replacen(at, &format!("{at}$0"), 1))
+    };
+    let renamed = |at: &str| {
+        let fixture = source(at);
+        let (file, offset) = fixture.cursor();
+        let change = analysis(&fixture).rename(file, offset, "done").unwrap()?;
+        let [(changed, edits)] = &change.edits[..] else {
+            panic!("{:?}", change.edits);
+        };
+        assert_eq!(*changed, file);
+        let text = fixture.vfs.contents(file).unwrap();
+        let line =
+            |edit: &crate::TextEdit| text[..edit.range.start as usize].matches('\n').count() + 1;
+        let mut lines: Vec<usize> = edits.iter().map(line).collect();
+        lines.sort_unstable();
+        Ok::<_, crate::RenameError>(lines)
+    };
+    assert_eq!(renamed("interface Payment { fun settle"), Ok(vec![2, 3, 5]));
+    assert_eq!(
+        renamed("JavaPayment() { override fun settle"),
+        Ok(vec![2, 3, 5])
+    );
+    assert_eq!(renamed("override fun work"), Ok(vec![4, 5]));
 }
 
 #[test]

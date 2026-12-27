@@ -52,9 +52,8 @@ pub(super) fn handle(snapshot: &Snapshot, request: Request) -> Answer {
         DocumentHighlightRequest::METHOD => {
             params::<DocumentHighlightRequest>(request).map(|params| highlights(snapshot, params))
         }
-        PrepareRenameRequest::METHOD => {
-            params::<PrepareRenameRequest>(request).map(|params| prepare_rename(snapshot, params))
-        }
+        PrepareRenameRequest::METHOD => params::<PrepareRenameRequest>(request)
+            .and_then(|params| prepare_rename(snapshot, params)),
         Rename::METHOD => params::<Rename>(request).and_then(|params| rename(snapshot, params)),
         SemanticTokensFullRequest::METHOD => params::<SemanticTokensFullRequest>(request)
             .map(|_| super::semantic_tokens::full(snapshot)),
@@ -300,19 +299,25 @@ fn highlights(
     Ok(serde_json::to_value(highlights).unwrap_or_default())
 }
 
-fn prepare_rename(
-    snapshot: &Snapshot,
-    params: lsp_types::TextDocumentPositionParams,
-) -> ide::Cancellable<serde_json::Value> {
-    let Some((file, text, index)) = document(snapshot)? else {
-        return Ok(serde_json::Value::Null);
-    };
-    let offset = convert::offset(&text, params.position, snapshot.encoding);
-    match snapshot.analysis.prepare_rename(file, offset)? {
-        Ok(range) => {
-            Ok(serde_json::to_value(convert::range(&index, &text, range)).unwrap_or_default())
-        }
-        Err(_) => Ok(serde_json::Value::Null),
+fn prepare_rename(snapshot: &Snapshot, params: lsp_types::TextDocumentPositionParams) -> Answer {
+    let answer = (|| -> ide::Cancellable<Result<serde_json::Value, String>> {
+        let Some((file, text, index)) = document(snapshot)? else {
+            return Ok(Ok(serde_json::Value::Null));
+        };
+        let offset = convert::offset(&text, params.position, snapshot.encoding);
+        Ok(match snapshot.analysis.prepare_rename(file, offset)? {
+            Ok(range) => {
+                Ok(serde_json::to_value(convert::range(&index, &text, range)).unwrap_or_default())
+            }
+            Err(ide::RenameError::NothingToRename) => Ok(serde_json::Value::Null),
+            // semadex: an agent should know why.
+            Err(error) => Err(error.to_string()),
+        })
+    })();
+    match answer {
+        Ok(Ok(value)) => Ok(Ok(value)),
+        Ok(Err(message)) => Err(message),
+        Err(cancelled) => Ok(Err(cancelled)),
     }
 }
 

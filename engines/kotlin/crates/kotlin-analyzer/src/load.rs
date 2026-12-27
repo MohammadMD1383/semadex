@@ -100,7 +100,7 @@ pub fn read_workspaces_reporting(
         let roots: Vec<PathBuf> = folders.iter().map(|(root, _)| root.clone()).collect();
         model.add_scripts(&roots);
     }
-    model.lend_standard_library();
+    model.lend_standard_library(!cfg!(test));
     let model_time = started.elapsed();
 
     let started = Instant::now();

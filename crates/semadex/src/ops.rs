@@ -1634,7 +1634,8 @@ impl Call<'_> {
                 let Some((path, line, character)) = stubs::source_of(&stub, line_of(&e["range"]["start"]) as usize - 1) else { continue };
                 let at = json!({"textDocument": {"uri": text::uri(&path)}, "position": text::position(line, character)});
                 // A stub's line may mention the symbol without being about it.
-                let same = text::word_at(&session::read(&path)?, line, character).is_some_and(|w| w == from);
+                // A property is known by its getter.
+                let same = text::word_at(&session::read(&path)?, line, character).is_some_and(|w| w == from || stubs::property_of(from).as_deref() == Some(w));
                 if same && !asks.contains(&at) {
                     asks.push(at);
                 }

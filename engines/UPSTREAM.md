@@ -372,6 +372,10 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `java/crates/ide-diagnostics/src/lib.rs` (`import_out_of_reach`): imports of private classes and members, of those that only their
   package sees, and of a class by the name of a subclass. `java/crates/hir-ty/src/infer/expr.rs`: a type or a package that is used as a value.
 - `java/crates/ide-db/src/search.rs`: `C::new` is a usage of the constructor. `ide/src/hierarchy.rs`: callers of a class with several constructors.
+- `java/crates/ide-db/src/overrides.rs` (`likely`): a method whose parameters are of a library that wasn't found overrides one with the same
+  types as they are written, for renames. `java/crates/ide/src/assists.rs`, `ide-completion/src/item.rs`: no imports of what can't be imported.
+- `kotlin/crates/ide/src/references.rs`: a member with overrides in Java can be renamed, the Java engine changes the Java files; a refusal
+  names the library's class. `kotlin/crates/project-model/src/lib.rs`: a build without the standard library gets the one of this machine.
 
 ## Not a fork: `js/`
 

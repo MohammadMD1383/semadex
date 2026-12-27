@@ -2,10 +2,7 @@
 //! means the same declaration (or local) — found by searching the files
 //! that spell the name and asking, at each occurrence, what it means.
 
-use hir::{
-    FileId, ItemContainer, ItemKind, ItemLocation, Language, LocalKind, RootDatabase,
-    SourceDatabase,
-};
+use hir::{FileId, ItemKind, ItemLocation, Language, LocalKind, RootDatabase, SourceDatabase};
 use rayon::prelude::*;
 use syntax::TextRange;
 
@@ -33,6 +30,8 @@ pub enum RenameError {
     NothingToRename,
     /// A library's or a Java declaration: not ours to change.
     ReadOnly,
+    /// semadex: it overrides, or is overridden by, a member of this library class.
+    OfALibrary(String),
     InvalidName(String),
     /// semadex: what calls it by a sign (`a + b`) needs the name: the function, and one such
     /// line.
@@ -49,6 +48,10 @@ impl std::fmt::Display for RenameError {
             RenameError::ReadOnly => {
                 formatter.write_str("Only Kotlin declarations in the workspace can be renamed")
             }
+            RenameError::OfALibrary(class) => write!(
+                formatter,
+                "This overrides a member of `{class}` in a library, which can't be renamed"
+            ),
             RenameError::InvalidName(name) => {
                 write!(formatter, "`{name}` isn't a valid Kotlin name")
             }
@@ -608,6 +611,10 @@ pub(crate) fn rename(
             None => by_file.push((occurrence.file, vec![edit])),
         }
     }
+    by_file.retain(|(file, _)| {
+        db.source_file(*file)
+            .is_some_and(|source| source.language(db) == Language::Kotlin)
+    });
     Ok(SourceChange {
         edits: by_file,
         created: Vec::new(),
@@ -685,20 +692,31 @@ fn check_renameable(db: &RootDatabase, target: &Target) -> Result<(), RenameErro
         }
         Target::Local { .. } => Ok(()),
         Target::Declarations(declarations) => {
-            let all_kotlin_sources =
-                declarations
-                    .iter()
-                    .all(|declaration| match declaration.container {
-                        ItemContainer::File(file) => file.language(db) == Language::Kotlin,
-                        ItemContainer::Library(_) => false,
-                    });
-            if all_kotlin_sources {
-                Ok(())
-            } else {
-                Err(RenameError::ReadOnly)
+            // semadex: Java classes of the workspace may override it, or have what it
+            // overrides. Their engine renames those.
+            let in_kotlin = declarations.iter().any(|declaration| {
+                declaration
+                    .file()
+                    .is_some_and(|file| file.language(db) == Language::Kotlin)
+            });
+            if !in_kotlin {
+                return Err(RenameError::ReadOnly);
+            }
+            let in_a_library = declarations.iter().find(|it| it.file().is_none());
+            match in_a_library {
+                Some(member) => Err(RenameError::OfALibrary(class_name(db, *member))),
+                None => Ok(()),
             }
         }
     }
+}
+
+/// The name of the class that a member is in.
+fn class_name(db: &RootDatabase, member: ItemLocation) -> String {
+    let tree = hir::item_tree(db, member.container);
+    let item = tree.item(member.item);
+    let class = item.parent.map_or(item, |parent| tree.item(parent));
+    class.name.as_str().to_owned()
 }
 
 /// A plain Kotlin identifier (a keyword would need backticks: refused).
