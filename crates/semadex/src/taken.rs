@@ -23,7 +23,7 @@ type Places = BTreeSet<(PathBuf, At)>;
 /// More files or places take longer than the answer is worth.
 const MOST_FILES: usize = 20;
 const MOST_PLACES: usize = 200;
-const LONGEST: Duration = Duration::from_secs(3);
+const LONGEST: Duration = Duration::from_millis(1500);
 
 /// The changes of one file that stay inside of their lines.
 struct Changes(Vec<(At, At, String)>);
@@ -190,7 +190,7 @@ pub fn overrides(ws: &Workspace, s: &Session, file: &Path, start: At, to: &str) 
         while next < queue.len() && queue.len() < MOST_TYPES && begin.elapsed() < LONGEST {
             for t in s.query(step, json!({"item": queue[next]}))?.as_array().into_iter().flatten() {
                 let place = |t: &Value| (t["uri"].clone(), at(&t["selectionRange"]["start"]));
-                if queue.iter().any(|q| place(q) == place(t)) {
+                if queue.len() >= MOST_TYPES || begin.elapsed() > LONGEST || queue.iter().any(|q| place(q) == place(t)) {
                     continue;
                 }
                 queue.push(t.clone());
