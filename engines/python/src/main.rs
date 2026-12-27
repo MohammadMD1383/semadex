@@ -5,6 +5,7 @@
 //! findings are errors.
 
 mod actions;
+mod always;
 mod annotate;
 mod annotation;
 mod api;
@@ -36,6 +37,7 @@ mod package_api;
 mod packages;
 mod profile;
 mod property;
+mod regex;
 mod relocate;
 mod settings;
 mod rename;
@@ -44,6 +46,7 @@ mod scopes;
 mod shape;
 mod signature;
 mod special;
+mod sure;
 mod symbols;
 mod text;
 mod turn;
@@ -99,7 +102,7 @@ fn main() -> std::process::ExitCode {
         return debug::main();
     }
     packages::find(&root);
-    install(Extension { handles: |m| HANDLED.contains(&m), handle, capabilities, may_call: special::may_call, is_full: large::is_full });
+    install(Extension { handles: |m| HANDLED.contains(&m), handle, capabilities, may_call: special::may_call, overridden: special::overridden, field_at: rename::field_at, is_full: large::is_full });
     match ty_server::run_server() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {

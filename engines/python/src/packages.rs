@@ -12,7 +12,7 @@ use ty_project::{Db as _, ProjectDatabase};
 pub fn find(root: &Path) {
     let Some(system_root) = SystemPathBuf::from_path_buf(root.to_path_buf()).ok() else { return };
     let mut all: Vec<PackageSettings> = folders(root).iter().filter_map(|folder| settings(root, folder)).collect();
-    if all.iter().filter(|p| p.is_shared && p.folder != system_root).count() == 0 {
+    if all.iter().all(|p| p.folder == system_root) {
         return;
     }
     if !all.iter().any(|p| p.folder == system_root) {

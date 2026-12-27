@@ -240,6 +240,27 @@ fn logs_without_stopping() {
 }
 
 #[test]
+fn tells_why_a_condition_fails() {
+    let why = |condition: &str| {
+        let at = [("cart.py", 20, json!({"condition": condition}))];
+        let mut d = Debugger::new("conditions", &[("cart.py", CART)], &["python3", "cart.py"], &at);
+        let mut why = vec![];
+        loop {
+            let m = d.next();
+            why.extend(m["body"]["breakpoint"]["message"].as_str().map(|m| m.rsplit_once("fulfilled: ").unwrap().1.to_owned()));
+            if m["event"] == "stopped" || m["event"] == "terminated" {
+                return (m["event"] == "stopped", why.join("|"));
+            }
+        }
+    };
+    assert_eq!(why("nope > 1"), (false, "NameError: name 'nope' is not defined".to_owned()));
+    assert!(!why("i.price >").0);
+    assert!(why("i.price >").1.starts_with("SyntaxError"));
+    // A generator doesn't see the variables of the function by itself.
+    assert_eq!(why("any(i.price > n for n in [2])"), (true, String::new()));
+}
+
+#[test]
 fn stops_where_nothing_catches_it() {
     let code = "import sys\n\n\ndef load(x):\n    return int(x)\n\n\ntry:\n    load('a')\nexcept ValueError:\n    pass\nload('b')\n";
     let mut d = Debugger::new("throws", &[("a.py", code)], &["python3", "a.py"], &[]);

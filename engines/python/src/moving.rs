@@ -2,7 +2,7 @@
 
 use crate::cycles;
 use crate::imports::{self, Moved, ProjectFiles, Source, in_text, last, parent};
-use crate::text;
+use crate::{packages, text};
 use ruff_db::files::{File, system_path_to_file};
 use ruff_db::source::source_text;
 use ruff_db::system::{SystemPath, SystemPathBuf};
@@ -10,8 +10,8 @@ use ruff_text_size::TextRange;
 use rustc_hash::{FxHashSet};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use ty_module_resolver::{ModuleResolveMode, search_paths};
-use ty_project::{ProjectDatabase, SemanticDb as _};
+use ty_module_resolver::{package_around, ModuleResolveMode, search_paths};
+use ty_project::{Db as _, ProjectDatabase, SemanticDb as _};
 
 /// Files outside Python that name modules.
 const SETTINGS: &[&str] = &[
@@ -79,7 +79,11 @@ pub fn roots(db: &ProjectDatabase, file: File) -> Vec<SystemPathBuf> {
     let environment = db.program_file(file).resolver_environment(db);
     let all = search_paths(db, environment, ModuleResolveMode::Typing);
     let mut roots: Vec<SystemPathBuf> = all.filter(|p| p.is_first_party()).filter_map(|p| Some(p.as_system_path()?.to_path_buf())).collect();
+    // An example of its own, which only its own files import from.
+    let own = text::disk_path(db, file).and_then(package_around);
+    roots.extend(own.into_iter().flat_map(|p| &p.roots).filter_map(|p| Some(p.as_system_path()?.to_path_buf())));
     roots.sort_by_key(|p| std::cmp::Reverse(p.as_str().len()));
+    roots.dedup();
     roots
 }
 
@@ -115,54 +119,77 @@ pub fn files(projects: &[ProjectDatabase], params: &Value) -> Result<Value, Stri
 }
 
 fn in_project(db: &ProjectDatabase, pairs: &[(SystemPathBuf, SystemPathBuf)], change: &mut Change) -> Result<(), String> {
-    let Some(any) = db.project_files().next() else { return Ok(()) };
-    let roots = roots(db, any);
     let after = |p: &SystemPath| pairs.iter().find_map(|(old, new)| p.strip_prefix(old).ok().map(|rest| if rest.as_str().is_empty() { new.clone() } else { new.join(rest) }));
-    let mut moved = Moved::default();
-    let mut unnamed: Vec<(String, SystemPathBuf)> = Vec::new();
-    let mut note = |old: &SystemPath, new: &SystemPath| match (module_at(&roots, old), module_at(&roots, new)) {
-        (Some(a), Some(b)) if a != b => _ = moved.modules.insert(a, b),
-        (Some(a), None) => unnamed.push((a, new.to_path_buf())),
-        _ => {}
-    };
+    // The projects of a repository call the same file by different names: `flaskr.db` in
+    // `examples/tutorial` and its tests, `examples.tutorial.flaskr.db` elsewhere.
+    let mut projects: BTreeMap<&SystemPath, (Vec<SystemPathBuf>, Vec<File>)> = BTreeMap::new();
+    let mut leaves: Vec<SystemPathBuf> = Vec::new();
     for file in db.project_files() {
-        let Some(path) = text::disk_path(db, file) else { continue };
-        let Some(new) = after(path) else { continue };
-        note(path, &new);
-        // Folders are packages too, with or without `__init__.py`.
-        for folder in path.ancestors().skip(1).take_while(|p| pairs.iter().any(|(old, _)| p.starts_with(old))) {
-            if let Some(new) = after(folder) {
-                note(folder, &new);
+        projects.entry(packages::home(db, file)).or_insert_with(|| (roots(db, file), Vec::new())).1.push(file);
+        leaves.extend(text::disk_path(db, file).filter(|p| after(p).is_some()).map(SystemPath::to_path_buf));
+    }
+    let roots_at = |p: &SystemPath| {
+        let around = projects.iter().filter(|(home, _)| p.starts_with(home)).max_by_key(|(home, _)| home.as_str().len());
+        around.or(projects.iter().next()).map_or(&[][..], |(_, (roots, _))| roots.as_slice())
+    };
+    for (home, (roots, files)) in &projects {
+        let mut unnamed: Vec<(String, SystemPathBuf)> = Vec::new();
+        let moved = names_of(roots, home, &leaves, pairs, &after, &mut unnamed);
+        let found: Vec<Result<(File, imports::Edits), String>> = imports::in_each(db, files.clone(), |db, file| {
+            let Some(path) = text::disk_path(db, file) else { return Ok((file, vec![])) };
+            let new = after(path).unwrap_or_else(|| path.to_path_buf());
+            if *new == *path && !imports::concerns(source_text(db, file).as_str(), &moved) && unnamed.is_empty() {
+                return Ok((file, vec![]));
             }
+            if let Some((module, to)) = unnamed.iter().find(|(m, _)| imports_module(db, file, m)) {
+                let place = path.as_str();
+                return Err(format!("{place} imports `{module}`, and Python can't import {to} by a name"));
+            }
+            let name = |p: &SystemPath| module_at(roots, p).unwrap_or_else(|| p.file_stem().unwrap_or("").to_string());
+            let s = Source::new(db, file);
+            let edits = salsa::attach(db, || imports::rewrite(&s, &moved, &name(path), &name(&new), is_init(path), is_init(&new)))?;
+            Ok((file, edits))
+        });
+        for f in found {
+            let (file, edits) = f?;
+            change.add(db, file, edits);
         }
     }
-    let all: Vec<File> = db.project_files().collect();
-    let found: Vec<Result<(File, imports::Edits), String>> = imports::in_each(db, all, |db, file| {
-        let Some(path) = text::disk_path(db, file) else { return Ok((file, vec![])) };
-        let new = after(path).unwrap_or_else(|| path.to_path_buf());
-        if *new == *path && !imports::concerns(source_text(db, file).as_str(), &moved) && unnamed.is_empty() {
-            return Ok((file, vec![]));
-        }
-        if let Some((module, to)) = unnamed.iter().find(|(m, _)| imports_module(db, file, m)) {
-            let place = path.as_str();
-            return Err(format!("{place} imports `{module}`, and Python can't import {to} by a name"));
-        }
-        let name = |p: &SystemPath| module_at(&roots, p).unwrap_or_else(|| p.file_stem().unwrap_or("").to_string());
-        let s = Source::new(db, file);
-        let edits = salsa::attach(db, || imports::rewrite(&s, &moved, &name(path), &name(&new), is_init(path), is_init(&new)))?;
-        Ok((file, edits))
-    });
-    for f in found {
-        let (file, edits) = f?;
-        change.add(db, file, edits);
-    }
-    let after = |p: &SystemPath| module_at(&roots, &after(p).unwrap_or_else(|| p.to_path_buf()));
-    if let Some(why) = cycles::new_failure(db, change, &|p| module_at(&roots, p), &after) {
+    let after_all = |p: &SystemPath| module_at(roots_at(p), &after(p).unwrap_or_else(|| p.to_path_buf()));
+    if let Some(why) = cycles::new_failure(db, change, &|p| module_at(roots_at(p), p), &after_all) {
         return Err(why);
     }
-    settings(db, &moved, pairs, change);
-    packages(pairs, &roots, change);
+    let own = pairs.first().map_or(&[][..], |(old, _)| roots_at(old));
+    settings(db, &names_of(own, db.project().root(db), &leaves, pairs, &after, &mut Vec::new()), pairs, change);
+    packages(pairs, own, change);
     Ok(())
+}
+
+/// The old and new names of modules, and those that can't be imported where they go.
+fn names_of(roots: &[SystemPathBuf], home: &SystemPath, leaves: &[SystemPathBuf], pairs: &[(SystemPathBuf, SystemPathBuf)], after: &dyn Fn(&SystemPath) -> Option<SystemPathBuf>, unnamed: &mut Vec<(String, SystemPathBuf)>) -> Moved {
+    let mut moved = Moved::default();
+    let mut note = |old: &SystemPath| {
+        let Some(new) = after(old) else { return };
+        // `tests.helper` of another project isn't the one that is meant here.
+        let is_hidden = |name: &str| !old.starts_with(home) && roots.iter().filter(|r| r.starts_with(home)).any(|r| {
+            let own = r.join(name.replace('.', "/"));
+            own.as_std_path().is_dir() || own.with_extension("py").as_std_path().is_file()
+        });
+        if module_at(roots, old).is_none_or(|name| is_hidden(&name)) {
+            return;
+        }
+        match (module_at(roots, old), module_at(roots, &new)) {
+            (Some(a), Some(b)) if a != b => _ = moved.modules.insert(a, b),
+            (Some(a), None) => unnamed.push((a, new)),
+            _ => {}
+        }
+    };
+    for path in leaves {
+        note(path);
+        // Folders are packages too, with or without `__init__.py`.
+        path.ancestors().skip(1).take_while(|p| pairs.iter().any(|(old, _)| p.starts_with(old))).for_each(&mut note);
+    }
+    moved
 }
 
 fn imports_module(db: &ProjectDatabase, file: File, module: &str) -> bool {
@@ -179,7 +206,6 @@ fn imports_module(db: &ProjectDatabase, file: File, module: &str) -> bool {
 
 /// Full names, and paths of what moves, in the project's settings.
 pub fn settings(db: &ProjectDatabase, moved: &Moved, pairs: &[(SystemPathBuf, SystemPathBuf)], change: &mut Change) {
-    use ty_project::Db;
     let root = db.project().root(db);
     let settings = SETTINGS.iter().filter_map(|name| system_path_to_file(db, root.join(name)).ok());
     // What old versions had stays in their history.
@@ -187,8 +213,12 @@ pub fn settings(db: &ProjectDatabase, moved: &Moved, pairs: &[(SystemPathBuf, Sy
     for file in settings.chain(documentation) {
         let source = source_text(db, file);
         let mut found = in_text(source.as_str(), moved);
-        for (old, new) in pairs {
-            let (Ok(old), Ok(new)) = (old.strip_prefix(root), new.strip_prefix(root)) else { continue };
+        // From the root, and from the project that it is in: `flaskr/db.py` in the tutorial of Flask.
+        let home = |p: &SystemPath| package_around(p).map_or(root, |p| &p.folder);
+        let from = |(old, new): &(SystemPathBuf, SystemPathBuf), base: &SystemPath| Some((old.strip_prefix(base).ok()?.to_path_buf(), new.strip_prefix(base).ok()?.to_path_buf()));
+        let mut paths: Vec<_> = pairs.iter().flat_map(|p| [from(p, root), from(p, home(&p.0))]).flatten().collect();
+        paths.dedup();
+        for (old, new) in &paths {
             for (at, _) in source.as_str().match_indices(old.as_str()) {
                 let is_part = |c: char| c.is_alphanumeric() || "_-./".contains(c);
                 let (before, end) = (source.as_str()[..at].chars().next_back(), at + old.as_str().len());
