@@ -1352,6 +1352,9 @@ fn a_rename_reaches_stubs_and_metaclasses() {
     assert_eq!(now["b.py"], user.1.replacen("size", "width", 1));
     let now = refactored("s_sig", &[("pyproject.toml", PROJECT), stub, user, (of.0, &of.1.replace("def go", "def |go"))], "signature", "size, x=1").unwrap();
     assert_eq!(now["m.pyi"], stub.1.replace("self, size: int", "self, size: int, x=1"));
+    let a = "def |make_one(): return 1\n\nx = make_one()\n";
+    let why = refactored("s_quoted", &[("pyproject.toml", PROJECT), ("a.py", a), ("b.py", "for n in ('make_one',): print(n)\n")], "Inline `make_one`", "").unwrap_err();
+    assert!(why.contains("b.py:1: a string names it"), "{why}");
     let mut e = Engine::new("s_refs", &[("pyproject.toml", PROJECT), stub, user, ("m.py", of.1)]);
     for at in ["def |f(", "def |go("] {
         let marked = of.1.replacen(&at.replace('|', ""), at, 1);
@@ -1375,12 +1378,14 @@ fn a_rename_reaches_stubs_and_metaclasses() {
 fn a_class_whose_decorator_is_unknown_is_still_a_class() {
     let a = "import nothere\n\n@nothere.mark()\nclass |Base:\n    def go(self): ...\n\nclass Child(Base): ...\n";
     let b = "import a\nfrom a import Base as B\n\nclass X(a.Base): ...\n\nclass Y(B):\n    def go(self): ...\n";
-    let mut e = Engine::new("decorated", &[("pyproject.toml", PROJECT), ("a.py", ""), ("b.py", b)]);
+    let c = "import a\n\nOther = a.Base\n";
+    let d = "import c\n\nclass Z(c.Other): ...\n";
+    let mut e = Engine::new("decorated", &[("pyproject.toml", PROJECT), ("a.py", ""), ("b.py", b), ("c.py", c), ("d.py", d)]);
     let items = e.at("textDocument/prepareTypeHierarchy", "a.py", a);
     let found = e.ask("typeHierarchy/subtypes", json!({"item": items[0]}));
     let mut names: Vec<&str> = found.as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap()).collect();
     names.sort();
-    assert_eq!(names, ["Child", "X", "Y"]);
+    assert_eq!(names, ["Child", "X", "Y", "Z"]);
     let items = e.at("textDocument/prepareTypeHierarchy", "b.py", &b.replace("class Y", "class |Y"));
     assert_eq!(e.ask("typeHierarchy/supertypes", json!({"item": items[0]}))[0]["name"], "Base");
     let now = e.at("textDocument/rename", "b.py", &b.replace("def go", "def |go"));
@@ -1513,6 +1518,22 @@ fn what_hasattr_denies_is_still_run() {
     let code = "class A:\n    def |go(self): ...\n\n    @property\n    def pin(self):\n        if not hasattr(self, \"_pin\"):\n            self._pin = self.go()\n        return self._pin\n";
     let now = renamed("denied", &[("a.py", code)], "run").unwrap();
     assert_eq!(now["a.py"], code.replace('|', "").replace("go(", "run("));
+}
+
+#[test]
+fn what_the_build_writes_is_no_error() {
+    let settings = "[project]\nname = \"p\"\nversion = \"1\"\nrequires-python = \">=3.10\"\n[tool.setuptools_scm]\nwrite_to = \"p/_made.py\"\n";
+    let a = "from p._version import v\nfrom ._version import v as w\nfrom . import _version, _other\nfrom p import _version as x\nimport p._made\nimport p._gone\n";
+    // A gitignore outside the analysis root must not suppress ordinary missing imports.
+    let outer = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("written_later");
+    std::fs::create_dir_all(&outer).unwrap();
+    std::fs::write(outer.join(".gitignore"), "project/\n").unwrap();
+    let mut e = Engine::new("written_later/project", &[("pyproject.toml", settings), (".gitignore", "_version.py\n"), ("p/__init__.py", ""), ("p/a.py", a)]);
+    let found = e.found(&["p/a.py"], 1);
+    assert_eq!(found.len(), 2, "{found:#?}");
+    assert!(found[0].contains("_other") && found[1].contains("_gone"), "{found:#?}");
+    let warnings = e.found(&["p/a.py"], 2).join("\n");
+    assert!(warnings.contains("a.py:1: Cannot resolve imported module `p._version`: the build writes this file, and it isn't there yet"), "{warnings}");
 }
 
 #[test]
@@ -2785,4 +2806,26 @@ fn names_mistakes_in_settings() {
         assert_eq!((found["range"]["start"]["line"].as_u64(), found["severity"].as_u64()), (Some(line), Some(level)), "{text}: {all}");
         assert!(found["message"].as_str().unwrap().contains(message), "{all}");
     }
+}
+
+#[test]
+fn a_folder_rename_is_seen_without_restarting_the_engine() {
+    let code = "from pkg.old.deep.module import value\nfrom pkg.new.deep.module import value\n";
+    let files = [("pyproject.toml", PROJECT), ("app.py", code), ("pkg/__init__.py", ""),
+        ("pkg/old/deep/module.py", "value = 1\n")];
+    let mut e = Engine::new("renamed_folder", &files);
+    let before = e.found(&["app.py"], 1);
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert!(before[0].contains("pkg.new"), "{before:?}");
+    std::fs::rename(e.root.join("pkg/old"), e.root.join("pkg/new")).unwrap();
+    // The client may report only the files, not the renamed directories.
+    let changes = json!([{"uri": e.uri("pkg/old/deep/module.py"), "type": 3},
+        {"uri": e.uri("pkg/new/deep/module.py"), "type": 1}]);
+    e.send(json!({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": {"changes": changes}}));
+    let after = e.found(&["app.py"], 1);
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert!(after[0].contains("pkg.old"), "{after:?}");
+    let mut fresh = Engine::new("renamed_folder_fresh", &[("pyproject.toml", PROJECT), ("app.py", code), ("pkg/__init__.py", ""),
+        ("pkg/new/deep/module.py", "value = 1\n")]);
+    assert_eq!(after, fresh.found(&["app.py"], 1));
 }

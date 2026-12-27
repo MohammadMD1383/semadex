@@ -511,6 +511,8 @@ Every six weeks. `.github/workflows/new-rust.yml` looks once a week, tries it, a
 Our own program around [Ruff](https://github.com/astral-sh/ruff), whose repository also holds the type checker ty (1.5.0), at a
 fixed commit, MIT, Copyright Astral Software Inc. `python/fetch.sh` downloads it and applies `ruff.patch`:
 
+- `ruff_db/src/files.rs`: file notifications after a folder rename also synchronize ancestor directories,
+  so imports resolve without restarting the server.
 - `ty_server/src/extension.rs`: a program around the server can answer requests itself, with the server's databases. All of
   the project is checked, not only open files.
 - `ty_python_semantic/src/types/certainty.rs`: how much is known about the object or function at a place, for telling
