@@ -152,6 +152,66 @@ fn a_program_stops_shows_values_and_goes_on() {
     assert_eq!(a.next().0["exitCode"], 1);
 }
 
+#[test]
+fn uncaught_exceptions_in_es_modules_stop_and_caught_ones_do_not() {
+    // Exact repro from issue #306: breakpoint then uncaught exception in an ES module.
+    let esm = "function main() {\n  const d = new Map()\n  console.log(d.get('z').length)\n}\nmain()\n";
+    let mut a = Adapter::on(&[("p.mjs", esm)]);
+    a.run(&["node", "p.mjs"], "p.mjs", json!([{"line": 3}]));
+    let (stop, _) = a.next();
+    assert_eq!(stop["reason"], "breakpoint");
+    assert_eq!(a.place(&stop).0, "main p.mjs:3");
+    a.ask("continue", json!({"threadId": stop["threadId"]}));
+    let (stop, _) = a.next();
+    assert_eq!(stop["reason"], "exception");
+    assert!(stop["text"].as_str().unwrap_or("").contains("TypeError"), "{stop}");
+    let (place, locals) = a.place(&stop);
+    assert_eq!(place, "main p.mjs:3");
+    assert_eq!(locals["d"], "Map(0) {}");
+    a.ask("continue", json!({"threadId": stop["threadId"]}));
+    assert_eq!(a.next().0["exitCode"], 1);
+
+    // TypeScript run as an ES module via package.json `"type": "module"`.
+    let ts = "function main(): void {\n  const d = new Map<string, string>()\n  console.log(d.get('z')!.length)\n}\nmain()\n";
+    let mut a = Adapter::on(&[("package.json", r#"{"type": "module"}"#), ("p.ts", ts)]);
+    a.run(&["node", "p.ts"], "p.ts", json!([]));
+    let (stop, _) = a.next();
+    assert_eq!(stop["reason"], "exception");
+    assert_eq!(a.place(&stop).0, "main p.ts:3");
+
+    // Top-level await followed by an uncaught throw stops too.
+    let top_await = "await Promise.resolve()\nthrow new Error('after await')\n";
+    let mut a = Adapter::on(&[("t.mjs", top_await)]);
+    a.run(&["node", "t.mjs"], "t.mjs", json!([]));
+    let (stop, _) = a.next();
+    assert_eq!(stop["reason"], "exception");
+    assert_eq!(stop["text"], "Error: after await");
+    assert_eq!(a.place(&stop).0, "(anonymous) t.mjs:2");
+
+    // A caught exception in an ES module (try/catch, dynamic import catch, .catch()) must NOT stop.
+    let caught = "function inner() { throw new Error('inner') }\nfunction main() {\n  try { inner() } catch {}\n}\nmain()\nasync function f() { throw new Error('async') }\nf().catch(() => {})\nasync function g() { await Promise.resolve(); throw new Error('later') }\nawait g().catch(() => {})\ntry { await import('./boom.mjs') } catch {}\nconsole.log('ok')\n";
+    let mut a = Adapter::on(&[("c.mjs", caught), ("boom.mjs", "throw new Error('boom')\n")]);
+    a.run(&["node", "c.mjs"], "c.mjs", json!([]));
+    let (end, said) = a.next();
+    assert_eq!((end["exitCode"].clone(), said), (json!(0), vec!["ok".to_owned()]));
+
+    // A try/finally without catch is still uncaught.
+    let finally_only = "function main() {\n  try {\n    throw new Error('unhandled')\n  } finally {}\n}\nmain()\n";
+    let mut a = Adapter::on(&[("f.mjs", finally_only)]);
+    a.run(&["node", "f.mjs"], "f.mjs", json!([]));
+    let (stop, _) = a.next();
+    assert_eq!(stop["reason"], "exception");
+    assert_eq!(a.place(&stop).0, "main f.mjs:3");
+
+    // A rethrow inside catch stops at the rethrow line, not the inner throw.
+    let rethrow = "function main() {\n  try {\n    throw new Error('first')\n  } catch (e) {\n    throw e\n  }\n}\nmain()\n";
+    let mut a = Adapter::on(&[("r.mjs", rethrow)]);
+    a.run(&["node", "r.mjs"], "r.mjs", json!([]));
+    let (stop, _) = a.next();
+    assert_eq!(stop["reason"], "exception");
+    assert_eq!(a.place(&stop).0, "main r.mjs:5");
+}
+
 /// `src/a.ts` compiled so that its line 2 is line 1.
 const MAPPED: &str = "const f = n => { return n + 1; };\nconsole.log(f(1));\n//# sourceMappingURL=";
 const SOURCE: &str = "type N = number;\nconst f = (n: N) => { return n + 1; };\n\nconsole.log(f(1));\n";
