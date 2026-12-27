@@ -580,7 +580,8 @@ pub fn read_jar(path: &Path) -> Result<JarContents, ReadError> {
     Ok(contents)
 }
 
-/// An archive opened for reading entries by index: a zip file, or (semadex) a JDK's `lib/modules`.
+/// An archive opened for reading entries by index: a zip file, or (semadex) a JDK's `lib/modules`
+/// or the folder of an unpacked `.klib`, as Kotlin/Native has its own libraries.
 pub struct Archive {
     contents: Contents,
 }
@@ -588,6 +589,11 @@ pub struct Archive {
 enum Contents {
     Zip(Box<zip::ZipArchive<std::io::BufReader<std::fs::File>>>),
     Image(jimage::Image),
+    Folder {
+        root: std::path::PathBuf,
+        /// Sorted, for binary search.
+        names: Vec<String>,
+    },
 }
 
 impl Archive {
@@ -596,6 +602,30 @@ impl Archive {
             let image = jimage::Image::open(path).map_err(ReadError::Io)?;
             return Ok(Archive {
                 contents: Contents::Image(image),
+            });
+        }
+        if path.is_dir() {
+            let mut names = Vec::new();
+            let declarations = path.join("default/linkdata");
+            for package in std::fs::read_dir(&declarations).map_err(ReadError::Io)? {
+                let package = package.map_err(ReadError::Io)?;
+                let Ok(files) = std::fs::read_dir(package.path()) else {
+                    continue;
+                };
+                for file in files.flatten() {
+                    if let (Some(package), Some(file)) =
+                        (package.file_name().to_str(), file.file_name().to_str())
+                    {
+                        names.push(format!("default/linkdata/{package}/{file}"));
+                    }
+                }
+            }
+            names.sort();
+            return Ok(Archive {
+                contents: Contents::Folder {
+                    root: path.to_path_buf(),
+                    names,
+                },
             });
         }
         // Buffered: reading the central directory is thousands of small
@@ -616,6 +646,7 @@ impl Archive {
         match &self.contents {
             Contents::Zip(zip) => zip.len(),
             Contents::Image(image) => image.len(),
+            Contents::Folder { names, .. } => names.len(),
         }
     }
 
@@ -628,6 +659,7 @@ impl Archive {
         match &self.contents {
             Contents::Zip(zip) => zip.name_for_index(index),
             Contents::Image(image) => image.name(index),
+            Contents::Folder { names, .. } => names.get(index).map(String::as_str),
         }
     }
 
@@ -639,6 +671,11 @@ impl Archive {
                 read_at_most(entry, claimed, MAX_ENTRY_BYTES)
             }
             Contents::Image(image) => image.read(index),
+            Contents::Folder { root, names } => {
+                let file = std::fs::File::open(root.join(names.get(index)?)).ok()?;
+                let claimed = file.metadata().ok()?.len();
+                read_at_most(file, claimed, MAX_ENTRY_BYTES)
+            }
         }
     }
 
@@ -647,6 +684,9 @@ impl Archive {
         match &self.contents {
             Contents::Zip(zip) => zip.index_for_name(name),
             Contents::Image(image) => image.index_of(name),
+            Contents::Folder { names, .. } => {
+                names.binary_search_by(|it| it.as_str().cmp(name)).ok()
+            }
         }
     }
 }
@@ -668,6 +708,9 @@ fn read_at_most(reader: impl Read, claimed: u64, limit: u64) -> Option<Vec<u8>> 
 pub fn read_entry(name: &str, bytes: &[u8]) -> Vec<ClassContents> {
     if name.ends_with(".kotlin_builtins") {
         return kotlin::read_builtins(bytes, builtins_package(name));
+    }
+    if name.ends_with(".knm") {
+        return kotlin::read_klib_fragment(bytes);
     }
     vec![read_class(bytes)]
 }

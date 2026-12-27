@@ -105,10 +105,11 @@ class MultiplatformExportTest(unittest.TestCase):
         self.assertEqual(self.source_set(":core", "jsMain")["platform"], "other")
         self.assertEqual(self.source_set(":core", "webMain")["platform"], "other")
 
-    def test_jvm_built_code_gets_jvm_libraries_and_the_rest_the_standard_library(self) -> None:
+    def test_jvm_built_code_gets_jvm_libraries_and_the_rest_those_of_its_platform(self) -> None:
         self.assertIn("kotlin-stdlib", self.libraries(":core", "commonMain"))
         self.assertIn("kotlin-test", self.libraries(":core", "commonTest"))
-        self.assertEqual(self.libraries(":core", "jsMain"), {"kotlin-stdlib"})
+        self.assertEqual(self.libraries(":core", "jsMain"), {"kotlin-stdlib-js", "kotlin-dom-api-compat"})
+        self.assertEqual(self.source_set(":core", "jsMain")["classpath"], "complete")
         self.assertIn("kotlin-stdlib", self.libraries(":server", "main"))
 
     def test_a_classpath_that_cannot_resolve_does_not_stop_the_export(self) -> None:

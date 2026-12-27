@@ -10,13 +10,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::Nesting;
 use crate::class_file::{ClassFile, KotlinMetadata, latin1_bytes};
-use crate::protobuf::Reader;
+use crate::protobuf::{Reader, WireValue};
 use crate::signature::NestedNames;
 use crate::{
     CallsInPlace, ClassContents, ClassKind, ClassName, Contract, ContractCondition, ContractEffect,
-    ContractSubject, Deprecation, DeprecationOrigin, Invocation, LibraryClass, LibraryType, Member,
-    MemberKind, Modifiers, Origin, PackageMembers, Returns, TypeArgument, TypeParameter,
-    ValueParameter, Variance, Visibility,
+    ContractSubject, DeprecatedSinceKotlin, Deprecation, DeprecationLevel, DeprecationOrigin,
+    Invocation, LibraryClass, LibraryType, Member, MemberKind, Modifiers, OptInLevel, OptInMarker,
+    Origin, PackageMembers, Returns, TypeArgument, TypeParameter, ValueParameter, Variance,
+    Visibility,
 };
 
 /// `kind` of `@kotlin.Metadata`.
@@ -149,6 +150,26 @@ pub(crate) fn read_builtins(bytes: &[u8], package: Path) -> Vec<ClassContents> {
     let Some(fragment) = bytes.get(4 + count * 4..) else {
         return Vec::new();
     };
+    read_fragment(fragment, package)
+}
+
+/// semadex: the declarations of a `.knm` file of a Kotlin library for JavaScript, Wasm or Native
+/// (`.klib`): the same `PackageFragment` without the version, which names its package itself (173).
+pub(crate) fn read_klib_fragment(bytes: &[u8]) -> Vec<ClassContents> {
+    let mut package = Path::default();
+    let mut reader = Reader::new(bytes);
+    while let Some((number, value)) = reader.field() {
+        if number == 173
+            && let Some(name) = value.as_bytes().and_then(|name| str::from_utf8(name).ok())
+            && !name.is_empty()
+        {
+            package = Path::parse(name);
+        }
+    }
+    read_fragment(bytes, package)
+}
+
+fn read_fragment(fragment: &[u8], package: Path) -> Vec<ClassContents> {
     let mut strings = Vec::new();
     let mut qualified_names = Vec::new();
     let mut package_message = None;
@@ -521,9 +542,11 @@ fn read_class(
     let mut enum_entries = Vec::new();
     let mut sealed_subclasses = Vec::new();
     let mut type_table = None;
+    let mut annotations = Vec::new();
     let mut reader = Reader::new(bytes);
     while let Some((number, value)) = reader.field() {
         match number {
+            KLIB_ANNOTATION => annotations.extend(value.as_bytes()),
             1 => flags = value.as_i32().unwrap_or(6),
             3 => name = value.as_i32(),
             5 => type_parameters.extend(value.as_bytes()),
@@ -580,6 +603,8 @@ fn read_class(
         members.extend(read_property(property, &context));
     }
     let class_modality = modality(flags);
+    // semadex: a class file says these beside its metadata, which `read` knows.
+    let (facts, opt_in_marker) = klib_annotations(&annotations, names);
     Some(LibraryClass {
         kind,
         origin: Origin::Kotlin,
@@ -595,10 +620,9 @@ fn read_class(
             is_fun_interface: bit(flags, 14),
             ..Modifiers::default()
         },
-        // The class file's own annotations, which `read` knows.
-        deprecation: None,
-        annotations: Box::new([]),
-        opt_in_marker: None,
+        deprecation: facts.deprecation.map(Box::new),
+        annotations: facts.annotations,
+        opt_in_marker,
         type_parameters: class_type_parameters,
         supertypes: class_supertypes,
         members,
@@ -708,9 +732,11 @@ fn read_constructor(bytes: &[u8], context: &TypeContext<'_>, class_name: Name) -
     let mut flags = 6;
     let mut parameters = Vec::new();
     let mut jvm_signature = None;
+    let mut annotations = Vec::new();
     let mut reader = Reader::new(bytes);
     while let Some((number, value)) = reader.field() {
         match number {
+            KLIB_ANNOTATION => annotations.extend(value.as_bytes()),
             1 => flags = value.as_i32().unwrap_or(6),
             2 => parameters.extend(value.as_bytes()),
             100 => jvm_signature = value.as_bytes(),
@@ -737,7 +763,7 @@ fn read_constructor(bytes: &[u8], context: &TypeContext<'_>, class_name: Name) -
         .method_facts(jvm_signature, "<init>", || {
             crate::jvm_descriptor::of_constructor(&member)
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| klib_annotations(&annotations, context.names).0);
     member.deprecation = facts.deprecation.map(Box::new);
     member.annotations = facts.annotations;
     Some(member)
@@ -753,9 +779,11 @@ fn read_function(bytes: &[u8], context: &TypeContext<'_>) -> Option<Member> {
     let mut own_table = None;
     let mut jvm_signature = None;
     let mut contract = None;
+    let mut annotations = Vec::new();
     let mut reader = Reader::new(bytes);
     while let Some((number, value)) = reader.field() {
         match number {
+            KLIB_ANNOTATION => annotations.extend(value.as_bytes()),
             100 => jvm_signature = value.as_bytes(),
             32 => contract = value.as_bytes(),
             9 => flags = value.as_i32().unwrap_or(6),
@@ -825,7 +853,7 @@ fn read_function(bytes: &[u8], context: &TypeContext<'_>) -> Option<Member> {
         .method_facts(jvm_signature, &kotlin_name, || {
             crate::jvm_descriptor::of_function(&member)
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| klib_annotations(&annotations, context.names).0);
     if facts
         .deprecation
         .as_ref()
@@ -1039,9 +1067,11 @@ fn read_property(bytes: &[u8], context: &TypeContext<'_>) -> Option<Member> {
     let mut receiver = None;
     let mut type_parameters = Vec::new();
     let mut jvm_signature = None;
+    let mut annotations = Vec::new();
     let mut reader = Reader::new(bytes);
     while let Some((number, value)) = reader.field() {
         match number {
+            KLIB_ANNOTATION => annotations.extend(value.as_bytes()),
             100 => jvm_signature = value.as_bytes(),
             11 => flags = value.as_i32().unwrap_or(518),
             2 => name = value.as_i32(),
@@ -1060,7 +1090,7 @@ fn read_property(bytes: &[u8], context: &TypeContext<'_>) -> Option<Member> {
     let kotlin_name = context.names.string(name?)?;
     let facts = context
         .property_facts(jvm_signature, &kotlin_name)
-        .unwrap_or_default();
+        .unwrap_or_else(|| klib_annotations(&annotations, context.names).0);
     let (parameters_declared, scope) = read_type_parameters(&type_parameters, context);
     let context = context.with_scope(scope);
     Some(Member {
@@ -1180,6 +1210,8 @@ struct RawType {
     type_parameter: Option<i32>,
     type_parameter_name: Option<i32>,
     arguments: Vec<RawArgument>,
+    /// semadex: what a type with two bounds is, as `kotlin.DynamicType`.
+    flexible_kind: Option<i32>,
     nullable: bool,
     flags: i32,
     /// The class ids of the type's annotations (`@ExtensionFunctionType`
@@ -1213,12 +1245,13 @@ impl RawType {
                     .arguments
                     .extend(value.as_bytes().map(|bytes| read_argument(bytes, nested))),
                 3 => raw.nullable = value.as_u64() == Some(1),
+                4 => raw.flexible_kind = value.as_i32(),
                 6 => raw.class_name = value.as_i32(),
                 7 => raw.type_parameter = value.as_i32(),
                 9 => raw.type_parameter_name = value.as_i32(),
                 12 => raw.type_alias_name = value.as_i32(),
-                // Type annotations (100; 150 in built-ins).
-                100 | 150 => {
+                // Type annotations (100; 150 in built-ins; semadex: 170 in a `.klib`).
+                100 | 150 | KLIB_ANNOTATION => {
                     if let Some(id) = value.as_bytes().and_then(annotation_class_id) {
                         raw.annotation_ids.push(id);
                     }
@@ -1384,6 +1417,137 @@ impl JvmMethods {
 
     fn is_empty(&self) -> bool {
         self.by_signature.is_empty()
+    }
+}
+
+/// semadex: where the declarations of a `.klib` have their annotations; a class file has them
+/// beside its metadata.
+const KLIB_ANNOTATION: u32 = 170;
+
+/// What the annotations of a declaration of a `.klib` say.
+fn klib_annotations(
+    annotations: &[&[u8]],
+    names: &NameTable,
+) -> (MethodFacts, Option<OptInMarker>) {
+    let mut deprecation = None;
+    let mut since_kotlin = None;
+    let mut opt_in_marker = None;
+    let mut others = Vec::new();
+    for bytes in annotations {
+        let Some(annotation) = KlibAnnotation::read(bytes, names) else {
+            continue;
+        };
+        match annotation.class.qualified().as_str() {
+            "kotlin.Deprecated" => {
+                deprecation = Some(Deprecation {
+                    level: match annotation.entry("level").as_deref() {
+                        Some("ERROR") => DeprecationLevel::Error,
+                        Some("HIDDEN") => DeprecationLevel::Hidden,
+                        _ => DeprecationLevel::Warning,
+                    },
+                    message: annotation.text("message"),
+                    replace_with: annotation
+                        .nested("replaceWith")
+                        .and_then(|with| with.text("expression")),
+                    origin: DeprecationOrigin::Kotlin,
+                    since_kotlin: None,
+                });
+            }
+            "kotlin.DeprecatedSinceKotlin" => {
+                since_kotlin = Some(DeprecatedSinceKotlin {
+                    warning_since: annotation.text("warningSince"),
+                    error_since: annotation.text("errorSince"),
+                    hidden_since: annotation.text("hiddenSince"),
+                });
+            }
+            "kotlin.RequiresOptIn" => {
+                opt_in_marker = Some(OptInMarker {
+                    level: match annotation.entry("level").as_deref() {
+                        Some("WARNING") => OptInLevel::Warning,
+                        _ => OptInLevel::Error,
+                    },
+                    message: annotation.text("message"),
+                });
+            }
+            qualified => {
+                if crate::class_file::may_mark_opt_in(&qualified.replace('.', "/")) {
+                    others.push(annotation.class);
+                }
+            }
+        }
+    }
+    if let Some(deprecation) = &mut deprecation {
+        deprecation.since_kotlin = since_kotlin;
+    }
+    let facts = MethodFacts {
+        deprecation,
+        annotations: others.into_boxed_slice(),
+    };
+    (facts, opt_in_marker)
+}
+
+/// An `Annotation` message: its class (1) and its arguments (2), each a name (1) and a value (2).
+struct KlibAnnotation<'a> {
+    class: ClassName,
+    arguments: Vec<(String, &'a [u8])>,
+    names: &'a NameTable,
+}
+
+impl<'a> KlibAnnotation<'a> {
+    fn read(bytes: &'a [u8], names: &'a NameTable) -> Option<KlibAnnotation<'a>> {
+        let mut class = 0;
+        let mut arguments = Vec::new();
+        let mut reader = Reader::new(bytes);
+        while let Some((number, value)) = reader.field() {
+            match number {
+                1 => class = value.as_i32()?,
+                2 => {
+                    let mut name = 0;
+                    let mut argument = None;
+                    let mut inner = Reader::new(value.as_bytes()?);
+                    while let Some((number, value)) = inner.field() {
+                        match number {
+                            1 => name = value.as_i32()?,
+                            2 => argument = value.as_bytes(),
+                            _ => {}
+                        }
+                    }
+                    arguments.push((names.string(name)?, argument?));
+                }
+                _ => {}
+            }
+        }
+        Some(KlibAnnotation {
+            class: names.class_name(class)?,
+            arguments,
+            names,
+        })
+    }
+
+    /// The part with this number of an argument's value.
+    fn part(&self, argument: &str, wanted: u32) -> Option<WireValue<'a>> {
+        let (_, bytes) = self.arguments.iter().find(|(name, _)| name == argument)?;
+        let mut reader = Reader::new(bytes);
+        while let Some((number, value)) = reader.field() {
+            if number == wanted {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    fn text(&self, argument: &str) -> Option<Box<str>> {
+        let index = self.part(argument, 5)?.as_i32()?;
+        self.names.string(index).map(String::into_boxed_str)
+    }
+
+    /// The entry of an enum class.
+    fn entry(&self, argument: &str) -> Option<String> {
+        self.names.string(self.part(argument, 7)?.as_i32()?)
+    }
+
+    fn nested(&self, argument: &str) -> Option<KlibAnnotation<'a>> {
+        KlibAnnotation::read(self.part(argument, 8)?.as_bytes()?, self.names)
     }
 }
 
@@ -1568,6 +1732,11 @@ impl<'table> TypeContext<'table> {
         let Some(nested) = nesting.deeper() else {
             return LibraryType::Unreadable;
         };
+        // semadex: anything can be asked of JavaScript's `dynamic`.
+        let kind = raw.flexible_kind.and_then(|index| self.names.string(index));
+        if kind.as_deref() == Some("kotlin.DynamicType") {
+            return LibraryType::Unreadable;
+        }
         if let Some(name_index) = raw.type_parameter_name {
             return match self.names.name(name_index) {
                 Some(name) => LibraryType::TypeParameter {

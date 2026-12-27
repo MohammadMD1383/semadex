@@ -757,3 +757,135 @@ fn a_public_class_has_the_members_of_its_hidden_superclasses() {
     );
     assert_eq!(render(&classes[0].supertypes[0]), "java.lang.Appendable");
 }
+
+/// A field of a protobuf message: a number, or bytes with their length.
+enum Field<'a> {
+    Number(u32, u32),
+    Bytes(u32, &'a [u8]),
+}
+
+fn message(fields: &[Field<'_>]) -> Vec<u8> {
+    fn varint(out: &mut Vec<u8>, mut value: u32) {
+        while value >= 0x80 {
+            out.push(value as u8 | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+    let mut out = Vec::new();
+    for field in fields {
+        match field {
+            Field::Number(number, value) => {
+                varint(&mut out, number << 3);
+                varint(&mut out, *value);
+            }
+            Field::Bytes(number, bytes) => {
+                varint(&mut out, (number << 3) | 2);
+                varint(&mut out, bytes.len() as u32);
+                out.extend_from_slice(bytes);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_klib_is_read_from_a_file_and_from_a_folder() {
+    use Field::{Bytes, Number};
+    let texts = [
+        "demo",
+        "Box",
+        "kotlin",
+        "Deprecated",
+        "message",
+        "gone",
+        "open",
+        "Function1",
+        "Unit",
+        "ExtensionFunctionType",
+        "block",
+    ];
+    let strings: Vec<Field<'_>> = texts.iter().map(|text| Bytes(1, text.as_bytes())).collect();
+    let package = |name| message(&[Number(2, name)]);
+    let class = |parent, name| message(&[Number(1, parent), Number(2, name), Number(3, 0)]);
+    let names = [
+        package(0),
+        class(0, 1),
+        package(2),
+        class(2, 3),
+        class(2, 7),
+        class(2, 8),
+        class(2, 9),
+    ];
+    let names: Vec<Field<'_>> = names.iter().map(|name| Bytes(1, name)).collect();
+    // `@Deprecated("gone")`
+    let text = message(&[Number(1, 8), Number(5, 5)]);
+    let argument = message(&[Number(1, 4), Bytes(2, &text)]);
+    let deprecated = message(&[Number(1, 3), Bytes(2, &argument)]);
+    // `fun open(block: Box.() -> Unit): Unit`
+    let unit = message(&[Number(6, 5)]);
+    let own = message(&[Number(6, 1)]);
+    let extension = message(&[Number(1, 6)]);
+    let block = message(&[
+        Bytes(2, &message(&[Bytes(2, &own)])),
+        Bytes(2, &message(&[Bytes(2, &unit)])),
+        Number(6, 4),
+        Bytes(170, &extension),
+    ]);
+    let parameter = message(&[Number(2, 10), Bytes(3, &block)]);
+    let open = message(&[
+        Number(2, 6),
+        Bytes(3, &unit),
+        Bytes(6, &parameter),
+        Bytes(170, &deprecated),
+    ]);
+    let fragment = message(&[
+        Bytes(1, &message(&strings)),
+        Bytes(2, &message(&names)),
+        Bytes(3, &message(&[Bytes(3, &open)])),
+        Bytes(4, &message(&[Number(3, 1), Bytes(170, &deprecated)])),
+        Bytes(173, b"demo"),
+    ]);
+
+    let folder = std::env::temp_dir().join(format!("ka-klib-{}", std::process::id()));
+    let entry = "default/linkdata/package_demo/0_demo.knm";
+    std::fs::create_dir_all(folder.join("default/linkdata/package_demo")).unwrap();
+    std::fs::write(folder.join(entry), &fragment).unwrap();
+    std::fs::write(folder.join("default/linkdata/module"), b"").unwrap();
+    let mut archive = crate::Archive::open(&folder).unwrap();
+    assert_eq!(archive.len(), 1);
+    assert_eq!(archive.index_of(entry), Some(0));
+    let bytes = archive.read(0).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    let mut deprecations = Vec::new();
+    let mut found = Vec::new();
+    for contents in crate::read_entry(entry, &bytes) {
+        match contents {
+            crate::ClassContents::Class(class) => {
+                found.push(class.name.qualified());
+                deprecations.extend(class.deprecation);
+            }
+            crate::ClassContents::PackageMembers(members) => {
+                assert_eq!(members.package.to_string(), "demo");
+                for member in members.members {
+                    found.push(signature(&member));
+                    deprecations.extend(member.deprecation);
+                }
+            }
+            _ => panic!("nothing else is there"),
+        }
+    }
+    assert_eq!(
+        found,
+        [
+            "demo.Box",
+            "open(block: demo.Box.() -> kotlin.Unit): kotlin.Unit"
+        ]
+    );
+    let messages: Vec<_> = deprecations
+        .iter()
+        .map(|it| it.message.as_deref())
+        .collect();
+    assert_eq!(messages, [Some("gone"), Some("gone")]);
+}

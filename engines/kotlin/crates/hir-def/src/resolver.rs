@@ -9,7 +9,7 @@ use intern::{Name, Path};
 use rustc_hash::FxHashMap;
 use syntax::{SyntaxNode, named_children};
 
-use crate::def_map::{classpath_complete, package_exists, visible_top_level};
+use crate::def_map::{classpath_complete, package_exists, sees_jdk_from, visible_top_level};
 use crate::item_tree::{
     ClassKind, ImportTarget, Item, ItemId, ItemKind, Modifiers, Signature, TypeRef,
 };
@@ -27,9 +27,16 @@ pub const DEFAULT_IMPORT_PACKAGES: &[&str] = &[
     "kotlin.text",
 ];
 
-/// The JVM platform's default imports, one level below Kotlin's own:
-/// `String` is `kotlin.String`, not `java.lang.String`.
-pub const PLATFORM_DEFAULT_IMPORT_PACKAGES: &[&str] = &["java.lang", "kotlin.jvm"];
+/// The platforms' default imports, one level below Kotlin's own:
+/// `String` is `kotlin.String`, not `java.lang.String`. semadex: a source set
+/// sees no packages of another platform.
+pub const PLATFORM_DEFAULT_IMPORT_PACKAGES: &[&str] = &[
+    "java.lang",
+    "kotlin.jvm",
+    "kotlin.js",
+    "kotlin.wasm",
+    "kotlin.native",
+];
 
 /// The default imports as paths, parsed once: Kotlin's level, then the
 /// platform's.
@@ -53,10 +60,14 @@ pub fn sees_android_sdk(db: &dyn SourceDatabase, from: SourceFile) -> bool {
 /// (a model guessed from the directory layout knows no libraries) any
 /// simple name nothing resolves may still be a default import's.
 pub fn default_imports_visible(db: &dyn SourceDatabase, from: SourceFile) -> bool {
-    ["kotlin", "java.lang"]
-        .iter()
+    // semadex: only JVM code has `java.lang`.
+    let platform = sees_jdk_from(db, from).then_some("java.lang");
+    std::iter::once("kotlin")
+        .chain(platform)
         .all(|package| package_exists(db, from, &Path::parse(package)))
-        && (classpath_complete(db, from) || standard_library_visible(db, from))
+        // What Kotlin/Native has itself is missing where it isn't installed.
+        && (classpath_complete(db, from)
+            || (platform.is_some() && standard_library_visible(db, from)))
 }
 
 /// semadex: whether the Kotlin standard library itself is there: others

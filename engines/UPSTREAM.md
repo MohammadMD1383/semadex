@@ -403,6 +403,12 @@ List every change to engine code here, so upstream fixes can still be merged.
   `::`, in types, in imports, after a value that captures or is smart cast, in assignments, and offers extensions of the class around and
   of imported objects. At most 2,000 entries instead of 200.
 - `kotlin/crates/ide/src/assists/restructure.rs`: inverting a boolean changes its uses by a type of Java too.
+- Kotlin libraries for JavaScript, Wasm and Native (`.klib`): `kotlin/crates/classfile/src/{kotlin,lib,class_file}.rs` read them from a zip
+  file or a folder, `kotlin/editors/gradle/kotlin-analyzer.init.gradle` names them with the installed Kotlin/Native's own,
+  `hir-def/src/{library,resolver}.rs` index them and have the default imports of these platforms, `hir-ty/src/members.rs`
+  (`class_seen_from`, `sees_library_class`) tells the classes of common code apart from the ones of the platform.
+- `kotlin/crates/syntax/src/lib.rs` (`without_supertype_annotations`): `class A : I, @Suppress("x") J`.
+- `kotlin/crates/ide/src/assists/mod.rs` (`means_the_same`): nothing moves to a file where a name that it uses is something else.
 
 ## Not a fork: `js/`
 

@@ -92,7 +92,7 @@ def shared = { gradle, String name ->
 // else — for a JAR unpacked from an Android archive — under the module's
 // coordinates in the Gradle cache. Never downloaded.
 def sourcesJarOf = { project, ModuleComponentIdentifier component, File jar ->
-    def sourcesName = jar.name.replaceAll(/\.jar$/, "-sources.jar")
+    def sourcesName = jar.name.replaceAll(/\.(jar|klib)$/, "-sources.jar")
     def sibling = new File(jar.parentFile, sourcesName)
     if (sibling.isFile()) return sibling.absolutePath
     def versionDirectory = jar.parentFile?.parentFile
@@ -111,6 +111,11 @@ def sourcesJarOf = { project, ModuleComponentIdentifier component, File jar ->
 }
 
 def artifactType = Attribute.of("artifactType", String)
+
+// semadex: `.klib` is a Kotlin library for JavaScript, Wasm or Native; Kotlin/Native has its own unpacked.
+def isLibrary = { File file ->
+    file.name.endsWith(".jar") || file.name.endsWith(".klib") || new File(file, "default/linkdata").isDirectory()
+}
 
 def resolveClasspathInto = { Map found, project, String configurationName, boolean android ->
     def libraries = found.libraries
@@ -156,15 +161,15 @@ def resolveClasspathInto = { Map found, project, String configurationName, boole
                 def dependency = [path: componentPath(project, component), fixtures: fixtures]
                 if (!projects.contains(dependency)) projects << dependency
             } else if (component instanceof ModuleComponentIdentifier
-                && artifact.file.name.endsWith(".jar")
+                && isLibrary(artifact.file)
                 && seenJars.add(artifact.file.absolutePath)) {
                 libraries << [
                     coordinates: "${component.group}:${component.module}:${component.version}",
                     jar: artifact.file.absolutePath,
                     sourcesJar: sourcesJarOf(project, component, artifact.file),
                 ]
-            } else if (artifact.file.name.endsWith(".jar")
-                && artifact.file.isFile()
+            } else if (isLibrary(artifact.file)
+                && artifact.file.exists()
                 && seenJars.add(artifact.file.absolutePath)) {
                 // A file dependency (`files("libs/x.jar")`, `gradleApi()`):
                 // no coordinates, no sources.
@@ -425,6 +430,38 @@ def projectSourceSets = { String sourceSetName, List compilations = [] ->
     ([platformMain] + (isForJvm ? ["jvmMain"] : []) + ["commonMain", "main"]).unique()
 }
 
+// semadex: the source sets of another project that are built for the platform of this compilation.
+def sourceSetsFor = { project, String path, compilation ->
+    def there = project.rootProject.findProject(path)
+    if (there == null || !isMultiplatform(there)) return []
+    def same = there.extensions.getByName("kotlin").targets.find { it.name == compilation.target.name }
+    return same?.compilations?.findByName("main")?.allKotlinSourceSets?.collect { it.name } ?: []
+}
+
+// semadex: what Kotlin/Native brings itself for this compilation, when it is installed: its standard
+// library and the ones of the platform (`posix`, `UIKit`). Gradle has them as files, not as dependencies.
+def nativeHome = { project ->
+    def data = System.getenv("KONAN_DATA_DIR") ?: project.findProperty("konan.data.dir") ?: new File(System.getProperty("user.home"), ".konan").path
+    def version = project.findProperty("kotlin.native.version") ?: project.extensions.getByName("kotlin").coreLibrariesVersion
+    return new File(data).listFiles()?.find {
+        it.name.startsWith("kotlin-native-prebuilt-") && it.name.endsWith("-" + version) && new File(it, "klib/common/stdlib").isDirectory()
+    }
+}
+def platformLibraries = { File home, compilation ->
+    def folder = new File(home, "klib/platform/${compilation.target.konanTarget.name}")
+    (folder.listFiles() ?: []).findAll { isLibrary(it) }.sort { it.name }
+}
+def nativeLibraries = { File home, compilation ->
+    def all = [new File(home, "klib/common/stdlib")] + platformLibraries(home, compilation)
+    def version = home.name.replaceAll(/^.*?-(?=\d+\.\d)/, "")
+    def sources = new File(home, "sources/kotlin-stdlib-native-sources.zip")
+    return all.collect { library ->
+        def isStandard = library.name == "stdlib"
+        [coordinates: isStandard ? "org.jetbrains.kotlin:kotlin-stdlib:${version}" : null,
+         jar: library.absolutePath, sourcesJar: isStandard && sources.isFile() ? sources.absolutePath : null]
+    }
+}
+
 def multiplatformExport = { project ->
     def kotlin = project.extensions.getByName("kotlin")
     // Which compilations (not the metadata ones) each source set is part of.
@@ -491,7 +528,7 @@ def multiplatformExport = { project ->
             jvmCompilations.find { mainOrTest(it) } ?:
             jvmCompilations.find()
         def libraries = standardLibrary
-        def complete = true
+        def complete = false
         def unresolved = []
         if (preferred != null) {
             def resolved = classpathOf(preferred)
@@ -509,6 +546,34 @@ def multiplatformExport = { project ->
             }
             resolved.projects.each { dependency ->
                 projectSourceSets(sourceSet.name, compilations).each { addDependency(moduleDependencies, dependency.path, it) }
+            }
+        } else if (sourceSet.kotlin.srcDirs.any { it.isDirectory() }) {
+            // semadex: the Kotlin libraries of the first platform it is built for, one with its own when installed.
+            def home = nativeHome(project)
+            def isWhole = { platformOf(it) != "native" || (home != null && !platformLibraries(home, it).isEmpty()) }
+            def candidates = compilations.findAll { isWhole(it) } ?: compilations
+            def other = candidates.find { it.defaultSourceSet.name == sourceSet.name } ?:
+                candidates.find { it.name in ["main", "test"] } ?: candidates.find()
+            if (other != null) {
+                def resolved = classpathOf(other)
+                libraries = resolved.libraries
+                complete = resolved.complete
+                unresolved = resolved.unresolved
+                resolved.projects.each { dependency ->
+                    def names = projectSourceSets(sourceSet.name, compilations) + sourceSetsFor(project, dependency.path, other)
+                    names.unique().each { addDependency(moduleDependencies, dependency.path, it) }
+                }
+                if (platformOf(other) == "native") {
+                    if (home != null) libraries = libraries + nativeLibraries(home, other)
+                    if (!isWhole(other)) {
+                        complete = false
+                        unresolved = unresolved + "the libraries of Kotlin/Native for ${other.target.konanTarget.name}".toString()
+                    }
+                }
+                if (!libraries.any { it.coordinates?.startsWith("org.jetbrains.kotlin:kotlin-stdlib") }) {
+                    libraries = libraries + standardLibrary
+                    complete = false
+                }
             }
         }
         def compiler = withOptIns(mergeCompilerOptions(compilations.collect { compilation ->

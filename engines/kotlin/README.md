@@ -107,9 +107,6 @@ These are expected to work out of the box:
 
 These may need work; your agent can usually add it (see above):
 
-- **Kotlin/JS, Wasm and Native code:** their libraries (klibs) aren't read.
-  Such code gets the standard library only, and diagnostics stay silent
-  there.
 - **Old toolchains:** JDK 8–17, Kotlin 1.x and the K1 compiler, Gradle 7
   and older.
 - **Maven:** modules, source directories and module dependencies are read
