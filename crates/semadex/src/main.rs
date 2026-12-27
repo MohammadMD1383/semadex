@@ -179,7 +179,8 @@ enum Cmd {
     Rename {
         /// A symbol, a position, or the path of a file or folder
         at: String,
-        /// The new name; for a file or folder also a path, or a folder to move it into
+        /// The new name; for a file or folder also a path, or a folder to move it into. A `.java` file that
+        /// becomes a `.kt` file is turned into Kotlin
         to: String,
         /// Write the change instead of showing it
         #[arg(long)]

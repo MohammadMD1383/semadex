@@ -89,7 +89,10 @@ pub(crate) fn goto_definition(
     offset: usize,
 ) -> Vec<NavigationTarget> {
     let Some(name) = name_at(db, file, offset) else {
-        return Vec::new();
+        return called_by_sign(db, file, offset)
+            .into_iter()
+            .filter_map(|location| NavigationTarget::of(db, location))
+            .collect();
     };
     match name.target {
         NameTarget::Declarations(declarations) => declarations
@@ -140,7 +143,9 @@ pub(crate) fn goto_declaration(
 pub(crate) fn name_at(db: &RootDatabase, file: FileId, offset: usize) -> Option<NameAt> {
     let source = db.source_file(file)?;
     let parse = hir::parse(db, source);
-    let identifier = identifier_at(parse.root(), offset)?;
+    let Some(identifier) = identifier_at(parse.root(), offset) else {
+        return constructor_at(db, source, &parse, offset);
+    };
     let range = TextRange::of(identifier);
     if source.language(db) == Language::Kotlin
         && let Some(in_body) = body_name(db, source, range)
@@ -162,6 +167,49 @@ pub(crate) fn name_at(db: &RootDatabase, file: FileId, offset: usize) -> Option<
         target: NameTarget::Declarations(declarations),
         ty: None,
     })
+}
+
+/// semadex: the `constructor` of a class's second constructor, which has no other name.
+fn constructor_at(
+    db: &RootDatabase,
+    source: SourceFile,
+    parse: &syntax::Parse,
+    offset: usize,
+) -> Option<NameAt> {
+    let around = parse.root().descendant_for_byte_range(offset, offset)?;
+    let around = std::iter::successors(Some(around), |node| node.parent())
+        .take(2)
+        .find(|node| node.kind() == "secondary_constructor")?;
+    let range = TextRange::of(syntax::token(around, "constructor")?);
+    let is_there = range.start as usize <= offset && offset <= range.end as usize;
+    let declarations = declaration_named_at(db, source, range);
+    (is_there && !declarations.is_empty()).then_some(NameAt {
+        range,
+        target: NameTarget::Declarations(declarations),
+        ty: None,
+    })
+}
+
+/// semadex: what the sign at `offset` calls: the `plus` of `a + b`.
+fn called_by_sign(db: &RootDatabase, file: FileId, offset: usize) -> Vec<ItemLocation> {
+    let Some(source) = db
+        .source_file(file)
+        .filter(|source| source.language(db) == Language::Kotlin)
+    else {
+        return Vec::new();
+    };
+    let inference = hir::infer_file(db, source);
+    let mut found: Vec<ItemLocation> = Vec::new();
+    for call in inference.implicit_calls() {
+        if call.range.contains(offset) {
+            for function in call.functions {
+                if !found.contains(function) {
+                    found.push(*function);
+                }
+            }
+        }
+    }
+    found
 }
 
 /// semadex: `open` of `find(open = true)`, resolved to the function, as its parameter.

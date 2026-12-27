@@ -349,6 +349,29 @@ List every change to engine code here, so upstream fixes can still be merged.
   class for each of its members (issue 239). The same in `kotlin/crates/hir-def/src/item_tree.rs` (`companions`).
 - `java/crates/ide/src/did_you_mean.rs`, `kotlin/crates/ide/src/near_names.rs` are new: an unknown name is told with the one that was
   probably meant, and a fix puts it there (issue 236).
+- `java/crates/ide/src/{trial,type_migration,large_refactorings}.rs` are new: refactorings that change a declaration with all its uses
+  (issue 111). `trial.rs` applies a change to a copy of the database and tells the errors that are new; `named_refactorings.rs` asks it
+  before it hands out a change. An override gets the new result type in `change_signature.rs`.
+- `java/crates/ide/src/to_kotlin/` is new: a Java file written in Kotlin (issue 112). `java-analyzer/src/handlers.rs` (`will_rename_files`)
+  asks it for a file that moves to a name with `.kt`; `ide-diagnostics/src/nullness.rs` (`method_nullness`, `is_null_marked`) tells it
+  what can be `null`.
+- `java/crates/ide/src/out_of_sight.rs` is new, and `out_of_sight` in `kotlin/crates/ide/src/file_rename.rs`: a move between tests, main
+  code and modules that takes a use out of sight is refused for clients that can still change their mind; the package line follows
+  into another source root (issue 258).
+- `java/crates/ide/src/did_you_mean.rs`: a class that only needs an import is told with its full name.
+- `kotlin/crates/hir-ty/src/infer/{declarations,expressions}.rs`: a variable with a written type has that type after its first value, and
+  a `val` without a value gets the type of its first one.
+- `java/crates/hir-ty/src/infer.rs`: a class that never fits is told although its type arguments aren't known (`ArrayList<String> a =
+  Collections.emptyList()`). `java/crates/project-model/src/maven.rs`: each execution of the compiler plugin has its own Java version.
+- `kotlin/crates/ide/src/assists/inline.rs`: a variable isn't inlined where that changes the order of calls or repeats one.
+- `kotlin/crates/hir-ty/src/infer/implicit_calls.rs` and `kotlin/crates/ide/src/implicit_uses.rs` are new: calls without the function's
+  name (`a + b`, `a[0]`, `for`, `by`, `val (a, b)`, `this(…)`) are usages of it. It can't be renamed or deleted then, the definition
+  of a sign is found, and a moved operator is imported. `references.rs` and `hierarchy.rs`: usages and callers of a method hold those of
+  what it overrides and of what overrides it; a class has the callers of its constructors, a property those that read or change it.
+- `java/crates/hir-def/src/visibility.rs`: classes of a folder that several modules compile are found in each of them.
+- `java/crates/ide-diagnostics/src/lib.rs` (`import_out_of_reach`): imports of private classes and members, of those that only their
+  package sees, and of a class by the name of a subclass. `java/crates/hir-ty/src/infer/expr.rs`: a type or a package that is used as a value.
+- `java/crates/ide-db/src/search.rs`: `C::new` is a usage of the constructor. `ide/src/hierarchy.rs`: callers of a class with several constructors.
 
 ## Not a fork: `js/`
 

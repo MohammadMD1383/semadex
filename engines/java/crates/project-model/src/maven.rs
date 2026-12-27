@@ -377,6 +377,21 @@ fn read_common(node: &XmlNode, pom: &mut RawPom) {
                         pom.compiler_encoding = Some(encoding);
                     }
                 }
+                // semadex: `compile` and `testCompile` can each have a version of their own.
+                for (is_test, config) in own_executions(plugin) {
+                    let release = text(config, "release");
+                    let level = release.clone().or_else(|| text(config, "source"));
+                    let (own_level, own_release) = match is_test {
+                        true => (&mut pom.compiler_test_level, &mut pom.compiler_test_release),
+                        false => (&mut pom.compiler_level, &mut pom.compiler_release),
+                    };
+                    if level.is_some() {
+                        *own_level = level;
+                    }
+                    if release.is_some() {
+                        *own_release = release;
+                    }
+                }
             }
         }
     }
@@ -525,6 +540,34 @@ fn compile_filters(plugin: &XmlNode) -> [CompileFilter; 2] {
             _ => CompileFilter::Unclear,
         }
     })
+}
+
+/// semadex: the configurations of the executions that compile the module's own sources (`false`)
+/// and its tests (`true`). One that is switched off or that compiles other folders has no say.
+fn own_executions(plugin: &XmlNode) -> Vec<(bool, &XmlNode)> {
+    let executions = plugin.child("executions").into_iter();
+    let executions = executions.flat_map(|it| it.children_named("execution"));
+    executions
+        .filter_map(|execution| {
+            let config = execution.child("configuration")?;
+            let is_off = execution.child_text("phase") == Some("none");
+            if is_off || config.child("compileSourceRoots").is_some() {
+                return None;
+            }
+            let goals = execution.child("goals").into_iter();
+            let mut goals = goals.flat_map(|it| it.children_named("goal"));
+            match execution.child_text("id") {
+                Some("default-compile") => return Some((false, config)),
+                Some("default-testCompile") => return Some((true, config)),
+                _ => {}
+            }
+            match (goals.next()?.text.as_str(), goals.next()) {
+                ("compile", None) => Some((false, config)),
+                ("testCompile", None) => Some((true, config)),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// maven-toolchains-plugin 配置里的 JDK 版本：插件级的 `<configuration>` 或某个 execution 的。
@@ -5904,6 +5947,47 @@ mod tests {
             vec!["g:tools:1".to_owned(), "g:digester:1".to_owned()]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// As jsoup is built: Java 8 for the module, 11 for its tests and for a folder of its own.
+    #[test]
+    fn an_execution_has_a_version_of_its_own() {
+        let dir = temp_dir("executions");
+        let pom_path = dir.join("pom.xml");
+        let execution = |id: &str, goal: &str, config: &str| {
+            format!(
+                "<execution><id>{id}</id><goals><goal>{goal}</goal></goals>\
+                 <configuration>{config}</configuration></execution>"
+            )
+        };
+        let off = "<execution><id>default-compile</id><phase>none</phase>\
+                   <configuration><release>21</release></configuration></execution>";
+        let roots = "<compileSourceRoots><compileSourceRoot>src/main/java11</compileSourceRoot>\
+                     </compileSourceRoots>";
+        let executions = [
+            off.to_owned(),
+            execution("base", "compile", "<release>8</release>"),
+            execution("tests", "testCompile", "<release>11</release>"),
+            execution(
+                "overlay",
+                "compile",
+                &format!("<release>11</release>{roots}"),
+            ),
+        ];
+        write(
+            &pom_path,
+            &format!(
+                "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version>\
+                 <build><plugins><plugin><artifactId>maven-compiler-plugin</artifactId>\
+                 <configuration><source>17</source></configuration><executions>{}</executions>\
+                 </plugin></plugins></build></project>",
+                executions.concat()
+            ),
+        );
+        let mut resolver = resolver(dir.join("repo"));
+        let eff = resolver.effective(&pom_path, 0).unwrap();
+        assert_eq!((eff.level, eff.release), (Some(8), Some(8)));
+        assert_eq!((eff.test_level, eff.test_release), (Some(11), Some(11)));
     }
 
     #[test]

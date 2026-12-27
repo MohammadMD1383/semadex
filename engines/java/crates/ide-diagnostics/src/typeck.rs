@@ -6624,7 +6624,7 @@ fn mentions_type_param(ty: &Ty) -> bool {
 }
 
 /// 错误信息里类型的所有者：嵌套类型是外层类型（由外到内用 `.` 连接），顶层类是包名。
-fn type_owner_name(db: &dyn Db, class: ClassId) -> String {
+pub(crate) fn type_owner_name(db: &dyn Db, class: ClassId) -> String {
     let mut outers = Vec::new();
     let mut current = class;
     while let Some(outer) = hir::outer_class(db, current) {

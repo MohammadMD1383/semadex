@@ -155,6 +155,236 @@ pub(super) fn has_effects(context: &Context<'_>, node: SyntaxNode<'_>) -> bool {
     })
 }
 
+/// Functions of the library that only give a value, by the package they are in.
+const PURE: &[(&str, &[&str])] = &[
+    (
+        "kotlin",
+        &[
+            "to",
+            "and",
+            "or",
+            "xor",
+            "shl",
+            "shr",
+            "ushr",
+            "inv",
+            "not",
+            "plus",
+            "minus",
+            "times",
+            "div",
+            "rem",
+            "toString",
+            "equals",
+            "compareTo",
+            "hashCode",
+            "toInt",
+            "toLong",
+            "toDouble",
+            "toFloat",
+            "toShort",
+            "toByte",
+            "toChar",
+            "get",
+            "subSequence",
+            "Pair",
+            "Triple",
+            "arrayOf",
+            "emptyArray",
+            "intArrayOf",
+            "longArrayOf",
+            "doubleArrayOf",
+            "charArrayOf",
+        ],
+    ),
+    (
+        "kotlin.ranges",
+        &[
+            "until",
+            "downTo",
+            "step",
+            "coerceIn",
+            "coerceAtLeast",
+            "coerceAtMost",
+        ],
+    ),
+    (
+        "kotlin.math",
+        &["abs", "min", "max", "sqrt", "pow", "floor", "ceil", "round"],
+    ),
+    ("kotlin.comparisons", &["minOf", "maxOf"]),
+    (
+        "kotlin.collections",
+        &[
+            "listOf",
+            "setOf",
+            "mapOf",
+            "emptyList",
+            "emptySet",
+            "emptyMap",
+            "listOfNotNull",
+            "mutableListOf",
+            "mutableSetOf",
+            "mutableMapOf",
+            "arrayListOf",
+            "hashMapOf",
+            "hashSetOf",
+        ],
+    ),
+    (
+        "kotlin.text",
+        &[
+            "trim",
+            "trimStart",
+            "trimEnd",
+            "trimIndent",
+            "trimMargin",
+            "uppercase",
+            "lowercase",
+            "substring",
+            "startsWith",
+            "endsWith",
+            "contains",
+            "indexOf",
+            "lastIndexOf",
+            "replace",
+            "split",
+            "isEmpty",
+            "isBlank",
+            "isNotEmpty",
+            "isNotBlank",
+            "removePrefix",
+            "removeSuffix",
+            "padStart",
+            "padEnd",
+            "repeat",
+            "toInt",
+            "toIntOrNull",
+            "toLong",
+            "substringBefore",
+            "substringAfter",
+            "substringBeforeLast",
+            "substringAfterLast",
+        ],
+    ),
+];
+
+/// Whether a call or a read of a property can do something, or give something else each time.
+fn acts(context: &Context<'_>, node: SyntaxNode<'_>) -> bool {
+    match node.kind() {
+        "object_literal" | "assignment" => true,
+        "postfix_expression" | "prefix_expression" => {
+            context.text(node).contains("++") || context.text(node).contains("--")
+        }
+        "call_expression" | "infix_expression" => {
+            let mut parts = syntax::named_children(node);
+            let called = match node.kind() {
+                "infix_expression" => parts.nth(1),
+                _ => parts.next().and_then(|callee| match callee.kind() {
+                    "navigation_expression" => syntax::named_children(callee)
+                        .last()
+                        .and_then(|suffix| syntax::named_children(suffix).last()),
+                    _ => Some(callee),
+                }),
+            };
+            let Some(declaration) = called.and_then(|name| context.declaration(name)) else {
+                return true;
+            };
+            let tree = hir::item_tree(context.db, declaration.container);
+            let package = tree.package.to_string();
+            let name = tree.item(declaration.item).name;
+            let is_pure = PURE
+                .iter()
+                .any(|(of, names)| *of == package && names.contains(&name.as_str()));
+            declaration.file().is_some() || !is_pure
+        }
+        "simple_identifier" => context
+            .declaration(node)
+            .is_some_and(|property| is_computed(context, property)),
+        _ => false,
+    }
+}
+
+/// Whether reading a property runs code that does something, as far as its own code tells.
+fn is_computed(context: &Context<'_>, property: ItemLocation) -> bool {
+    let Some(file) = property.file() else {
+        return false;
+    };
+    let tree = hir::item_tree(context.db, property.container);
+    let item = tree.item(property.item);
+    if !matches!(item.kind, ItemKind::Property { .. })
+        || file.language(context.db) != hir::Language::Kotlin
+    {
+        return false;
+    }
+    let range = hir::file_item_source_map(context.db, file)
+        .ranges(property.item)
+        .range;
+    let parse = hir::parse(context.db, file);
+    let node = parse
+        .root()
+        .descendant_for_byte_range(range.start as usize, range.end as usize);
+    let node = node.into_iter().flat_map(ancestors);
+    let Some(code) = node.into_iter().find_map(PropertyDeclaration::cast) else {
+        return false;
+    };
+    let getters = code.accessors().into_iter();
+    let delegate = syntax::named_children(code.syntax()).find(|n| n.kind() == "property_delegate");
+    let is_lazy = |n: SyntaxNode<'_>| {
+        parse
+            .text_of(n)
+            .trim_start_matches("by")
+            .trim()
+            .starts_with("lazy")
+    };
+    delegate.is_some_and(|it| !is_lazy(it))
+        || getters.filter(|n| n.kind() == "getter").any(|getter| {
+            syntax::descendants(getter).any(|n| {
+                matches!(
+                    n.kind(),
+                    "call_expression" | "assignment" | "object_literal" | "postfix_expression"
+                )
+            })
+        })
+}
+
+/// Whether something happens between a declaration and the place of a use, in the order in which
+/// the code runs.
+fn acts_between(context: &Context<'_>, declaration: SyntaxNode<'_>, used: SyntaxNode<'_>) -> bool {
+    let within = declaration.parent().unwrap_or(declaration);
+    syntax::descendants(within).any(|n| {
+        n.start_byte() >= declaration.end_byte()
+            && n.end_byte() <= used.start_byte()
+            && acts(context, n)
+            // Code that is only written there runs when it's called.
+            && !ancestors(n)
+                .take_while(|it| *it != within)
+                .any(|it| it.kind() == "function_declaration" || it.kind() == "class_declaration")
+    })
+}
+
+/// Whether the code at a use runs only sometimes, where a declaration always runs.
+fn runs_sometimes(used: SyntaxNode<'_>, declaration: SyntaxNode<'_>) -> bool {
+    let around = declaration.parent();
+    let mut inner = used;
+    for node in ancestors(used).skip(1).take_while(|n| Some(*n) != around) {
+        let is_first = syntax::named_children(node).next() == Some(inner);
+        let sometimes = match node.kind() {
+            "control_structure_body" => node
+                .parent()
+                .is_some_and(|p| matches!(p.kind(), "if_expression" | "when_entry")),
+            "when_condition" | "catch_block" => true,
+            "elvis_expression" | "conjunction_expression" | "disjunction_expression" => !is_first,
+            _ => false,
+        };
+        if sometimes {
+            return true;
+        }
+        inner = node;
+    }
+    false
+}
+
 fn uses(context: &Context<'_>, name: SyntaxNode<'_>) -> Vec<FileRange> {
     references(context.db, context.file(), name.start_byte(), false)
 }
@@ -185,7 +415,21 @@ fn property(context: &Context<'_>, declaration: SyntaxNode<'_>, name: SyntaxNode
     }
     let mut changes = Changes::new(context);
     let own = context.file();
-    let effects = has_effects(context, value);
+    let effects =
+        has_effects(context, value) || syntax::descendants(value).any(|n| acts(context, n));
+    // Whether it's another value once something has happened: a `var`, or what a list has.
+    let can_change = syntax::descendants(value).any(|n| {
+        n.kind() == "indexing_expression"
+            || n.kind() == "simple_identifier"
+                && context.declaration(n).is_some_and(|it| {
+                    let tree = hir::item_tree(context.db, it.container);
+                    matches!(
+                        tree.item(it.item).kind,
+                        ItemKind::Property { mutable: true }
+                    )
+                })
+    });
+    let is_local = map.item_at(TextRange::of(declaration)).is_none();
     if effects && uses.len() > 1 {
         let n = uses.len();
         return Err(format!(
@@ -302,6 +546,17 @@ fn property(context: &Context<'_>, declaration: SyntaxNode<'_>, name: SyntaxNode
         }
         if effects && runs_apart(node, declaration) {
             let why = "its value is computed by a call, which would then happen at another time";
+            return Err(why.to_owned());
+        }
+        if is_local && effects && runs_sometimes(node, declaration) {
+            let why = "its value is computed by a call, which would then not always happen";
+            return Err(why.to_owned());
+        }
+        if is_local && (effects || can_change) && acts_between(context, declaration, node) {
+            let why = match effects {
+                true => "its value is computed by a call, which would then happen after others",
+                false => "its value can change by what happens before it's used",
+            };
             return Err(why.to_owned());
         }
         seen_from(context, [value], &there, node)?;

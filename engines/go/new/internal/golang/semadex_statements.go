@@ -291,6 +291,13 @@ func (c *changeSet) surround(f *changeFile, start, end token.Pos, with string) (
 		if s := jumps(list, true, false); s != nil {
 			return nil, fmt.Errorf("the return at %s would then leave only the new function", c.at(f, s.Pos()))
 		}
+		first, ok := f.pgf.Cursor().FindNode(list[0])
+		end, ok2 := f.pgf.Cursor().FindNode(list[len(list)-1])
+		if ok && ok2 {
+			if err := semadexBound(f.pgf, f.pkg.TypesInfo(), first, end); err != nil {
+				return nil, err
+			}
+		}
 		head, foot = with+"() {\n", "\n}()"
 	}
 	last := list[len(list)-1].End()
