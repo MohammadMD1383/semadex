@@ -821,7 +821,14 @@ impl Call<'_> {
     }
 
     fn implementations(&self) -> Result<Value> {
-        let all = self.ask_views("textDocument/implementation", "implementationProvider", json!({}))?;
+        let mut all = self.ask_views("textDocument/implementation", "implementationProvider", json!({}))?;
+        // Some engines count what was asked about as well.
+        let own = self.at().and_then(|(s, _, p)| self.declaration(&s, &p)).ok().flatten();
+        let own = own.map(|(path, start)| (self.ws.real(path), line_of(&start)));
+        all.retain(|l| {
+            let (uri, range) = target(l);
+            uri.as_str().and_then(text::path_of).map(|p| (self.ws.real(p), line_of(&range["start"]))) != own
+        });
         let items = self.location_list(&json!(all));
         some(items, || self.nothing(format!("nothing implements or overrides `{}`", self.str("at").unwrap_or("")))).and_then(|i| self.page(i))
     }
