@@ -442,6 +442,9 @@ fn reads_files_in_older_encodings() {
     let text = "# -*- coding: latin-1 -*-\nname = \"Andr\u{e9}\"\nnmae\n";
     std::fs::write(e.root.join("a.py"), text.chars().map(|c| c as u8).collect::<Vec<_>>()).unwrap();
     std::fs::write(e.root.join("b.py"), b"name = \"Andr\xe9\"\n").unwrap();
+    // The engine may have read the empty ones already.
+    let changes = json!([{"uri": e.uri("a.py"), "type": 2}, {"uri": e.uri("b.py"), "type": 2}]);
+    e.send(json!({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": {"changes": changes}}));
     assert_eq!(e.found(&["a.py"], 1), ["a.py:3: Name `nmae` used when not defined\nDid you mean `name`?"]);
     assert!(e.found(&["b.py"], 1)[0].contains("isn't UTF-8"));
 }
@@ -683,6 +686,53 @@ fn a_rename_of_a_parameter_sees_through_decorators() {
     assert_eq!(now["a.py"], code.replace("|price: int): return price", "cost: int): return cost").replace("add(price", "add(cost"));
     let mut e = Engine::new("wrapped3", &[("pyproject.toml", PROJECT), ("a.py", "")]);
     assert_eq!(e.at("textDocument/references", "a.py", &code).as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn code_that_seems_unreachable_counts() {
+    let code = "\
+import sys
+
+class Box:
+    def |put(self): return 1
+    @property
+    def is_open(self) -> bool: return True
+
+def win(b: Box):
+    if sys.platform == 'win32':
+        return b.put()
+    if sys.version_info < (3, 8):
+        return b.put()
+    return b.put()
+
+def later(b: Box):
+    raise NotImplementedError
+    return b.put()
+
+def test():
+    box = Box()
+    assert not box.is_open
+    box.put()
+    assert box.is_open
+    return box.put()
+";
+    let mut e = Engine::new("unreached", &[("pyproject.toml", PROJECT), ("a.py", "")]);
+    assert_eq!(e.at("textDocument/references", "a.py", code).as_array().unwrap().len(), 7);
+    let items = e.at("textDocument/prepareCallHierarchy", "a.py", code);
+    let calls = e.ask("callHierarchy/incomingCalls", json!({"item": items[0]}));
+    let calls: Vec<(&str, usize)> = calls.as_array().unwrap().iter().map(|c| (c["from"]["name"].as_str().unwrap(), c["fromRanges"].as_array().unwrap().len())).collect();
+    assert_eq!(calls, [("win", 3), ("test", 2), ("later", 1)]);
+    let now = e.at("textDocument/rename", "a.py", code);
+    assert_eq!(changed(&e, &now)["a.py"], code.replace('|', "").replace("put", "renamed"));
+    // Also from there, and what can be written there.
+    let code = code.replace("|put", "put").replacen("b.put()", "b.p|ut()", 1);
+    let defined = e.at("textDocument/definition", "b.py", &code);
+    assert_eq!(defined.as_array().unwrap_or(&vec![defined.clone()])[0]["range"]["start"]["line"], 3, "{defined}");
+    let offered = e.at("textDocument/completion", "c.py", &code.replacen("p|ut()", "|", 1));
+    assert!(offered.to_string().contains("\"put\""), "{offered}");
+    let offered = e.at("textDocument/completion", "d.py", "class A:\n    def go(self): ...\n    @classmethod\n    def make(cls): ...\n\nclass B(A):\n    def go(self):\n        super().|\n    def more(self): ...\n");
+    let offered = offered.to_string();
+    assert!(offered.contains("\"go\"") && offered.contains("\"make\"") && !offered.contains("\"more\""), "{offered}");
 }
 
 #[test]
@@ -1110,6 +1160,12 @@ fn a_function_goes_where_it_is_called() {
     assert!(why.contains("a.py:5: its code is more than one expression"), "{why}");
     let why = one("j5", "def |go(a): return a\n\nmap(go, [])\n").unwrap_err();
     assert!(why.contains("a.py:3: `go` is not called there"), "{why}");
+    let now = one("j6", "from json import dumps\n\ndef use(a):\n    x = dumps(a)\n    go(x)\n\ndef |go(a):\n    from json import loads as dumps\n    from json import load\n    print(dumps(a), load)\n").unwrap();
+    assert_eq!(now, "from json import dumps\n\ndef use(a):\n    x = dumps(a)\n    from json import loads as dumps_2\n    from json import load\n    print(dumps_2(x), load)\n");
+    let now = one("j7", "def use(load):\n    go(load)\n\ndef |go(a):\n    from json import load, dumps\n    import json\n    print(load, dumps, a)\n").unwrap();
+    assert!(now.contains("    from json import load as load_2, dumps\n    import json\n    print(load_2, dumps, load)\n"), "{now}");
+    let why = one("j8", "class A:\n    def |go(self): return 1\n").unwrap_err();
+    assert!(why.contains("nothing in the project calls `go`"), "{why}");
 }
 
 #[test]

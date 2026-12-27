@@ -748,6 +748,8 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
 - Fields are followed where no dot leads to them: `replace(self, size=1)`, `case Cart(size=1)`, and the keys of a `TypedDict`
   in `cart["size"]`, `cart.get("size")` and `{"size": 1}`. `refs`, `def` and `rename` know them all, and start from any.
 - `refs` and `callers` of a method also list where it is called through a class above, and say so. `refs` of an attribute lists who sets it.
+- Code for another system or Python version, and code after something that never returns, is read as well: `refs`, `callers`, `rename`,
+  `def` and `complete` work there.
 - What a function returns is known without annotations, also with `@cached_property`, `@cache` and `@contextmanager`.
 - Values that Python can't read are errors: `re.compile("(")`, `int("1.5")`, `{[1]: 2}`.
 - Mistakes in `pyproject.toml`, `ruff.toml` and `ty.toml` are found by `check` too: what can't be read, and rules, options and versions
@@ -794,7 +796,7 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   surely get there from those that may. `run test --affected` runs them. In 214 tries on Flask and httpx no test that
   ran the function was missing.
 - `run coverage` runs the tests and lists the lines that none of them ran. With a path or `--since main` it runs only the tests that
-  can get there. `run profile FILE.py`, `-m MODULE`, `test` or a command of the environment shows which functions and lines take
+  can get there. Each project of the repository runs its own tests with its own environment. `run profile FILE.py`, `-m MODULE`, `test` or a command of the environment shows which functions and lines take
   the time, over all threads and processes. Both need nothing installed.
 - `run find '$a == None'` lists code by its shape, however it is laid out. `$a` is one expression, statement or name, `$$$a` any
   number of arguments or statements, and the same name twice means the same code twice; `$_` may differ. Named arguments fit in any

@@ -399,10 +399,15 @@ index 29cb91a..629f530 100644
      pub fn deprecated(&self) -> bool {
          self.member.as_ref().is_some_and(|member| member.deprecated)
 diff --git a/crates/ty_ide/src/call_hierarchy/incoming_calls.rs b/crates/ty_ide/src/call_hierarchy/incoming_calls.rs
-index e3cb9d2..73a2386 100644
+index e3cb9d2..6431b60 100644
 --- a/crates/ty_ide/src/call_hierarchy/incoming_calls.rs
 +++ b/crates/ty_ide/src/call_hierarchy/incoming_calls.rs
-@@ -11,7 +11,7 @@ use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal
+@@ -1,3 +1,4 @@
++use crate::unreachable;
+ use crate::call_hierarchy::{CalleeLeaf, module_detail};
+ use crate::goto::{Definitions, GotoTarget, find_hierarchy_target};
+ use crate::references::has_any_external_visible_definitions;
+@@ -11,7 +12,7 @@ use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal
  use ruff_python_ast::{self as ast, AnyNodeRef};
  use ruff_python_trivia::NameMatcher;
  use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
@@ -411,7 +416,7 @@ index e3cb9d2..73a2386 100644
  use ty_module_resolver::ResolverFile;
  use ty_project::parallel::{ParallelIteratorExt, minimum_parallel_job_len};
  use ty_python_core::ProgramFile;
-@@ -29,6 +29,16 @@ const MAX_MIN_FILES_PER_PARALLEL_JOB: usize = 16;
+@@ -29,6 +30,59 @@ const MAX_MIN_FILES_PER_PARALLEL_JOB: usize = 16;
  /// Find every place in the project that calls the symbol at `offset`, grouped
  /// by enclosing function/method/class/module.
  pub fn incoming_calls(db: &dyn Db, file: ProgramFile<'_>, offset: TextSize) -> Vec<IncomingCall> {
@@ -425,10 +430,53 @@ index e3cb9d2..73a2386 100644
 +    offset: TextSize,
 +    among: Option<&FxHashSet<File>>,
 +) -> Vec<IncomingCall> {
++    let mut calls = reachable_incoming_calls(db, file, offset, among);
++    let Some(name) = unreachable::name_at(db, file.file(db), offset).filter(|name| !is_dunder(name))
++    else {
++        return calls;
++    };
++    let known = calls
++        .iter()
++        .flat_map(|call| call.from_ranges.iter().map(|range| (call.from.file, *range)))
++        .collect();
++    let mut unseen = unreachable::places(db, file, &name, &known);
++    unseen.retain(|file, _| among.is_none_or(|among| among.contains(file)));
++    if unseen.is_empty() {
++        return calls;
++    }
++    let files = unseen.keys().copied().collect();
++    for mut more in reachable_incoming_calls(db, file.loose(db), offset, Some(&files)) {
++        let ranges = unseen.get(&more.from.file);
++        more.from_ranges.retain(|call| {
++            ranges.is_some_and(|ranges| ranges.iter().any(|range| call.contains_range(*range)))
++        });
++        if more.from_ranges.is_empty() {
++            continue;
++        }
++        let same = calls.iter_mut().find(|call| {
++            call.from.file == more.from.file && call.from.selection_range == more.from.selection_range
++        });
++        if let Some(call) = same {
++            call.from_ranges.append(&mut more.from_ranges);
++            call.from_ranges.sort_by_key(Ranged::start);
++            call.from_ranges.dedup();
++        } else {
++            calls.push(more);
++        }
++    }
++    calls
++}
++
++fn reachable_incoming_calls(
++    db: &dyn Db,
++    file: ProgramFile<'_>,
++    offset: TextSize,
++    among: Option<&FxHashSet<File>>,
++) -> Vec<IncomingCall> {
      let module = parsed_module(db, file.python_file(db)).load(db);
      let source_file = file.file(db);
      let model = SemanticModel::new(db, file);
-@@ -76,7 +86,7 @@ pub fn incoming_calls(db: &dyn Db, file: ProgramFile<'_>, offset: TextSize) -> V
+@@ -76,7 +130,7 @@ pub fn incoming_calls(db: &dyn Db, file: ProgramFile<'_>, offset: TextSize) -> V
      if is_externally_visible {
          let program = model.program();
          let files = db.project().files(db);
@@ -469,10 +517,30 @@ index bdcd061..405bfc6 100644
              }),
      )
 diff --git a/crates/ty_ide/src/completion.rs b/crates/ty_ide/src/completion.rs
-index 2a26fcc..18b5cbe 100644
+index 2a26fcc..c921d1e 100644
 --- a/crates/ty_ide/src/completion.rs
 +++ b/crates/ty_ide/src/completion.rs
-@@ -203,9 +203,12 @@ impl<'db> Completions<'db> {
+@@ -27,6 +27,7 @@ use ty_python_semantic::{
+     types::{CycleDetector, KnownClass, Type},
+ };
+ 
++use crate::unreachable;
+ use crate::annotation_expression::is_in_annotation_expression;
+ use crate::docstring::Docstring;
+ use crate::goto::Definitions;
+@@ -40,6 +41,11 @@ pub fn completion<'db>(
+     file: ProgramFile<'db>,
+     offset: TextSize,
+ ) -> Vec<Completion<'db>> {
++    let file = if unreachable::is_at(db, file, offset) {
++        file.loose(db)
++    } else {
++        file
++    };
+     let program_file = file;
+     let parsed = parsed_module(db, file.python_file(db)).load(db);
+     let file = file.file(db);
+@@ -203,9 +209,12 @@ impl<'db> Completions<'db> {
              .into_iter()
              .map(|CompletionRanker(c)| c)
              .filter_map(|item| {
@@ -485,7 +553,7 @@ index 2a26fcc..18b5cbe 100644
                  })
              })
              .collect()
-@@ -227,6 +230,7 @@ impl<'db> Completions<'db> {
+@@ -227,6 +236,7 @@ impl<'db> Completions<'db> {
                  Some(ImportEdit {
                      label: format!("qualify {}", item.insert.as_ref()?),
                      edit: Edit::replacement(item.insert?.to_string(), range.start(), range.end()),
@@ -493,7 +561,7 @@ index 2a26fcc..18b5cbe 100644
                  })
              })
              .collect()
-@@ -2252,6 +2256,8 @@ fn detect_set_function_args<'m>(cursor: &ContextCursor<'m>) -> FxHashSet<&'m str
+@@ -2252,6 +2262,8 @@ fn detect_set_function_args<'m>(cursor: &ContextCursor<'m>) -> FxHashSet<&'m str
  pub(crate) struct ImportEdit {
      pub label: String,
      pub edit: Edit,
@@ -502,11 +570,163 @@ index 2a26fcc..18b5cbe 100644
  }
  
  /// Get fixes that would resolve an unresolved reference
+diff --git a/crates/ty_ide/src/find_references.rs b/crates/ty_ide/src/find_references.rs
+index 13a28c0..80838e9 100644
+--- a/crates/ty_ide/src/find_references.rs
++++ b/crates/ty_ide/src/find_references.rs
+@@ -1,3 +1,4 @@
++use crate::unreachable;
+ use crate::goto::find_goto_target;
+ use crate::references::{FixtureReferenceTarget, ReferencesMode, references};
+ use crate::{Db, ReferenceTarget};
+@@ -16,6 +17,26 @@ pub fn find_references(
+     file: ProgramFile<'_>,
+     offset: TextSize,
+     include_declaration: bool,
++) -> Option<Vec<ReferenceTarget>> {
++    let found = find_reachable_references(db, file, offset, include_declaration);
++    let Some(name) = unreachable::name_at(db, file.file(db), offset) else {
++        return found;
++    };
++    if unreachable::is_at(db, file, offset) {
++        return find_reachable_references(db, file.loose(db), offset, include_declaration).or(found);
++    }
++    let mut found = found.unwrap_or_default();
++    unreachable::complete(db, file, &name, &mut found, || {
++        find_reachable_references(db, file.loose(db), offset, false)
++    });
++    (!found.is_empty()).then_some(found)
++}
++
++fn find_reachable_references(
++    db: &dyn Db,
++    file: ProgramFile<'_>,
++    offset: TextSize,
++    include_declaration: bool,
+ ) -> Option<Vec<ReferenceTarget>> {
+     let parsed = ruff_db::parsed::parsed_module(db, file.python_file(db));
+     let module = parsed.load(db);
+diff --git a/crates/ty_ide/src/goto_declaration.rs b/crates/ty_ide/src/goto_declaration.rs
+index 9982fca..29621cb 100644
+--- a/crates/ty_ide/src/goto_declaration.rs
++++ b/crates/ty_ide/src/goto_declaration.rs
+@@ -1,3 +1,4 @@
++use crate::unreachable;
+ use crate::goto::find_goto_target;
+ use crate::{Db, NavigationTargets, RangedValue};
+ use ruff_db::files::FileRange;
+@@ -15,6 +16,17 @@ pub fn goto_declaration(
+     db: &dyn Db,
+     file: ProgramFile<'_>,
+     offset: TextSize,
++) -> Option<RangedValue<NavigationTargets>> {
++    reachable_goto_declaration(db, file, offset).or_else(|| {
++        unreachable::is_at(db, file, offset)
++            .then(|| reachable_goto_declaration(db, file.loose(db), offset))?
++    })
++}
++
++fn reachable_goto_declaration(
++    db: &dyn Db,
++    file: ProgramFile<'_>,
++    offset: TextSize,
+ ) -> Option<RangedValue<NavigationTargets>> {
+     let module = parsed_module(db, file.python_file(db)).load(db);
+     let model = SemanticModel::new(db, file);
+diff --git a/crates/ty_ide/src/goto_definition.rs b/crates/ty_ide/src/goto_definition.rs
+index c144b10..0cc312c 100644
+--- a/crates/ty_ide/src/goto_definition.rs
++++ b/crates/ty_ide/src/goto_definition.rs
+@@ -1,3 +1,4 @@
++use crate::unreachable;
+ use crate::goto::find_goto_target;
+ use crate::{Db, NavigationTargets, RangedValue};
+ use ruff_db::files::FileRange;
+@@ -16,6 +17,17 @@ pub fn goto_definition(
+     db: &dyn Db,
+     file: ProgramFile<'_>,
+     offset: TextSize,
++) -> Option<RangedValue<NavigationTargets>> {
++    reachable_goto_definition(db, file, offset).or_else(|| {
++        unreachable::is_at(db, file, offset)
++            .then(|| reachable_goto_definition(db, file.loose(db), offset))?
++    })
++}
++
++fn reachable_goto_definition(
++    db: &dyn Db,
++    file: ProgramFile<'_>,
++    offset: TextSize,
+ ) -> Option<RangedValue<NavigationTargets>> {
+     let module = parsed_module(db, file.python_file(db)).load(db);
+     let model = SemanticModel::new(db, file);
+diff --git a/crates/ty_ide/src/goto_implementation.rs b/crates/ty_ide/src/goto_implementation.rs
+index 335665b..d3a84ba 100644
+--- a/crates/ty_ide/src/goto_implementation.rs
++++ b/crates/ty_ide/src/goto_implementation.rs
+@@ -55,6 +55,7 @@
+ //!   customize what happens when an attribute is read, assigned, or deleted (descriptors) are not
+ //!   interpreted as properties.
+ 
++use crate::unreachable;
+ use crate::goto::{Definitions, GotoTarget, find_goto_target};
+ use crate::{Db, NavigationTarget, NavigationTargets, RangedValue};
+ use rayon::prelude::*;
+@@ -75,6 +76,17 @@ pub fn goto_implementation(
+     db: &dyn Db,
+     file: ProgramFile<'_>,
+     offset: TextSize,
++) -> Option<RangedValue<NavigationTargets>> {
++    reachable_goto_implementation(db, file, offset).or_else(|| {
++        unreachable::is_at(db, file, offset)
++            .then(|| reachable_goto_implementation(db, file.loose(db), offset))?
++    })
++}
++
++fn reachable_goto_implementation(
++    db: &dyn Db,
++    file: ProgramFile<'_>,
++    offset: TextSize,
+ ) -> Option<RangedValue<NavigationTargets>> {
+     let module = parsed_module(db, file.python_file(db)).load(db);
+     let model = SemanticModel::new(db, file);
+diff --git a/crates/ty_ide/src/goto_type_definition.rs b/crates/ty_ide/src/goto_type_definition.rs
+index 236da1b..90d7a25 100644
+--- a/crates/ty_ide/src/goto_type_definition.rs
++++ b/crates/ty_ide/src/goto_type_definition.rs
+@@ -1,3 +1,4 @@
++use crate::unreachable;
+ use crate::goto::find_goto_target;
+ use crate::{Db, HasNavigationTargets, NavigationTargets, RangedValue};
+ use ruff_db::files::FileRange;
+@@ -10,6 +11,17 @@ pub fn goto_type_definition(
+     db: &dyn Db,
+     file: ProgramFile<'_>,
+     offset: TextSize,
++) -> Option<RangedValue<NavigationTargets>> {
++    reachable_goto_type_definition(db, file, offset).or_else(|| {
++        unreachable::is_at(db, file, offset)
++            .then(|| reachable_goto_type_definition(db, file.loose(db), offset))?
++    })
++}
++
++fn reachable_goto_type_definition(
++    db: &dyn Db,
++    file: ProgramFile<'_>,
++    offset: TextSize,
+ ) -> Option<RangedValue<NavigationTargets>> {
+     let module = parsed_module(db, file.python_file(db)).load(db);
+     let model = SemanticModel::new(db, file);
 diff --git a/crates/ty_ide/src/hover.rs b/crates/ty_ide/src/hover.rs
-index a5d97c9..c958f3e 100644
+index a5d97c9..56acc88 100644
 --- a/crates/ty_ide/src/hover.rs
 +++ b/crates/ty_ide/src/hover.rs
-@@ -18,6 +18,7 @@ use ty_python_semantic::types::ide_support::{
+@@ -1,3 +1,4 @@
++use crate::unreachable;
+ use crate::annotation_expression::is_in_annotation_expression;
+ use crate::docstring::{Docstring, DocstringFragment};
+ use crate::goto::{
+@@ -18,12 +19,26 @@ use ty_python_semantic::types::ide_support::{
  };
  use ty_python_semantic::types::{KnownInstanceType, SpecialFormType, Type, TypeVarVariance};
  
@@ -514,7 +734,26 @@ index a5d97c9..c958f3e 100644
  use ty_python_semantic::{SemanticModel, TypeQualifiers};
  
  pub fn hover<'db>(
-@@ -159,6 +160,9 @@ pub fn hover<'db>(
+     db: &'db dyn Db,
+     file: ProgramFile<'db>,
+     offset: TextSize,
++) -> Option<RangedValue<Hover<'db>>> {
++    if unreachable::is_at(db, file, offset)
++        && let Some(found) = reachable_hover(db, file.loose(db), offset)
++    {
++        return Some(found);
++    }
++    reachable_hover(db, file, offset)
++}
++
++fn reachable_hover<'db>(
++    db: &'db dyn Db,
++    file: ProgramFile<'db>,
++    offset: TextSize,
+ ) -> Option<RangedValue<Hover<'db>>> {
+     let parsed = parsed_module(db, file.python_file(db)).load(db);
+     let model = SemanticModel::new(db, file);
+@@ -159,6 +174,9 @@ pub fn hover<'db>(
                  variance: Some(typevar.variance(db)),
                  qualifiers,
              },
@@ -525,10 +764,15 @@ index a5d97c9..c958f3e 100644
                  ty,
                  variance: None,
 diff --git a/crates/ty_ide/src/lib.rs b/crates/ty_ide/src/lib.rs
-index c46e14c..cd3db3a 100644
+index c46e14c..f7dd54d 100644
 --- a/crates/ty_ide/src/lib.rs
 +++ b/crates/ty_ide/src/lib.rs
-@@ -37,7 +37,7 @@ mod will_rename;
+@@ -33,11 +33,12 @@ mod signature_help;
+ mod stub_mapping;
+ mod symbols;
+ mod type_hierarchy;
++mod unreachable;
+ mod will_rename;
  mod workspace_symbols;
  
  pub use all_symbols::{AllSymbolInfo, all_symbols};
@@ -537,7 +781,7 @@ index c46e14c..cd3db3a 100644
  pub use call_hierarchy::outgoing_calls::{OutgoingCall, outgoing_calls};
  pub use call_hierarchy::{CallHierarchyItem, prepare_call_hierarchy};
  pub use code_action::{QuickFix, code_actions};
-@@ -58,13 +58,15 @@ pub use inlay_hints::{
+@@ -58,13 +59,15 @@ pub use inlay_hints::{
  };
  pub use markup::MarkupKind;
  pub use references::ReferencesMode;
@@ -556,7 +800,7 @@ index c46e14c..cd3db3a 100644
      TypeHierarchyItem, prepare_type_hierarchy, type_hierarchy_subtypes, type_hierarchy_supertypes,
  };
 diff --git a/crates/ty_ide/src/references.rs b/crates/ty_ide/src/references.rs
-index 3b93c30..37de1d7 100644
+index 3b93c30..e74377d 100644
 --- a/crates/ty_ide/src/references.rs
 +++ b/crates/ty_ide/src/references.rs
 @@ -10,7 +10,7 @@
@@ -637,16 +881,21 @@ index 3b93c30..37de1d7 100644
  fn references_for_search(
      db: &dyn Db,
      file: ProgramFile<'_>,
-@@ -186,6 +239,8 @@ fn references_for_search(
+@@ -185,7 +238,13 @@ fn references_for_search(
+                 .filter(|other| *other != source_file)
                  .collect()
          };
++        let files: Vec<_> = match crate::unreachable::chosen() {
++            Some(chosen) => files.into_iter().filter(|file| chosen.contains(file)).collect(),
++            None => files,
++        };
          let minimum_job_len = minimum_parallel_job_len(files.len(), MAX_MIN_FILES_PER_PARALLEL_JOB);
 +        // The trees of thousands of files would take more memory than all that is found out from them.
 +        let is_large = files.len() > 4000;
          let other_references = files
              .into_par_iter()
              .with_min_len(minimum_job_len)
-@@ -198,7 +253,7 @@ fn references_for_search(
+@@ -198,7 +257,7 @@ fn references_for_search(
                  let other_file = ProgramFile::new(db, other_file, program);
                  // A parameter's declaration and body uses must also be searched when the
                  // request starts from a keyword argument in another file.
@@ -655,7 +904,7 @@ index 3b93c30..37de1d7 100644
                      || is_externally_visible_symbol
                      || search.target_definitions.iter().any(|resolved| {
                          resolved
-@@ -211,7 +266,11 @@ fn references_for_search(
+@@ -211,7 +270,11 @@ fn references_for_search(
                      // Outside their defining files, parameters can be referenced via keyword
                      // argument labels (e.g. `f(param=...)`). Only consider keyword arguments here.
                      references_for_keyword_arguments_in_file(db, other_file, search, mode)
@@ -667,7 +916,7 @@ index 3b93c30..37de1d7 100644
              })
              .flat_map_iter(|references| references)
              .collect::<Vec<_>>();
-@@ -1081,6 +1140,19 @@ impl<'a> LocalReferencesFinder<'a> {
+@@ -1081,6 +1144,19 @@ impl<'a> LocalReferencesFinder<'a> {
  
          let file = local_definition.file(db);
          let module = ruff_db::parsed::parsed_module(db, local_definition.python_file(db)).load(db);
@@ -688,10 +937,15 @@ index 3b93c30..37de1d7 100644
          let category = kind.category(file.is_stub(db), &module);
  
 diff --git a/crates/ty_ide/src/rename.rs b/crates/ty_ide/src/rename.rs
-index 4fc5503..7b39705 100644
+index 4fc5503..b056819 100644
 --- a/crates/ty_ide/src/rename.rs
 +++ b/crates/ty_ide/src/rename.rs
-@@ -89,6 +89,14 @@ pub fn rename(
+@@ -1,3 +1,4 @@
++use crate::unreachable;
+ use crate::goto::find_goto_target;
+ use crate::references::{ReferencesMode, references};
+ use crate::{Db, ReferenceTarget};
+@@ -89,6 +90,29 @@ pub fn rename(
      references(db, file, &goto_target, rename_mode)
  }
  
@@ -700,12 +954,57 @@ index 4fc5503..7b39705 100644
 +    db: &dyn Db,
 +    starts: &[(ProgramFile<'_>, TextSize)],
 +) -> Vec<ReferenceTarget> {
-+    crate::references::references_of_all(db, starts, ReferencesMode::RenameMultiFile)
++    let search = |starts: &[(ProgramFile<'_>, TextSize)]| {
++        crate::references::references_of_all(db, starts, ReferencesMode::RenameMultiFile)
++    };
++    let mut found = search(starts);
++    let name = starts
++        .first()
++        .and_then(|(file, offset)| Some((*file, unreachable::name_at(db, file.file(db), *offset)?)));
++    if let Some((file, name)) = name {
++        let loose: Vec<_> = starts.iter().map(|(file, offset)| (file.loose(db), *offset)).collect();
++        if starts.iter().any(|(file, offset)| unreachable::is_at(db, *file, *offset)) {
++            found.extend(search(&loose));
++        } else {
++            unreachable::complete(db, file, &name, &mut found, || Some(search(&loose)));
++        }
++    }
++    found
 +}
 +
  /// Helper function to check if a file is included in the project.
  fn is_file_in_project(db: &dyn Db, file: File) -> bool {
      file.path(db).is_system_virtual_path() || db.project().files(db).contains(file)
+diff --git a/crates/ty_ide/src/signature_help.rs b/crates/ty_ide/src/signature_help.rs
+index 6d2cffa..fafc2e0 100644
+--- a/crates/ty_ide/src/signature_help.rs
++++ b/crates/ty_ide/src/signature_help.rs
+@@ -6,6 +6,7 @@
+ //! types, and documentation. It supports multiple signatures for union types
+ //! and overloads.
+ 
++use crate::unreachable;
+ use crate::docstring::Docstring;
+ use crate::goto::{docstring_for_call_definition, docstring_for_parameter_field};
+ use crate::{Db, FxIndexMap, MarkupKind};
+@@ -80,6 +81,17 @@ pub fn signature_help<'db>(
+     db: &'db dyn Db,
+     file: ProgramFile<'db>,
+     offset: TextSize,
++) -> Option<SignatureHelpInfo<'db>> {
++    reachable_signature_help(db, file, offset).or_else(|| {
++        unreachable::is_at(db, file, offset)
++            .then(|| reachable_signature_help(db, file.loose(db), offset))?
++    })
++}
++
++fn reachable_signature_help<'db>(
++    db: &'db dyn Db,
++    file: ProgramFile<'db>,
++    offset: TextSize,
+ ) -> Option<SignatureHelpInfo<'db>> {
+     let python_file = file.python_file(db);
+     let parsed = parsed_module(db, python_file).load(db);
 diff --git a/crates/ty_ide/src/symbols.rs b/crates/ty_ide/src/symbols.rs
 index 014e419..037dda9 100644
 --- a/crates/ty_ide/src/symbols.rs
@@ -746,6 +1045,144 @@ index 014e419..037dda9 100644
      let parsed = parsed_module(db, file.python_file(db));
      // Workspace symbol searches scan every project file, so release closed files' ASTs as we go.
      let module = parsed.load_then_clear_on_drop(db);
+diff --git a/crates/ty_ide/src/unreachable.rs b/crates/ty_ide/src/unreachable.rs
+new file mode 100644
+index 0000000..0da99b0
+--- /dev/null
++++ b/crates/ty_ide/src/unreachable.rs
+@@ -0,0 +1,132 @@
++//! What is asked about code that seems unreachable: another platform or Python version may run it, or
++//! what a narrowed type says is wrong. The types there are `Never`, so it is looked at once more in a
++//! program that takes all code for reachable.
++
++use std::cell::RefCell;
++
++use rayon::prelude::*;
++use ruff_db::files::File;
++use ruff_db::parsed::parsed_module;
++use ruff_db::source::source_text;
++use ruff_python_ast::AnyNodeRef;
++use ruff_python_ast::find_node::covering_node;
++use ruff_text_size::{TextRange, TextSize};
++use rustc_hash::{FxHashMap, FxHashSet};
++use ty_project::Db;
++use ty_project::parallel::ParallelIteratorExt;
++use ty_python_core::ProgramFile;
++use ty_python_semantic::{HasType, SemanticModel};
++
++use crate::ReferenceTarget;
++
++thread_local! {
++    static AMONG: RefCell<Option<FxHashSet<File>>> = const { RefCell::new(None) };
++}
++
++/// Whether a search through the project looks into this file.
++pub(crate) fn chosen() -> Option<FxHashSet<File>> {
++    AMONG.with_borrow(Clone::clone)
++}
++
++/// Runs a search that looks only into some files.
++pub(crate) fn among<T>(files: FxHashSet<File>, search: impl FnOnce() -> T) -> T {
++    struct Reset(Option<FxHashSet<File>>);
++    impl Drop for Reset {
++        fn drop(&mut self) {
++            AMONG.set(self.0.take());
++        }
++    }
++    let _reset = Reset(AMONG.replace(Some(files)));
++    search()
++}
++
++fn is_word(byte: u8) -> bool {
++    byte == b'_' || byte >= 128 || byte.is_ascii_alphanumeric()
++}
++
++/// The name at a position.
++pub(crate) fn name_at(db: &dyn Db, file: File, offset: TextSize) -> Option<String> {
++    let source = source_text(db, file);
++    let text = source.as_str().as_bytes();
++    let at = offset.to_usize().min(text.len());
++    let start = (0..at).rev().take_while(|i| is_word(text[*i])).last().unwrap_or(at);
++    let end = (at..text.len()).take_while(|i| is_word(text[*i])).last().map_or(at, |i| i + 1);
++    let name = source.as_str().get(start..end)?;
++    (!name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit())).then(|| name.to_string())
++}
++
++/// Whether the name at a position is in code that seems unreachable.
++pub(crate) fn is_at(db: &dyn Db, file: ProgramFile<'_>, offset: TextSize) -> bool {
++    let module = parsed_module(db, file.python_file(db)).load(db);
++    is_in(&SemanticModel::new(db, file), module.syntax().into(), TextRange::empty(offset))
++}
++
++fn is_in(model: &SemanticModel<'_>, root: AnyNodeRef<'_>, range: TextRange) -> bool {
++    let covering = covering_node(root, range);
++    let Some(node) = covering.ancestors().find(|node| node.is_expression()) else {
++        return false;
++    };
++    model.is_unreachable(node, range)
++        || matches!(node, AnyNodeRef::ExprAttribute(attribute) if attribute.value.inferred_type(model).is_some_and(|ty| ty.is_never()))
++}
++
++/// Adds what a search in the program that takes all code for reachable finds in code that the first
++/// search couldn't read.
++pub(crate) fn complete(
++    db: &dyn Db,
++    file: ProgramFile<'_>,
++    name: &str,
++    found: &mut Vec<ReferenceTarget>,
++    search: impl FnOnce() -> Option<Vec<ReferenceTarget>>,
++) {
++    let known = found.iter().map(|r| (r.file(), r.range())).collect();
++    let unseen = places(db, file, name, &known);
++    if unseen.is_empty() {
++        return;
++    }
++    let more = among(unseen.keys().copied().collect(), search);
++    found.extend(more.into_iter().flatten().filter(|reference| {
++        unseen
++            .get(&reference.file())
++            .is_some_and(|ranges| ranges.iter().any(|range| reference.range().contains_range(*range)))
++    }));
++}
++
++/// Where a name stands in code that seems unreachable, apart from the places that are known.
++pub(crate) fn places(
++    db: &dyn Db,
++    file: ProgramFile<'_>,
++    name: &str,
++    known: &FxHashSet<(File, TextRange)>,
++) -> FxHashMap<File, Vec<TextRange>> {
++    let program = file.program(db);
++    let files: Vec<File> = db.project().files(db).iter().collect();
++    files
++        .into_par_iter()
++        .with_min_len(16)
++        .map_with_db(db, |db, file| {
++            let source = source_text(db, file);
++            let text = source.as_str();
++            let all = text.match_indices(name).map(|(at, _)| at).filter(|at| {
++                let end = at + name.len();
++                !text.as_bytes()[..*at].last().is_some_and(|b| is_word(*b))
++                    && !text.as_bytes().get(end).is_some_and(|b| is_word(*b))
++            });
++            let ranges: Vec<TextRange> = all
++                .filter_map(|at| {
++                    Some(TextRange::at(TextSize::try_from(at).ok()?, TextSize::of(name)))
++                })
++                .filter(|range| !known.contains(&(file, *range)))
++                .collect();
++            if ranges.is_empty() {
++                return (file, ranges);
++            }
++            let other = ProgramFile::new(db, file, program);
++            let module = parsed_module(db, other.python_file(db)).load(db);
++            let model = SemanticModel::new(db, other);
++            let is_unseen = |range: &TextRange| is_in(&model, module.syntax().into(), *range);
++            (file, ranges.into_iter().filter(is_unseen).collect())
++        })
++        .filter(|(_, ranges)| !ranges.is_empty())
++        .collect()
++}
 diff --git a/crates/ty_module_resolver/src/lib.rs b/crates/ty_module_resolver/src/lib.rs
 index f7557da..05b0789 100644
 --- a/crates/ty_module_resolver/src/lib.rs
@@ -1109,6 +1546,101 @@ index fc12002..ea44aea 100644
          value_type = r#""never" | "always""#,
          example = r#"
              return-type-inference = "always"
+diff --git a/crates/ty_python_core/src/builder.rs b/crates/ty_python_core/src/builder.rs
+index d5dcf40..22e660c 100644
+--- a/crates/ty_python_core/src/builder.rs
++++ b/crates/ty_python_core/src/builder.rs
+@@ -278,6 +278,8 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
+     // Used for checking semantic syntax errors
+     resolver_environment: ResolverEnvironment<'db>,
+     python_version: PythonVersion,
++    /// All code is taken for reachable.
++    is_loose: bool,
+     source_text: OnceCell<SourceText>,
+     /// Present when the file is checked for diagnostics.
+     semantic_checker: Option<SemanticSyntaxChecker>,
+@@ -380,6 +382,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
+ 
+             resolver_environment: file.resolver_environment(db),
+             python_version: file.python_version(db),
++            is_loose: file.program(db).is_loose(db),
+             source_text: OnceCell::new(),
+             semantic_checker: db
+                 .should_check_file(source_file)
+@@ -2474,6 +2477,9 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
+ 
+     /// Records that all remaining statements in the current block are unreachable.
+     fn mark_unreachable(&mut self) {
++        if self.is_loose {
++            return;
++        }
+         self.current_use_def_map_mut().mark_unreachable();
+     }
+ 
+diff --git a/crates/ty_python_core/src/platform.rs b/crates/ty_python_core/src/platform.rs
+index 8da3b45..729c63d 100644
+--- a/crates/ty_python_core/src/platform.rs
++++ b/crates/ty_python_core/src/platform.rs
+@@ -12,6 +12,11 @@ pub enum PythonPlatform {
+     /// Do not make any assumptions about the target platform.
+     All,
+ 
++    /// The same, and takes all code of the project for reachable. For editor features inside code that
++    /// other platforms or Python versions run.
++    #[cfg_attr(feature = "serde", serde(skip))]
++    Loose,
++
+     /// Assume a specific target platform like `linux`, `darwin` or `win32`.
+     ///
+     /// We use a string (instead of individual enum variants), as the set of possible platforms
+@@ -33,7 +38,7 @@ impl From<String> for PythonPlatform {
+ impl Display for PythonPlatform {
+     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+         match self {
+-            PythonPlatform::All => f.write_str("all"),
++            PythonPlatform::All | PythonPlatform::Loose => f.write_str("all"),
+             PythonPlatform::Identifier(name) => f.write_str(name),
+         }
+     }
+diff --git a/crates/ty_python_core/src/program.rs b/crates/ty_python_core/src/program.rs
+index 2c8e79d..ad27d0e 100644
+--- a/crates/ty_python_core/src/program.rs
++++ b/crates/ty_python_core/src/program.rs
+@@ -40,6 +40,17 @@ impl<'db> Program<'db> {
+         Program::new(db, python_platform, resolver_environment)
+     }
+ 
++    /// The same program with all code of the project reachable: what is found in it is right for code
++    /// that this program never runs.
++    #[must_use]
++    pub fn loose(self, db: &'db dyn Db) -> Self {
++        Program::new(db, PythonPlatform::Loose, self.resolver_environment(db))
++    }
++
++    pub fn is_loose(self, db: &'db dyn Db) -> bool {
++        matches!(self.python_platform(db), PythonPlatform::Loose)
++    }
++
+     pub fn python_version(self, db: &'db dyn Db) -> PythonVersion {
+         self.resolver_environment(db).python_version(db)
+     }
+diff --git a/crates/ty_python_core/src/program_file.rs b/crates/ty_python_core/src/program_file.rs
+index 47f05cf..27f11ba 100644
+--- a/crates/ty_python_core/src/program_file.rs
++++ b/crates/ty_python_core/src/program_file.rs
+@@ -71,6 +71,12 @@ impl<'db> ProgramFile<'db> {
+         Self::new_internal(db, python_file, program)
+     }
+ 
++    /// This file in the program that takes all code for reachable.
++    #[must_use]
++    pub fn loose(self, db: &'db dyn Db) -> Self {
++        Self::new_internal(db, self.python_file(db), self.program(db).loose(db))
++    }
++
+     /// Returns the physical file represented by this program file.
+     pub fn file(self, db: &'db dyn Db) -> File {
+         self.python_file(db).file(db)
 diff --git a/crates/ty_python_semantic/src/lib.rs b/crates/ty_python_semantic/src/lib.rs
 index 468d46c..74ddc68 100644
 --- a/crates/ty_python_semantic/src/lib.rs
@@ -1124,8 +1656,88 @@ index 468d46c..74ddc68 100644
      Always,
  }
  
+diff --git a/crates/ty_python_semantic/src/place.rs b/crates/ty_python_semantic/src/place.rs
+index 2f3f662..6c3dfe8 100644
+--- a/crates/ty_python_semantic/src/place.rs
++++ b/crates/ty_python_semantic/src/place.rs
+@@ -1625,7 +1625,7 @@ fn symbol_impl<'db>(
+                 crate::PythonPlatform::Identifier(platform) => {
+                     return Place::bound(Type::string_literal(db, platform.as_str())).into();
+                 }
+-                crate::PythonPlatform::All => {
++                crate::PythonPlatform::All | crate::PythonPlatform::Loose => {
+                     // Fall through to the looked up type
+                 }
+             },
+@@ -1640,7 +1640,7 @@ fn symbol_impl<'db>(
+                 let os_name = if platform == "win32" { "nt" } else { "posix" };
+                 return Place::bound(Type::string_literal(db, os_name)).into();
+             }
+-            crate::PythonPlatform::All => {
++            crate::PythonPlatform::All | crate::PythonPlatform::Loose => {
+                 // Fall through to the looked up type
+             }
+         }
+diff --git a/crates/ty_python_semantic/src/reachability.rs b/crates/ty_python_semantic/src/reachability.rs
+index 649adcb..0f71666 100644
+--- a/crates/ty_python_semantic/src/reachability.rs
++++ b/crates/ty_python_semantic/src/reachability.rs
+@@ -1744,6 +1744,10 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
+                         Truthiness::AlwaysTrue => node.if_true,
+                         Truthiness::AlwaysFalse => node.if_false,
+                         Truthiness::Uninhabited => ScopedNarrowingConstraint::ALWAYS_FALSE,
++                        // All code is taken for reachable: the call returns.
++                        Truthiness::Ambiguous if self.env.program(self.db).is_loose(self.db) => {
++                            node.if_true
++                        }
+                         Truthiness::Ambiguous => {
+                             unreachable!(
+                                 "statically decidable predicates should never be Ambiguous"
+@@ -2203,6 +2207,23 @@ fn context_manager_suppresses<'db>(
+ fn analyze_single(db: &dyn Db, env: &ProgramEnvironment<'_>, predicate: &Predicate) -> Truthiness {
+     let _span = tracing::trace_span!("analyze_single", ?predicate).entered();
+ 
++    if matches!(
++        predicate.node,
++        PredicateNode::Expression(_)
++            | PredicateNode::IsNonTerminalCall(_)
++            | PredicateNode::Pattern(_)
++            | PredicateNode::SubjectElementPattern(_)
++            | PredicateNode::IsNonEmptyIterable(_)
++            | PredicateNode::ContextManagerSuppresses { .. }
++    ) && env.program(db).is_loose(db)
++        && !predicate_scope(db, predicate)
++            .file(db)
++            .path(db)
++            .is_vendored_path()
++    {
++        return Truthiness::Ambiguous;
++    }
++
+     match predicate.node {
+         PredicateNode::Expression(expression) => {
+             infer_predicate_truthiness(db, expression).negate_if(!predicate.is_positive)
+diff --git a/crates/ty_python_semantic/src/semantic_model.rs b/crates/ty_python_semantic/src/semantic_model.rs
+index ed38731..06def64 100644
+--- a/crates/ty_python_semantic/src/semantic_model.rs
++++ b/crates/ty_python_semantic/src/semantic_model.rs
+@@ -373,6 +373,14 @@ impl<'db> SemanticModel<'db> {
+         place.as_symbol().is_some_and(Symbol::is_reassigned)
+     }
+ 
++    /// Whether the code around `node` can't be reached, as far as is known.
++    pub fn is_unreachable(&self, node: ast::AnyNodeRef<'_>, range: ruff_text_size::TextRange) -> bool {
++        self.scope(node).is_some_and(|scope| {
++            let index = semantic_index(self.db, self.program_file());
++            !crate::reachability::is_range_reachable(self.db, index, scope, range)
++        })
++    }
++
+     /// Returns the scope in which `node` is defined (handles string annotations).
+     pub fn scope(&self, node: ast::AnyNodeRef<'_>) -> Option<FileScopeId> {
+         let index = semantic_index(self.db, self.program_file());
 diff --git a/crates/ty_python_semantic/src/types.rs b/crates/ty_python_semantic/src/types.rs
-index 6435c9c..233ebc8 100644
+index 6435c9c..6de77fa 100644
 --- a/crates/ty_python_semantic/src/types.rs
 +++ b/crates/ty_python_semantic/src/types.rs
 @@ -142,6 +142,8 @@ mod bool;
@@ -1145,6 +1757,15 @@ index 6435c9c..233ebc8 100644
  pub mod ide_support;
  mod infer;
  mod instance;
+@@ -2716,7 +2719,7 @@ impl<'db> Type<'db> {
+         )
+     }
+ 
+-    pub(crate) const fn is_never(&self) -> bool {
++    pub const fn is_never(&self) -> bool {
+         matches!(
+             self,
+             Type::Never
 @@ -9342,7 +9345,8 @@ impl<'db> Type<'db> {
                  let none = Type::none(db, env);
                  Some(GeneratorTypes {
@@ -2851,6 +3472,38 @@ index 3d78d1d..cb568c9 100644
              };
  
              self.add_binding(parameter.into(), definition)
+diff --git a/crates/ty_python_semantic/src/types/list_members.rs b/crates/ty_python_semantic/src/types/list_members.rs
+index 050b197..5d714a8 100644
+--- a/crates/ty_python_semantic/src/types/list_members.rs
++++ b/crates/ty_python_semantic/src/types/list_members.rs
+@@ -213,6 +213,19 @@ impl<'db> MemberCollector<'_, 'db> {
+         let env = self.env;
+         let ty = self.receiver;
+         match ty {
++            // `super().`: what the classes behind this one have.
++            Type::BoundSuper(bound) => {
++                for parent in bound
++                    .mro_after_pivot(db, env)
++                    .into_iter()
++                    .filter_map(ClassBase::into_class)
++                    .filter_map(|class| class.static_class_literal(db))
++                {
++                    for memberdef in all_end_of_scope_members(db, parent.body_scope(db)) {
++                        self.insert_if_defined(memberdef.member.name, memberdef.member.is_type_check_only);
++                    }
++                }
++            }
+             Type::RecursiveVar(_) => {
+                 unreachable!("semantic operation on an unbound recursive variable")
+             }
+@@ -367,7 +380,6 @@ impl<'db> MemberCollector<'_, 'db> {
+             | Type::ProtocolInstance(_)
+             | Type::SpecialForm(_)
+             | Type::KnownInstance(_)
+-            | Type::BoundSuper(_)
+             | Type::TypeIs(_)
+             | Type::TypeGuard(_) => match ty.to_meta_type(db, env) {
+                 Type::ClassLiteral(class_literal) => {
 diff --git a/crates/ty_python_semantic/src/types/written.rs b/crates/ty_python_semantic/src/types/written.rs
 new file mode 100644
 index 0000000..eee2327

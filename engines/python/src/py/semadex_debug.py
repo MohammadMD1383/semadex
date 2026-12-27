@@ -107,6 +107,32 @@ def said(message, names, own):
     return out
 
 
+def holds(message, names, own):
+    """Whether the condition of a breakpoint is fulfilled. debugpy would keep it to itself that it can't tell."""
+    number, code = json.loads(bytes.fromhex(message).decode())
+    try:
+        try:
+            return eval(code, names, own)
+        except NameError:
+            # The code of a comprehension or lambda sees only global names.
+            return eval(code, {**names, **own})
+    except Exception as e:
+        why = "%s: %s" % (type(e).__name__, e)
+        if _told.get(number) != why:
+            _told[number] = why
+            import pydevd
+
+            from _pydevd_bundle.pydevd_comm import NetCommand
+            from _pydevd_bundle.pydevd_comm_constants import CMD_WRITE_TO_CONSOLE
+
+            debugger = pydevd.get_global_debugger()
+            debugger.writer.add_command(debugger.cmd_factory.make_io_message("\x02semadex:%d\x01%s" % (number, why), 1))
+        return False
+
+
+_told = {}
+
+
 def _watch_tests():
     """Test runners catch everything, so a failed test is shown when its runner hears of it."""
     plugins = os.environ.get("PYTEST_PLUGINS", "")

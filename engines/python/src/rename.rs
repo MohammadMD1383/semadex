@@ -534,6 +534,10 @@ impl Rename<'_> {
                 notes.push(format!("not changed, because the type before `.{}` is unknown there: {}", self.old, listed(&unsure)));
             }
         }
+        let fitting = self.fitting();
+        if !fitting.is_empty() {
+            notes.push(format!("not changed, what a protocol ties to it by the name `{}`: {}", self.old, listed(&fitting)));
+        }
         if let Some(place) = self.only_for_types() {
             notes.push(format!("{place} is only there for type checkers: what runs in its place may need the new name too"));
         }
@@ -547,6 +551,41 @@ impl Rename<'_> {
             notes.push(format!("not changed, documentation that may mean it: {}", listed(&told)));
         }
         Ok((change, (!notes.is_empty()).then(|| notes.join("\n"))))
+    }
+
+    /// Classes that fit a protocol whose member changes, without naming it, and protocols that a class
+    /// fits only until its member changes.
+    fn fitting(&self) -> Vec<String> {
+        if self.classes.is_empty() || is_private(&self.old) {
+            return vec![];
+        }
+        let old = self.old.as_str();
+        let files: Vec<File> = self.db.project_files().filter(|f| source_text(self.db, *f).as_str().contains(old)).collect();
+        let found = in_each(self.db, files, |db, file| {
+            let s = Source::new(db, file);
+            struct Classes<'n>(Vec<&'n ast::StmtClassDef>);
+            impl<'n> SourceOrderVisitor<'n> for Classes<'n> {
+                fn enter_node(&mut self, node: AnyNodeRef<'n>) -> TraversalSignal {
+                    if let AnyNodeRef::StmtClassDef(c) = node {
+                        self.0.push(c);
+                    }
+                    if node.is_expression() { TraversalSignal::Skip } else { TraversalSignal::Traverse }
+                }
+            }
+            let mut classes = Classes(vec![]);
+            s.body().iter().for_each(|b| classes.visit_stmt(b));
+            let all = classes.0.into_iter().filter_map(|c| {
+                let names: FxHashSet<String> = scopes::bound(&c.body).into_iter().map(|(n, _)| n).filter(|n| !n.starts_with("__")).collect();
+                names.contains(old).then(|| (Place { file, name: c.name.range() }, names, ty_python_semantic::types::written::is_protocol(&s.model, c), format!("`{}` {}", c.name, s.place(c.name.start()))))
+            });
+            all.collect::<Vec<_>>()
+        });
+        let all: Vec<_> = found.into_iter().flatten().collect();
+        let is_own = |p: &Place| self.classes.iter().chain(&self.heirs).any(|c| is_same(c, p));
+        let (own, others): (Vec<_>, Vec<_>) = all.iter().partition(|(p, ..)| is_own(p));
+        let fits = |class: &FxHashSet<String>, protocol: &FxHashSet<String>| protocol.is_subset(class);
+        let is_told = |(_, names, is_protocol, _): &&&(Place, FxHashSet<String>, bool, String)| own.iter().any(|(_, mine, am_protocol, _)| (*is_protocol && fits(mine, names)) || (*am_protocol && fits(names, mine)));
+        others.iter().filter(is_told).map(|(.., place)| place.clone()).collect()
     }
 
     /// Whether the first statements of a file say that it is for a system other than this one:
