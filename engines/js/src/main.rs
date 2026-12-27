@@ -324,10 +324,12 @@ impl Engine {
                 implementations::answer(self, p)
             }
             "textDocument/references" => {
+                let p = &self.on_name(p);
                 self.load_projects_around(p);
                 Some(self.usages(p))
             }
             "textDocument/rename" => {
+                let p = &self.on_name(p);
                 self.load_projects_around(p);
                 Some(commonjs::rename(self, p))
             }
@@ -397,6 +399,35 @@ impl Engine {
         graph::Graph::new(self.root(), &files)
     }
 
+    /// From a word such as `class` or `export` to the name that is declared after it.
+    fn on_name(&self, p: &Value) -> Value {
+        const WORDS: [&str; 14] = ["abstract", "async", "class", "const", "declare", "default", "enum", "export", "function", "interface", "let", "namespace", "type", "var"];
+        let mut p = p.clone();
+        let Some(t) = p["textDocument"]["uri"].as_str().and_then(|u| self.text(u)) else { return p };
+        let asked = text::offset(&t, &p["position"]);
+        let line = t[..asked].rfind('\n').map_or(0, |i| i + 1);
+        // Only from the start of a line: `type` and others are names too.
+        if !t[line..asked].split_whitespace().all(|w| WORDS.contains(&w)) && !WORDS.iter().any(|w| w.starts_with(t[line..asked].trim())) {
+            return p;
+        }
+        let (mut at, mut passed) = (line, false);
+        while at < t.len() {
+            at += t[at..].len() - t[at..].trim_start_matches([' ', '\t', '*']).len();
+            let word = text::word_at(&t, at);
+            if word.is_empty() || !t[at..].starts_with(word) {
+                return p;
+            }
+            if !WORDS.contains(&word) {
+                break;
+            }
+            (at, passed) = (at + word.len(), true);
+        }
+        if passed && asked < at {
+            p["position"] = text::position(&t, at);
+        }
+        p
+    }
+
     fn usages(&self, p: &Value) -> Answer {
         let left = untyped::canonical(self, p);
         let p = left.as_ref().unwrap_or(p);
@@ -437,13 +468,13 @@ impl Engine {
             }
             calls.retain(|c| c["fromRanges"].as_array().is_some_and(|r| !r.is_empty()));
         }
-        // `super(1)`, and `new D()` where `D` has no constructor of its own.
-        if let Some(at) = calls::constructor(self, &p["item"]) {
-            let at = json!({"textDocument": {"uri": p["item"]["uri"]}, "position": at, "context": {"includeDeclaration": false}});
-            let mut usages = self.usages(&at)?.as_array().cloned().unwrap_or_default();
-            usages.retain(|l| !all.iter().any(|(_, uri, range)| l["uri"] == *uri && l["range"]["start"] == range["start"]));
-            calls::merge(&mut found, calls::callers(self, &usages));
-        }
+        // `super(1)`, `new D()` where `D` has no constructor of its own, and calls of what `require`
+        // or `await import()` gave.
+        let at = calls::constructor(self, &p["item"]).unwrap_or_else(|| p["item"]["selectionRange"]["start"].clone());
+        let at = json!({"textDocument": {"uri": p["item"]["uri"]}, "position": at, "context": {"includeDeclaration": false}});
+        let mut usages = self.usages(&at)?.as_array().cloned().unwrap_or_default();
+        usages.retain(|l| !all.iter().any(|(_, uri, range)| l["uri"] == *uri && l["range"]["start"] == range["start"]));
+        calls::merge(&mut found, calls::callers(self, &usages));
         Ok(found)
     }
 

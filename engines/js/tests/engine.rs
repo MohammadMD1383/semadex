@@ -1469,6 +1469,36 @@ fn what_runs_a_constructor_is_found_through_require() {
 }
 
 #[test]
+fn usages_that_typescript_does_not_follow_back() {
+    let mut e = Engine::on(&[
+        ("package.json", r#"{"type": "module"}"#),
+        ("lib/a.js", "export function look(a) { return a; }\nfunction part() {}\nexport { part };\n"),
+        ("test/t.cjs", "const { look, part } = require('../lib/a.js');\nlook(2);\npart();\n"),
+        ("test/u.js", "export async function f() {\n  const { look } = await import('../lib/a.js');\n  return look(1);\n}\n"),
+        ("h.d.ts", "import './v';\ninterface Quiet { a: number }\nexport interface Loud { q: Quiet }\n"),
+        ("r.d.ts", "import { Loud } from './h';\ndeclare namespace all { export type { Loud } }\ndeclare function all(): Loud;\nexport = all;\n"),
+        ("v.ts", "import { Quiet } from './h';\nimport { Loud } from './r';\nexport const v: Quiet = { a: 1 };\nexport const l: Loud = { q: v };\n"),
+    ]);
+    let of = |e: &mut Engine, file: &str, name: &str| {
+        let r = e.at("textDocument/references", file, name, json!({"context": {"includeDeclaration": false}}));
+        e.places(&r)
+    };
+    assert_eq!(of(&mut e, "lib/a.js", "look"), ["test/t.cjs:1", "test/t.cjs:2", "test/u.js:2", "test/u.js:3"]);
+    let part = of(&mut e, "lib/a.js", "part");
+    assert!(part.contains(&"test/t.cjs:3".to_owned()), "{part:?}");
+    // From the word before the name too.
+    for at in ["Quiet {", "interface Quiet"] {
+        let quiet = of(&mut e, "h.d.ts", at);
+        assert!(quiet.contains(&"v.ts:3".to_owned()), "{quiet:?}");
+    }
+    assert!(of(&mut e, "h.d.ts", "Loud").contains(&"v.ts:4".to_owned()));
+    let r = e.at("textDocument/rename", "lib/a.js", "look", json!({"newName": "see"}));
+    let text = |f: &str| applied(&std::fs::read_to_string(e.root.join(f)).unwrap(), &r["changes"][e.uri(f)]);
+    assert!(text("test/t.cjs").starts_with("const { see: look, part } = require('../lib/a.js');\nlook(2);"), "{}", text("test/t.cjs"));
+    assert!(text("test/u.js").contains("const { see: look } = await"), "{}", text("test/u.js"));
+}
+
+#[test]
 fn commonjs_code_stays_where_files_would_load_each_other() {
     let files = [
         ("a.js", "const n = 1;\nfunction f() { return n; }\nfunction g() { return f() + n; }\nlet count = 0;\nfunction up() { count++; }\nexports.g = g;\nexports.h = function () { return exports.g(); };\nmodule.exports.k = f;\n"),

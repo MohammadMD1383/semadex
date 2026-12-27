@@ -63,15 +63,29 @@ fn declared_in_js(e: &Engine, p: &Value) -> Result<Option<(String, Vec<Value>)>,
             }
         }
     }
-    // What ECMAScript modules export, TypeScript finds by itself.
+    let ours = |u: &&str| !u.contains("/node_modules/");
     let mut asked = declared.iter().filter_map(|d| d["uri"].as_str()).filter(|u| is_js(u));
     let js = !word.is_empty() && asked.any(|u| e.text(u).is_some_and(|t| t.contains("exports") || !crate::untyped::pairs(u, &t, Some(&word)).is_empty()));
+    // What ECMAScript modules export, TypeScript finds by itself, though not all that `require` takes.
+    let module = !js && !word.is_empty() && declared.iter().filter_map(|d| d["uri"].as_str()).filter(ours).any(|u| {
+        e.text(u).is_some_and(|t| text::mentions(&t, &word).any(|at| is_exported(&t, at)))
+    });
+    if module {
+        declared.iter_mut().for_each(|d| d["module"] = json!(true));
+    }
+    let js = js || module;
     Ok(js.then_some((word, declared)))
+}
+
+/// Whether a mention is what `export function a` or `export { a }` names.
+fn is_exported(t: &str, at: usize) -> bool {
+    let line = t[..at].rfind('\n').map_or(0, |i| i + 1);
+    t[line..at].starts_with("export ") || t[..at].rfind('{').is_some_and(|i| t[..i].trim_end().ends_with("export") && !t[i..at].contains('}'))
 }
 
 /// Where `module.exports = { word }` or `{ word: word }` offers a name, and where its value starts.
 fn offered(e: &Engine, uri: &str, word: &str) -> Result<Vec<(Value, Value)>, Value> {
-    if word.is_empty() || e.text(uri).is_none_or(|t| !t.contains("exports")) {
+    if word.is_empty() || e.text(uri).is_none_or(|t| !t.contains("exports") && !t.contains("export {")) {
         return Ok(Vec::new());
     }
     with_file(e, uri, |f| {
@@ -79,6 +93,19 @@ fn offered(e: &Engine, uri: &str, word: &str) -> Result<Vec<(Value, Value)>, Val
         let places = text::mentions(text, word).filter_map(|at| {
             let n = node_at(f, &(at..at + word.len()))?;
             let p = n.parent().filter(|p| p.name() == Some(n))?;
+            if p.kind() == Kind::ExportSpecifier {
+                // `export { word }`, which `require` may ask for too.
+                let from = p.parent().and_then(|c| c.parent()).and_then(|d| d.as_export_declaration().module_specifier);
+                let at = text::range(text, at, at + word.len());
+                return (from.is_none() && p.property_name().is_none()).then(|| (at.clone(), at["start"].clone()));
+            }
+            if p.kind() == Kind::PropertyAccessExpression {
+                // `exports.word = word`.
+                let of = p.expression().is_some_and(|o| matches!(f.slice(o), "module.exports" | "exports"));
+                let to = p.parent().filter(|b| of && b.kind() == Kind::BinaryExpression)?.as_binary_expression();
+                let value = Some(to.right.get()).filter(|v| to.left == p && v.kind() == Kind::Identifier && v.text() == word)?;
+                return Some((text::range(text, at, at + word.len()), text::position(text, f.start(value))));
+            }
             let value = match p.kind() {
                 Kind::ShorthandPropertyAssignment => n,
                 Kind::PropertyAssignment => p.initializer().filter(|v| v.kind() == Kind::Identifier && v.text() == word)?,
@@ -99,9 +126,11 @@ fn missing(e: &Engine, word: &str, declared: &[Value], known: &[Value]) -> Resul
     files.extend(declared.iter().filter_map(|d| text::path_of(d["uri"].as_str()?)));
     files.sort();
     files.dedup();
+    let module = declared.iter().any(|d| d["module"] == true);
     for file in files {
         let uri = text::uri(&file);
-        let Some(source) = e.text(&uri).filter(|_| is_js(&uri)) else { continue };
+        // What `import` asks for, TypeScript finds.
+        let Some(source) = e.text(&uri).filter(|t| is_js(&uri) && (!module || t.contains("require("))) else { continue };
         for at in text::mentions(&source, word) {
             let l = json!({"uri": uri, "range": text::range(&source, at, at + word.len())});
             if known.iter().chain(declared).any(|k| same(k, &l)) {
@@ -121,7 +150,12 @@ pub fn references(e: &Engine, p: &Value) -> Answer {
         let more = missing(e, &word, &declared, &found)?;
         found.extend(more);
     }
-    let more = crate::through::missing(e, p, &found)?;
+    let mut more = crate::through::missing(e, p, &found)?;
+    for l in more.iter_mut().filter_map(Value::as_object_mut) {
+        l.remove("rename");
+    }
+    found.extend(more);
+    let more = taken_out(e, &found);
     found.extend(more);
     for l in constructed(e, p)? {
         if !found.iter().any(|k| same(k, &l)) {
@@ -129,6 +163,42 @@ pub fn references(e: &Engine, p: &Value) -> Answer {
         }
     }
     Ok(Value::Array(found))
+}
+
+/// Uses of the variables in `const { a } = require("./b")` and `const { a } = await import("./b")`,
+/// for those of the usages that are such an `a`. TypeScript follows them only to CommonJS files.
+fn taken_out(e: &Engine, found: &[Value]) -> Vec<Value> {
+    let mut files: Vec<&str> = found.iter().filter_map(|l| l["uri"].as_str()).collect();
+    files.sort();
+    files.dedup();
+    let mut out = Vec::new();
+    for uri in files.into_iter().filter(|u| e.text(u).is_some_and(|t| t.contains("require(") || t.contains("import("))) {
+        let here: Vec<&Value> = found.iter().filter(|l| l["uri"] == uri).collect();
+        let more = with_file(e, uri, |f| {
+            let mut more = Vec::new();
+            for l in &here {
+                let range = text::offset(f.text, &l["range"]["start"])..text::offset(f.text, &l["range"]["end"]);
+                let Some(b) = node_at(f, &range).and_then(|n| n.parent()).filter(|b| b.kind() == Kind::BindingElement) else { continue };
+                let Some(d) = b.parent().and_then(|p| p.parent()).filter(|d| d.kind() == Kind::VariableDeclaration) else { continue };
+                let loads = |i: P<Node>| {
+                    let i = if i.kind() == Kind::AwaitExpression { i.expression().unwrap_or(i) } else { i };
+                    i.kind() == Kind::CallExpression && i.expression().is_some_and(|c| c.kind() == Kind::ImportKeyword || c.kind() == Kind::Identifier && c.text() == "require")
+                };
+                let Some(name) = b.name().filter(|n| n.kind() == Kind::Identifier && d.initializer().is_some_and(loads)) else { continue };
+                let Some(symbol) = f.checker.get_symbol_at_location_exported(name) else { continue };
+                for u in f.checker.get_references_to_symbol_in_file(f.file, symbol) {
+                    more.push(json!({"uri": uri, "range": text::range(f.text, f.start(u), f.end(u))}));
+                }
+            }
+            more
+        });
+        for l in more.unwrap_or_default() {
+            if !here.iter().any(|k| same(k, &l)) && !out.iter().any(|k| same(k, &l)) {
+                out.push(l);
+            }
+        }
+    }
+    out
 }
 
 /// What runs the constructor at a position: `new A()` and `super()`, where files take the class
@@ -322,8 +392,9 @@ fn renamed(e: &Engine, p: &Value) -> Answer {
         let source = d["uri"].as_str().and_then(|u| e.text(u)).unwrap_or_default();
         source[..text::offset(&source, &d["range"]["start"])].ends_with("exports.")
     });
-    if exported {
-        more.extend(missing(e, &word, &declared, &now)?);
+    if exported || declared.iter().any(|d| d["module"] == true) {
+        let known: Vec<Value> = now.iter().chain(&more).cloned().collect();
+        more.extend(missing(e, &word, &declared, &known)?);
     }
     for l in more {
         let uri = l["uri"].as_str().unwrap_or("");
@@ -332,7 +403,13 @@ fn renamed(e: &Engine, p: &Value) -> Answer {
         let word = text::word_at(&source, at);
         let after = source[at + word.len()..].trim_start();
         let new = p["newName"].as_str().unwrap_or("");
-        let text = if source[..at].ends_with('.') || after.starts_with(':') {
+        let text = if let Some(how) = l["rename"].as_str() {
+            match how {
+                "both" => format!("{new} as {word}"),
+                "name" => new.to_owned(),
+                _ => continue,
+            }
+        } else if source[..at].ends_with('.') || after.starts_with(':') {
             new.to_owned()
         } else if shorthand_bindings(uri, &source).contains(&at) {
             // `const { name } = require(...)`: the variable keeps its name.

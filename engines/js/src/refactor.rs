@@ -17,7 +17,7 @@ mod loading;
 mod lower;
 mod members;
 mod modules;
-mod moving;
+pub mod moving;
 pub use moving::package;
 mod order;
 mod overloads;
