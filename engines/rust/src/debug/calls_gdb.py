@@ -71,10 +71,20 @@ class SemadexGdb:
                 if hasattr(f, "bitpos") and f.type.sizeof:
                     out[f.bitpos // 8 : f.bitpos // 8 + f.type.sizeof] = self.data(v[f])
             return bytes(out)
+        if t.sizeof > 8 and hasattr(v, "bytes"):
+            return bytes(v.bytes)
         return (int(v) % (1 << 8 * t.sizeof)).to_bytes(t.sizeof, "little")
 
     def number(self, v):
-        return float(v) if v.type.strip_typedefs().code == gdb.TYPE_CODE_FLT else int(v)
+        t = v.type.strip_typedefs()
+        if t.code == gdb.TYPE_CODE_FLT:
+            return float(v)
+        if t.sizeof > 8:
+            return int.from_bytes(self.data(v), "little", signed=(t.name or "").startswith("i"))
+        return int(v)
+
+    def is_x86(self):
+        return "x86-64" in gdb.selected_frame().architecture().name()
 
     def address(self, v):
         """Where a value is. One that a function returned gets a place that is never freed."""
@@ -122,7 +132,7 @@ class SemadexGdb:
             gives = "f%d" % (8 * returned[0][1]) if kinds == ["f"] else "u64"
         elif "f" not in kinds or set(kinds) == {"f"}:
             gives = "[f64; 2]" if "f" in kinds else "[u64; 2]"
-        elif [p[:2] for p in returned] == [(0, 8), (8, 8)]:
+        elif returned[0][:2] == (0, 8) and returned[1][0] == 8:
             # C does the same with these.
             gives = self.name(t)
         else:
@@ -213,7 +223,7 @@ class SemadexGdb:
             text = m.group(1) if m else ""
             for end in (i for i, c in enumerate(text) if c == "("):
                 full = text[:end]
-                if full in seen or not semadex_re.search(r"(^|::)%s(<|$)" % name, full):
+                if full in seen or not semadex_re.search(r"(^|::)%s(<|$)" % semadex_re.escape(name), full):
                     continue
                 found = gdb.lookup_static_symbol(full) or gdb.lookup_global_symbol(full)
                 if found is not None and found.type.code == gdb.TYPE_CODE_FUNC:
@@ -257,14 +267,28 @@ class SemadexGdb:
             return None
         all_ = list(semadex_first(p.children(), 3))
         for n, c in all_:
-            if len(all_) == 1 or n in ("value", "data", "pointer"):
+            if len(all_) == 1 or n in ("value", "data", "pointer") or n == "lock" and "Guard<" in self.name(t):
                 return c if isinstance(c, gdb.Value) else None
         return None
 
+    def word(self, address):
+        return int.from_bytes(bytes(gdb.selected_inferior().read_memory(address, 8)), "little")
+
+    def captured(self, v):
+        return [(f.name or "", f.type) for f in v.type.strip_typedefs().fields()]
+
     def field(self, v, name):
+        # An entry of a map or set.
+        way = semadex_re.match(r"semadex_(key|value)(\d+)$", name)
         for _ in range(16):
             if v is None:
                 return None
+            p = gdb.default_visualizer(v) if way else None
+            if p is not None and hasattr(p, "children") and semadex_re.search(r"(Map|Set)(<|$)", self.name(v.type)):
+                i = int(way.group(2))
+                if getattr(p, "display_hint", lambda: None)() == "map":
+                    i = 2 * i + (way.group(1) == "value")
+                return next((c for _, c in semadex_first(p.children(), i, i + 1)), None)
             t = v.type.strip_typedefs()
             if t.code in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION):
                 names = [f.name for f in t.fields()]
@@ -330,6 +354,10 @@ class SemadexGdb:
         name = self.name(v.type)
         if name == "alloc::string::String":
             return self.slice(v["vec"])[:2] + ("str",)
+        if name in ("std::path::PathBuf", "std::ffi::os_str::OsString"):
+            while self.name(v.type) != "alloc::vec::Vec<u8, alloc::alloc::Global>":
+                v = v[v.type.fields()[0]]
+            return self.slice(v)[:2] + (name.replace("Buf", "").replace("OsString", "OsStr"),)
         m = semadex_re.match(r"alloc::vec::Vec<(.*), alloc::alloc::Global>$", name)
         if not m:
             return None

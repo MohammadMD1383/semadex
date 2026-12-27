@@ -58,6 +58,31 @@ def semadex_dyn(value):
 gdb.pretty_printers.append(semadex_dyn)
 
 
+class SemadexPath:
+    """`&Path` and `&OsStr`, which are bytes with a length as `&str` is."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def to_string(self):
+        start = self.value["data_ptr"].cast(gdb.lookup_type("u8").pointer())
+        return start.lazy_string(encoding="utf-8", length=int(self.value["length"]))
+
+    def display_hint(self):
+        return "string"
+
+
+def semadex_path(value):
+    import re
+
+    t = value.type.strip_typedefs()
+    if t.code == gdb.TYPE_CODE_STRUCT and re.match(r"&(mut )?(std::path::Path|std::ffi::os_str::OsStr|camino::Utf8Path)$", t.name or ""):
+        return SemadexPath(value)
+
+
+gdb.pretty_printers.append(semadex_path)
+
+
 def semadex_counted(c):
     init = c.__init__
 

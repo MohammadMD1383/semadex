@@ -384,6 +384,9 @@ WRAPPERS = {
     "Ref": ("value",),
     "RefMut": ("value",),
     "Wrapping": ("__0",),
+    "MutexGuard": ("lock",),
+    "RwLockWriteGuard": ("lock",),
+    "RwLockReadGuard": ("data",),
     "Pin": ("__pointer", "pointer"),
 }
 SILENT = ("UnsafeCell", "MaybeDangling", "ManuallyDrop")
@@ -459,6 +462,12 @@ def render(v, deep=None):
     found = variant(v)
     if found is not None:
         name, v = found
+    elif k.startswith("serde_json::map::Map<") and child(v, "map").IsValid():
+        return render(child(v, "map"), deep)
+    elif k == "serde_json::number::Number" and child(v, "n").IsValid():
+        shown = render(child(v, "n"), 1)
+        plain = re.match(r"(?:PosInt|NegInt|Float)\((.*)\)$", shown)
+        return plain.group(1) if plain else shown.strip('"')
     elif LIBRARY.match(k):
         if name in ("Box", "Rc", "Arc"):
             if fat_of(v) is not None:
@@ -477,6 +486,8 @@ def render(v, deep=None):
                 inner = (pointer_in(inner) or inner).Dereference()
             if inner is not None:
                 shown = render(inner, deep)
+                if name.endswith("Guard"):
+                    shown = re.sub(r"^&?(?:(?:Mutex|RwLock)\((.*)\)|(.*))$", lambda m: m.group(1) or m.group(2), shown, flags=re.S)
                 return shown if name in SILENT else "%s(%s)" % (name, shown)
     all_ = fields(v)
     if not all_:
@@ -552,6 +563,8 @@ def through(v):
     name = bare(k)
     if name in ("Box", "Rc", "Arc"):
         return shared(v, name)
+    if name in ("NonNull", "Unique"):
+        return pointer_in(v)
     if name in ("Ref", "RefMut"):
         return (pointer_in(child(v, "value")) or v).Dereference()
     for n in WRAPPERS.get(name, ()):
@@ -597,6 +610,12 @@ def step(v, field, call, index):
                     return None
                 return items.get(index)
         else:
+            way = re.match(r"semadex_(key|value)(\d+)$", field)
+            items = items_of(v, k) if way else None
+            if items is not None:
+                i = int(way.group(2))
+                found = items.first(i + 1)[i] if i < items.count else None
+                return found[way.group(1) == "value"] if items.pairs and found else found
             for n in (field, "__" + field):
                 c = child(v, n)
                 if c.IsValid():

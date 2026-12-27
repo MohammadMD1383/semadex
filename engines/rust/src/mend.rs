@@ -146,6 +146,8 @@ impl Extracted<'_> {
             | "E0531"
             | "E0532"
             | "E0405"
+            | "E0404"
+            | "E0573"
             | "E0170"
             | "bindings_with_variant_name"
                 if inside =>
@@ -165,6 +167,9 @@ impl Extracted<'_> {
                     .find(|w| w.strip_suffix(quoted).is_some_and(|b| b.ends_with("::") && b.len() > 2 && !b.starts_with(':')));
                 if let Some(path) = path.filter(|_| code != "E0425" && now[at..].starts_with(quoted) && !now[..at].ends_with("::")) {
                     return Some(vec![(at..at + quoted.len(), path.to_owned())]);
+                }
+                if let Some(path) = outer_path(now, quoted, p).filter(|_| made.signature.contains(&at) && !now[..at].ends_with("::")) {
+                    return Some(vec![(at..at + quoted.len(), path)]);
                 }
                 let variable = code == "E0425" && said.starts_with("cannot find value");
                 let Some(kind) = variable.then(|| self.kind_of(quoted, now, &call)).flatten() else {
@@ -323,6 +328,30 @@ impl Extracted<'_> {
         before.reverse();
         after.chain(before.into_iter().take(4)).find_map(|i| (self.kind)(i)).filter(|k| !k.contains(['{', '_']) && !k.contains("impl "))
     }
+}
+
+/// How the file can write a trait or type that the new signature names without anything that imports it.
+fn outer_path(now: &str, name: &str, p: &Problem) -> Option<String> {
+    let known: Vec<&str> = p
+        .fixes
+        .iter()
+        .flat_map(|f| &f.edits)
+        .filter_map(|e| e.2.trim().strip_prefix("use ")?.strip_suffix(';'))
+        .filter(|path| path.rsplit("::").next() == Some(name))
+        .collect();
+    let mut outer = Vec::new();
+    for i in syn::parse_file(now).ok()?.items {
+        if let syn::Item::Use(u) = i {
+            imported(&u.tree, "", &mut outer);
+        }
+    }
+    let renamed = outer.into_iter().find(|l| {
+        let line = l.import.as_deref().unwrap_or("").trim_start_matches("use ");
+        line.split_once(" as ").is_some_and(|(path, _)| known.contains(&path))
+    });
+    // With several, the compiler decides whether the first is the one that was meant.
+    let first = || known.iter().find(|k| k.starts_with("std::")).or(known.first()).map(|k| (*k).to_owned());
+    renamed.map(|l| l.name).filter(|n| n != "_").or_else(first)
 }
 
 /// The type in what a hover says of a variable.

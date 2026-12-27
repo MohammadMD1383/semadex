@@ -96,6 +96,11 @@ fn some(v: Val) -> Val {
     K::Made(None, "Some".into(), vec![("0".into(), v)]).into()
 }
 
+/// The `Null` of JSON.
+fn null() -> Val {
+    K::Made(Some("Value".into()), "Null".into(), Vec::new()).into()
+}
+
 fn none() -> Val {
     K::Made(None, "None".into(), Vec::new()).into()
 }
@@ -126,7 +131,29 @@ struct Reader<'a> {
 }
 
 /// They hold something and say nothing themselves.
-const AROUND: [&str; 9] = ["Box", "Rc", "Arc", "Cell", "RefCell", "Mutex", "RwLock", "Ref", "RefMut"];
+const OF_JSON: [&str; 19] = [
+    "get",
+    "pointer",
+    "is_null",
+    "is_array",
+    "is_object",
+    "is_string",
+    "is_number",
+    "is_boolean",
+    "is_i64",
+    "is_u64",
+    "is_f64",
+    "as_null",
+    "as_array",
+    "as_object",
+    "as_str",
+    "as_i64",
+    "as_u64",
+    "as_f64",
+    "as_bool",
+];
+const AROUND: [&str; 12] =
+    ["Box", "Rc", "Arc", "Cell", "RefCell", "Mutex", "RwLock", "Ref", "RefMut", "MutexGuard", "RwLockReadGuard", "RwLockWriteGuard"];
 
 impl Reader<'_> {
     fn read(text: &str) -> Option<Val> {
@@ -295,6 +322,12 @@ fn settle(v: &mut Val, path: Option<&str>) {
                 settle(v, below(if held { format!("{path}.unwrap()") } else { format!("{path}.{n}") }).as_deref());
             }
         }
+        // No Rust, but ways that lead there in both debuggers.
+        K::Map(m) => m.iter_mut().enumerate().for_each(|(i, (k, v))| {
+            settle(k, below(format!("{path}.semadex_key{i}")).as_deref());
+            settle(v, below(format!("{path}.semadex_value{i}")).as_deref());
+        }),
+        K::Set(l) => l.iter_mut().enumerate().for_each(|(i, v)| settle(v, below(format!("{path}.semadex_key{i}")).as_deref())),
         _ => {}
     }
 }
@@ -303,13 +336,10 @@ fn settle(v: &mut Val, path: Option<&str>) {
 pub fn evaluate(code: &str, program: &dyn Program) -> Result<Value, String> {
     let Ok(e) = syn::parse_str::<syn::Expr>(code) else { return program.ask(code) };
     // Those change something, which is the debugger's to do.
-    if matches!(e, syn::Expr::Assign(_))
-        || matches!(&e, syn::Expr::Binary(b) if b.op.to_token_text().ends_with('=') && !b.op.to_token_text().starts_with(['=', '!', '<', '>']))
-        || matches!(&e, syn::Expr::Binary(b) if matches!(b.op.to_token_text().as_str(), "<<=" | ">>="))
-    {
+    if matches!(&e, syn::Expr::Assign(_)) || matches!(&e, syn::Expr::Binary(b) if is_assigning(&b.op)) {
         return program.ask(code);
     }
-    let run = Run { program, code, names: RefCell::new(Vec::new()) };
+    let run = Run { program, code, names: RefCell::new(Vec::new()), copied: Default::default() };
     let v = run.eval(&e)?;
     if let K::Raw(v) = v.k {
         return Ok(v);
@@ -327,6 +357,11 @@ pub fn evaluate(code: &str, program: &dyn Program) -> Result<Value, String> {
     Ok(json!({"value": text, "type": kind, "variablesReference": 0}))
 }
 
+fn is_assigning(op: &syn::BinOp) -> bool {
+    let op = op.to_token_text();
+    op.len() > 1 && op.ends_with('=') && !matches!(op.as_str(), "==" | "!=" | "<=" | ">=")
+}
+
 trait TokenText {
     fn to_token_text(&self) -> String;
 }
@@ -342,6 +377,8 @@ struct Run<'a> {
     code: &'a str,
     /// Of closures and patterns.
     names: RefCell<Vec<(String, Val)>>,
+    /// How many of them a closure only has a copy of.
+    copied: std::cell::Cell<usize>,
 }
 
 impl Run<'_> {
@@ -380,6 +417,13 @@ impl Run<'_> {
                     _ => {}
                 }
                 settle(&mut read, v.path.as_deref());
+                // Both variants of a `Cow` are used as what they hold.
+                if kind.starts_with("alloc::borrow::Cow<")
+                    && let K::Made(_, _, fields) = &mut read.k
+                    && fields.len() == 1
+                {
+                    return Ok(fields.remove(0).1);
+                }
                 Ok(read)
             }
             K::Cut => {
@@ -484,6 +528,8 @@ impl Run<'_> {
         match &v.k {
             K::Int(n, _) => Ok(n.to_string()),
             K::Str(_) | K::Char(_) | K::Bool(_) | K::Float(_) => self.shown(v),
+            K::Made(_, n, f) if n == "None" && f.is_empty() => Ok(n.clone()),
+            K::Made(_, n, f) if n == "Some" && f.len() == 1 => Ok(format!("Some({})", self.written(&f[0].1)?)),
             K::Closure(..) | K::Function(_) => Err("a closure can't be given to a function of the program".into()),
             _ => Err(format!("`{}` is not in the program, so it can't be given to its functions", self.brief(v)?)),
         }
@@ -570,6 +616,19 @@ impl Run<'_> {
                 }
                 Err("no arm of the `match` fits".into())
             }
+            syn::Expr::Assign(a) => self.assign(&a.left, self.eval(&a.right)?),
+            syn::Expr::ForLoop(f) => {
+                for v in self.entries(self.eval(&f.expr)?)? {
+                    self.scoped(|| {
+                        self.binds(&f.pat, v)?;
+                        self.block(&f.body)
+                    })?;
+                }
+                Ok(K::Tuple(Vec::new()).into())
+            }
+            syn::Expr::While(_) | syn::Expr::Loop(_) | syn::Expr::Break(_) | syn::Expr::Continue(_) | syn::Expr::Return(_) => {
+                Err(format!("`{}` can't be worked out here; `for` can", self.source(e).split([' ', '{']).next().unwrap_or("")))
+            }
             syn::Expr::Block(b) => self.scoped(|| self.block(&b.block)),
             syn::Expr::Macro(m) => self.macro_(&m.mac),
             _ => self.ask(&self.source(e)),
@@ -589,6 +648,10 @@ impl Run<'_> {
         for s in &b.stmts {
             last = match s {
                 syn::Stmt::Expr(e, None) => self.eval(e)?,
+                syn::Stmt::Expr(e, Some(_)) => {
+                    self.eval(e)?;
+                    K::Tuple(Vec::new()).into()
+                }
                 syn::Stmt::Local(l) if l.init.as_ref().is_some_and(|i| i.diverge.is_none()) => {
                     let v = self.eval(&l.init.as_ref().expect("looked at").expr)?;
                     self.binds(&l.pat, v)?;
@@ -628,6 +691,17 @@ impl Run<'_> {
         if kind.is_some() && int_type(kind.as_deref().unwrap_or("")).is_some() && matches!(name.as_str(), "MAX" | "MIN") {
             let (k, from, to) = INTS.iter().find(|(k, ..)| Some(*k) == kind.as_deref()).expect("looked at");
             return Ok(K::Int(if name == "MAX" { *to } else { *from }, k).into());
+        }
+        match (kind.as_deref(), name.as_str()) {
+            (Some("f64"), "MAX") => return Ok(K::Float(f64::MAX).into()),
+            (Some("f64"), "MIN") => return Ok(K::Float(f64::MIN).into()),
+            (Some("f64"), "EPSILON") => return Ok(K::Float(f64::EPSILON).into()),
+            (Some("f32"), "MAX") => return Ok(K::Float(f32::MAX.into()).into()),
+            (Some("f32"), "MIN") => return Ok(K::Float(f32::MIN.into()).into()),
+            (Some("f32"), "EPSILON") => return Ok(K::Float(f32::EPSILON.into()).into()),
+            (Some("f32" | "f64"), "INFINITY") => return Ok(K::Float(f64::INFINITY).into()),
+            (Some("f32" | "f64"), "NAN") => return Ok(K::Float(f64::NAN).into()),
+            _ => {}
         }
         let is_variant = kind.as_ref().is_some_and(|k| k.starts_with(char::is_uppercase)) && name.starts_with(char::is_uppercase);
         // `MAX_SIZE` is a constant.
@@ -684,7 +758,22 @@ impl Run<'_> {
                 return Ok(v);
             }
         }
-        let v = self.open(v)?;
+        let v = match self.json(&v) {
+            Some(j) => {
+                let key = at.k;
+                return Ok(match (j.k, key) {
+                    (K::Map(m), k @ K::Str(_)) => self.found(m, &k.into())?.unwrap_or_else(null),
+                    (K::List(l), K::Int(n, _)) => usize::try_from(n).ok().and_then(|n| l.into_iter().nth(n)).unwrap_or_else(null),
+                    _ => null(),
+                });
+            }
+            None => self.open(v)?,
+        };
+        // One that only wraps a list or a map mostly gives the entries of that.
+        let v = match v.k {
+            K::Made(_, _, mut fields) if fields.len() == 1 && !fields[0].0.starts_with('_') => self.open(fields.remove(0).1)?,
+            _ => v,
+        };
         match (v.k, at.k) {
             (K::List(l), K::Int(n, _)) => {
                 let len = l.len();
@@ -705,6 +794,81 @@ impl Run<'_> {
         }
     }
 
+    /// What a `serde_json::Value` holds.
+    fn json(&self, v: &Val) -> Option<Val> {
+        let is = |v: &Val| match &v.k {
+            K::Raw(raw) => raw["type"].as_str().is_some_and(|t| t.ends_with("serde_json::value::Value")),
+            K::Made(kind, ..) => kind.as_deref().is_none_or(|k| k == "Value"),
+            _ => false,
+        };
+        let read = self.open(v.clone()).ok()?;
+        let K::Made(_, name, fields) = &read.k else { return None };
+        let held = match (name.as_str(), &fields[..]) {
+            ("Null", []) => K::Tuple(Vec::new()).into(),
+            ("Array" | "Object" | "String" | "Number" | "Bool", [(_, v)]) => v.clone(),
+            _ => return None,
+        };
+        // Other types can have such variants; the debugger knows which one it is.
+        let whole = if let (K::Made(..), Some(p)) = (&v.k, &v.path) { self.ask(p).ok() } else { None };
+        if !is(whole.as_ref().unwrap_or(v)) {
+            return None;
+        }
+        self.open(held).ok().filter(|v| !matches!(v.k, K::Made(..) | K::Raw(_)))
+    }
+
+    /// The methods of a `serde_json::Value`.
+    fn of_json(&self, v: &Val, name: &str, args: &[Val]) -> Result<Option<Val>, String> {
+        let Some(j) = self.json(v) else { return Ok(None) };
+        let whole = |low: i128, high: i128| matches!(j.k, K::Int(n, _) if (low..=high).contains(&n));
+        let (i64s, u64s) = (whole(i64::MIN.into(), i64::MAX.into()), whole(0, u64::MAX.into()));
+        let when = |is: bool| if is { some(j.clone()) } else { none() };
+        Ok(Some(match name {
+            "is_null" => truth(matches!(&j.k, K::Tuple(t) if t.is_empty())),
+            "is_array" => truth(matches!(j.k, K::List(_))),
+            "is_object" => truth(matches!(j.k, K::Map(_))),
+            "is_string" => truth(matches!(j.k, K::Str(_))),
+            "is_number" => truth(matches!(j.k, K::Int(..) | K::Float(_))),
+            "is_boolean" => truth(matches!(j.k, K::Bool(_))),
+            "is_i64" => truth(i64s),
+            "is_u64" => truth(u64s),
+            "is_f64" => truth(matches!(j.k, K::Float(_))),
+            "as_null" => when(matches!(&j.k, K::Tuple(t) if t.is_empty())),
+            "as_array" => when(matches!(j.k, K::List(_))),
+            "as_object" => when(matches!(j.k, K::Map(_))),
+            "as_str" => when(matches!(j.k, K::Str(_))),
+            "as_bool" => when(matches!(j.k, K::Bool(_))),
+            "as_i64" => when(i64s),
+            "as_u64" => when(u64s),
+            "as_f64" => match j.k {
+                K::Int(n, _) => some(K::Float(n as f64).into()),
+                K::Float(_) => some(j),
+                _ => none(),
+            },
+            "get" => {
+                let key = self.open(args.first().cloned().ok_or("`get` wants a key or a number")?)?;
+                match (j.k, &key.k) {
+                    (K::Map(m), K::Str(_)) => self.found(m, &key)?.map_or_else(none, some),
+                    (K::List(l), K::Int(n, _)) => usize::try_from(*n).ok().and_then(|n| l.into_iter().nth(n)).map_or_else(none, some),
+                    _ => none(),
+                }
+            }
+            _ => {
+                let K::Str(path) = self.open(args.first().cloned().ok_or("`pointer` wants a path")?)?.k else { return Ok(None) };
+                let mut at = v.clone();
+                for step in path.split('/').skip(1).map(|s| s.replace("~1", "/").replace("~0", "~")) {
+                    let next = match self.json(&at).map(|j| j.k) {
+                        Some(K::Map(m)) => self.found(m, &string(&step))?,
+                        Some(K::List(l)) => step.parse().ok().and_then(|n: usize| l.into_iter().nth(n)),
+                        _ => None,
+                    };
+                    let Some(next) = next else { return Ok(Some(none())) };
+                    at = next;
+                }
+                some(at)
+            }
+        }))
+    }
+
     fn found(&self, m: Vec<(Val, Val)>, key: &Val) -> Result<Option<Val>, String> {
         let mut cut = false;
         for (k, v) in m {
@@ -721,7 +885,10 @@ impl Run<'_> {
         if let syn::UnOp::Deref(_) = u.op {
             let v = self.eval(&u.expr)?;
             return Ok(match (&v.path, &v.k) {
-                (Some(p), K::Raw(_)) => self.ask(&format!("*{p}")).unwrap_or(v),
+                (Some(p), K::Raw(raw)) => {
+                    let guard = raw["type"].as_str().is_some_and(|t| t.starts_with("std::") && t.contains("Guard<"));
+                    if guard { self.open(v)? } else { self.ask(&format!("*{p}")).unwrap_or(v) }
+                }
                 _ => Val { lent: false, ..v },
             });
         }
@@ -737,6 +904,20 @@ impl Run<'_> {
         }
     }
 
+    /// Gives one of our own names another value.
+    fn assign(&self, to: &syn::Expr, v: Val) -> Res {
+        let name = if let syn::Expr::Path(p) = to { p.path.get_ident().map(ToString::to_string) } else { None };
+        let mut names = self.names.borrow_mut();
+        let Some(i) = name.and_then(|n| names.iter().rposition(|(m, _)| *m == n)) else {
+            return Err("only names declared in the expression can be changed inside of it".into());
+        };
+        if i < self.copied.get() {
+            return Err("a closure can't change what is outside of it here".into());
+        }
+        names[i].1 = v;
+        Ok(K::Tuple(Vec::new()).into())
+    }
+
     fn binary(&self, b: &syn::ExprBinary) -> Res {
         use syn::BinOp::*;
         match b.op {
@@ -745,6 +926,10 @@ impl Run<'_> {
             _ => {}
         }
         let (l, r) = (self.eval(&b.left)?, self.eval(&b.right)?);
+        if is_assigning(&b.op) {
+            let op = b.op.to_token_text();
+            return self.assign(&b.left, self.calculate(op.trim_end_matches('='), l, r)?);
+        }
         match b.op {
             Eq(_) => return self.same(&l, &r).map(truth),
             Ne(_) => return self.same(&l, &r).map(|s| truth(!s)),
@@ -759,16 +944,19 @@ impl Run<'_> {
             }
             _ => {}
         }
+        self.calculate(&b.op.to_token_text(), l, r)
+    }
+
+    fn calculate(&self, op: &str, l: Val, r: Val) -> Res {
         let (l, r) = (self.open(l)?, self.open(r)?);
-        let op = b.op.to_token_text();
         match (l.k, r.k) {
             (K::Int(a, t), K::Int(b, u)) => {
-                let shift = matches!(op.as_str(), "<<" | ">>");
+                let shift = matches!(op, "<<" | ">>");
                 if !shift && !t.is_empty() && !u.is_empty() && t != u {
                     return Err(format!("`{t}` and `{u}` don't mix; one needs `as`"));
                 }
                 let t = if t.is_empty() && !shift { u } else { t };
-                let n = calculated(&op, a, b).ok_or_else(|| {
+                let n = calculated(op, a, b).ok_or_else(|| {
                     if b == 0 { "division by zero".to_owned() } else { format!("`{a} {op} {b}` goes beyond the largest number") }
                 })?;
                 let n = if op == "<<" { wrapped(n, t) } else { n };
@@ -777,7 +965,7 @@ impl Run<'_> {
                 }
                 Ok(K::Int(n, t).into())
             }
-            (K::Bool(a), K::Bool(b)) => match op.as_str() {
+            (K::Bool(a), K::Bool(b)) => match op {
                 "&" => Ok(truth(a & b)),
                 "|" => Ok(truth(a | b)),
                 "^" => Ok(truth(a ^ b)),
@@ -788,7 +976,7 @@ impl Run<'_> {
                 let (Some(x), Some(y)) = (float(&a), float(&b)) else {
                     return Err(format!("`{}` {op} `{}` can't be worked out here", self.brief(&a.into())?, self.shown(&b.into())?));
                 };
-                Ok(K::Float(match op.as_str() {
+                Ok(K::Float(match op {
                     "+" => x + y,
                     "-" => x - y,
                     "*" => x * y,
@@ -813,7 +1001,14 @@ impl Run<'_> {
                 }
             }
         }
-        let (a, b) = (self.open(a.clone())?, self.open(b.clone())?);
+        let plain = |k: &K| matches!(k, K::Int(..) | K::Float(_) | K::Str(_) | K::Bool(_));
+        let (mut a, mut b) = (self.open(a.clone())?, self.open(b.clone())?);
+        // `v["name"] == "x"` holds for JSON.
+        if plain(&a.k) && matches!(b.k, K::Made(..)) {
+            b = self.json(&b).filter(|j| plain(&j.k)).unwrap_or(b);
+        } else if plain(&b.k) && matches!(a.k, K::Made(..)) {
+            a = self.json(&a).filter(|j| plain(&j.k)).unwrap_or(a);
+        }
         let each = |a: &[Val], b: &[Val]| -> Result<bool, String> {
             for (a, b) in a.iter().zip(b) {
                 if !self.same(a, b)? {
@@ -1094,6 +1289,13 @@ impl Run<'_> {
                 let kind = if matches!(name.as_str(), "Some" | "Ok" | "Err") { None } else { kind };
                 return Ok(K::Made(kind, name, fields).into());
             }
+            if name == "new" && c.args.is_empty() {
+                match kind.as_deref() {
+                    Some("String") => return Ok(string("")),
+                    Some("Vec" | "VecDeque") => return Ok(list(Vec::new())),
+                    _ => {}
+                }
+            }
             if name == "from" && kind.as_deref() == Some("String") && c.args.len() == 1 {
                 let v = self.eval(&c.args[0])?;
                 return self.open(v);
@@ -1112,7 +1314,9 @@ impl Run<'_> {
             }
             let v = self.eval(a)?;
             let v = if v.path.is_some() { v } else { self.open(v)? };
-            Ok(format!("{}{}", if matches!(a, syn::Expr::Reference(_)) { "&" } else { "" }, self.written(&v)?))
+            // Of what is in the program the reference was taken already.
+            let bare = matches!(a, syn::Expr::Reference(_)) && !v.path.as_deref().is_some_and(|p| p.starts_with('&'));
+            Ok(format!("{}{}", if bare { "&" } else { "" }, self.written(&v)?))
         };
         Ok(args.iter().map(one).collect::<Result<Vec<String>, String>>()?.join(", "))
     }
@@ -1121,6 +1325,7 @@ impl Run<'_> {
         match &f.k {
             K::Closure(c, around) => {
                 let before = self.names.replace(around.clone());
+                let copied = self.copied.replace(around.len());
                 let r = (|| {
                     for (p, v) in c.inputs.iter().zip(args) {
                         self.binds(p, v)?;
@@ -1128,6 +1333,7 @@ impl Run<'_> {
                     self.eval(&c.body)
                 })();
                 self.names.replace(before);
+                self.copied.set(copied);
                 r
             }
             K::Function(path) => {
@@ -1150,6 +1356,11 @@ impl Run<'_> {
                     return Ok(v);
                 }
                 self.ask(&format!("{path}({})", all.join(", ")))
+            }
+            // One of the program's own.
+            K::Raw(_) if f.path.is_some() => {
+                let all = args.iter().map(|v| self.written(v)).collect::<Result<Vec<_>, _>>()?;
+                self.ask(&format!("{}({})", f.path.as_deref().unwrap_or(""), all.join(", ")))
             }
             _ => Err("this is no closure".into()),
         }
@@ -1189,6 +1400,12 @@ impl Run<'_> {
             }
             Ok(args)
         };
+        if own
+            && OF_JSON.contains(&name.as_str())
+            && let Some(v) = self.of_json(&v, &name, &given()?)?
+        {
+            return Ok(v);
+        }
         if !own {
             let args = given()?;
             // `parse::<u8>()`.
@@ -1226,15 +1443,32 @@ impl Run<'_> {
         if r.is_err() && passes {
             return Ok(v);
         }
+        // Where an iterator of the library stands can't be looked into, so what it goes over is taken.
+        let hidden = |v: &Val| {
+            let K::Raw(raw) = &v.k else { return false };
+            let kind = raw["type"].as_str().unwrap_or("");
+            let name = super::value::bare(kind);
+            ["alloc::", "core::", "std::", "hashbrown::"].iter().any(|p| kind.starts_with(p))
+                && (name.contains("Iter") || matches!(name, "Values" | "Keys" | "Range" | "Drain" | "Map" | "Filter" | "Rev"))
+        };
         // Something around one value, such as `CachePadded`, which the program reaches through by `Deref`.
-        if r.is_err()
+        if r.as_ref().map_or(true, hidden)
             && own
-            && let K::Made(_, _, mut fields) = self.open(v)?.k
+            && let Ok(Val { k: K::Made(_, _, mut fields), .. }) = self.open(v)
             && fields.len() == 1
             && let Ok(inner) = self.open(fields.remove(0).1)
-            && let Ok(Some(v)) = given().and_then(|args| self.library(inner, &name, args))
+            && let Ok(args) = given()
         {
-            return Ok(v);
+            let of_path = |p: &str| of_path(p, &name, args.first().and_then(|a| self.open(a.clone()).ok()));
+            if let K::Str(p) = &inner.k
+                && kind.ends_with("PathBuf")
+                && let Some(v) = of_path(p)
+            {
+                return Ok(v);
+            }
+            if let Ok(Some(v)) = self.library(inner, &name, args) {
+                return Ok(v);
+            }
         }
         r
     }
@@ -1279,7 +1513,25 @@ impl Run<'_> {
         if same_everywhere || holds && matches!(v.k, K::Int(..) | K::Bool(_) | K::Float(_) | K::Char(_)) {
             return Ok(Some(v));
         }
+        if matches!(name, "cmp" | "partial_cmp" | "total_cmp") {
+            let o = self.order(&v, &one()?)?.ok_or("these can't be put in order")?;
+            let o: Val = K::Made(Some("Ordering".into()), format!("{o:?}"), Vec::new()).into();
+            return Ok(Some(if name == "partial_cmp" { some(o) } else { o }));
+        }
         match &v.k {
+            K::Made(_, n, _) if matches!(n.as_str(), "Less" | "Equal" | "Greater") => Ok(match name {
+                "reverse" => {
+                    let other = match n.as_str() {
+                        "Less" => "Greater",
+                        "Greater" => "Less",
+                        _ => "Equal",
+                    };
+                    Some(K::Made(Some("Ordering".into()), other.into(), Vec::new()).into())
+                }
+                "then" => Some(if n == "Equal" { one()? } else { v }),
+                "then_with" => Some(if n == "Equal" { self.apply(&one()?, Vec::new())? } else { v }),
+                _ => None,
+            }),
             K::Str(s) => self.of_string(s, name, &args),
             K::Made(_, n, f) if matches!(n.as_str(), "Some" | "None" | "Ok" | "Err") => {
                 let inner = f.first().map(|(_, v)| v.clone());
@@ -1289,6 +1541,9 @@ impl Run<'_> {
             K::Int(n, t) => of_int(*n, t, name, || self.number(one()?)),
             K::Float(f) => Ok(match name {
                 "abs" => Some(K::Float(f.abs())),
+                "trunc" => Some(K::Float(f.trunc())),
+                "fract" => Some(K::Float(f.fract())),
+                "signum" => Some(K::Float(f.signum())),
                 "sqrt" => Some(K::Float(f.sqrt())),
                 "floor" => Some(K::Float(f.floor())),
                 "ceil" => Some(K::Float(f.ceil())),
@@ -1318,6 +1573,10 @@ impl Run<'_> {
                 "is_lowercase" => Some(truth(c.is_lowercase())),
                 "is_control" => Some(truth(c.is_control())),
                 "is_ascii" => Some(truth(c.is_ascii())),
+                "is_ascii_lowercase" => Some(truth(c.is_ascii_lowercase())),
+                "is_ascii_uppercase" => Some(truth(c.is_ascii_uppercase())),
+                "is_ascii_hexdigit" => Some(truth(c.is_ascii_hexdigit())),
+                "is_ascii_alphanumeric" => Some(truth(c.is_ascii_alphanumeric())),
                 "is_ascii_digit" => Some(truth(c.is_ascii_digit())),
                 "is_ascii_alphabetic" => Some(truth(c.is_ascii_alphabetic())),
                 "is_ascii_punctuation" => Some(truth(c.is_ascii_punctuation())),
@@ -1335,6 +1594,17 @@ impl Run<'_> {
                 }
                 "values" | "into_values" | "values_mut" => {
                     Some(list(self.entries(v.clone())?.into_iter().map(|v| self.part(v, "1")).collect::<Result<_, _>>()?))
+                }
+                "range" => {
+                    let K::Range(a, b) = self.open(one()?)?.k else { return Ok(None) };
+                    let mut out = Vec::new();
+                    for v in self.entries(v.clone())? {
+                        let n = self.number(self.part(v.clone(), "0")?)?;
+                        if a.is_none_or(|a| a <= n) && b.is_none_or(|b| n < b) {
+                            out.push(v);
+                        }
+                    }
+                    Some(list(out))
                 }
                 "first_key_value" => Some(option(self.entries(v.clone())?.into_iter().next())),
                 "last_key_value" => Some(option(self.entries(v.clone())?.into_iter().last())),
@@ -1362,6 +1632,16 @@ impl Run<'_> {
             Ok(match &p.k {
                 K::Str(t) => s.match_indices(t.as_str()).map(|(i, m)| (i, i + m.len())).collect(),
                 K::Char(c) => s.match_indices(*c).map(|(i, m)| (i, i + m.len())).collect(),
+                K::List(_) => {
+                    let letters = self.entries(p)?;
+                    let mut out = Vec::new();
+                    for (i, c) in s.char_indices() {
+                        if self.has(&letters, &K::Char(c).into())? {
+                            out.push((i, i + c.len_utf8()));
+                        }
+                    }
+                    out
+                }
                 K::Closure(..) | K::Function(_) => {
                     let mut out = Vec::new();
                     for (i, c) in s.char_indices() {
@@ -1402,6 +1682,33 @@ impl Run<'_> {
             "strip_suffix" => Some(option(parts(s)?.last().filter(|p| p.1 == s.len()).map(|p| string(&s[..p.0])))),
             "split_once" => Some(option(parts(s)?.first().map(|p| K::Tuple(vec![string(&s[..p.0]), string(&s[p.1..])]).into()))),
             "rsplit_once" => Some(option(parts(s)?.last().map(|p| K::Tuple(vec![string(&s[..p.0]), string(&s[p.1..])]).into()))),
+            "is_char_boundary" => Some(truth(usize::try_from(self.number(one()?)?).is_ok_and(|n| s.is_char_boundary(n)))),
+            "trim_start_matches" | "trim_end_matches" | "trim_matches" => {
+                let all = parts(s)?;
+                let (mut from, mut to) = (0, s.len());
+                if name != "trim_end_matches" {
+                    all.iter().for_each(|p| from = if p.0 == from { p.1 } else { from });
+                }
+                if name != "trim_start_matches" {
+                    all.iter().rev().for_each(|p| to = if p.1 == to && p.0 >= from { p.0 } else { to });
+                }
+                Some(string(&s[from..to]))
+            }
+            "splitn" => {
+                let most = usize::try_from(self.number(one()?)?).unwrap_or(0);
+                let by = args.get(1).ok_or("`splitn` wants a number and a text")?;
+                let Some(Val { k: K::List(all), .. }) = self.of_string(s, "split", std::slice::from_ref(by))? else { return Ok(None) };
+                let Some(Val { k: K::List(between), .. }) = self.of_string(s, "matches", std::slice::from_ref(by))? else {
+                    return Ok(None);
+                };
+                let size = |v: Option<&Val>| if let Some(Val { k: K::Str(s), .. }) = v { s.len() } else { 0 };
+                let (mut out, mut from) = (Vec::new(), 0);
+                for (i, v) in all.iter().enumerate().take(most) {
+                    out.push(if i + 1 == most { string(&s[from..]) } else { v.clone() });
+                    from += size(Some(v)) + size(between.get(i));
+                }
+                Some(list(out))
+            }
             "split" => {
                 let (mut out, mut from) = (Vec::new(), 0);
                 for (a, b) in parts(s)? {
@@ -1516,6 +1823,11 @@ impl Run<'_> {
                     none()
                 }
             }
+            "xor" => match self.open(one()?)? {
+                Val { k: K::Made(_, n, _), .. } if n == "None" => v.clone(),
+                _ if good => none(),
+                other => other,
+            },
             "or" => {
                 if good {
                     v.clone()
@@ -1657,6 +1969,48 @@ impl Run<'_> {
                 truth(true)
             }
             "find" => option(first(l)?.map(|(_, v)| v)),
+            "rposition" => {
+                let n = l.len();
+                option(first(l.into_iter().rev().collect())?.map(|(i, _)| len(n - 1 - i)))
+            }
+            "partition" => {
+                let (mut yes, mut no) = (Vec::new(), Vec::new());
+                for v in l {
+                    if is(&v)? { yes.push(v) } else { no.push(v) }
+                }
+                K::Tuple(vec![list(yes), list(no)]).into()
+            }
+            "split_first" | "split_last" if l.is_empty() => none(),
+            "split_first" => some(K::Tuple(vec![l[0].clone(), list(l[1..].to_vec())]).into()),
+            "split_last" => some(K::Tuple(vec![l[l.len() - 1].clone(), list(l[..l.len() - 1].to_vec())]).into()),
+            "binary_search" => {
+                let key = one()?;
+                let (mut from, mut to) = (0, l.len());
+                while from < to {
+                    let mid = (from + to) / 2;
+                    match self.order(&l[mid], &key)? {
+                        Some(Ordering::Less) => from = mid + 1,
+                        Some(Ordering::Greater) => to = mid,
+                        _ => return Ok(Some(K::Made(None, "Ok".into(), vec![("0".into(), len(mid))]).into())),
+                    }
+                }
+                K::Made(None, "Err".into(), vec![("0".into(), len(from))]).into()
+            }
+            "min_by" | "max_by" => {
+                let mut best: Option<Val> = None;
+                for v in l {
+                    let Some(b) = best else {
+                        best = Some(v);
+                        continue;
+                    };
+                    let K::Made(_, o, _) = self.apply(&one()?, vec![b.clone(), v.clone()])?.k else {
+                        return Err(format!("the closure of `{name}` gives no order"));
+                    };
+                    let takes = if name == "min_by" { o == "Greater" } else { o != "Greater" };
+                    best = Some(if takes { v } else { b });
+                }
+                option(best)
+            }
             "position" => option(first(l)?.map(|(i, _)| len(i))),
             "find_map" => {
                 for v in l {
@@ -1706,6 +2060,13 @@ impl Run<'_> {
                     _ => list(l),
                 }
             }
+            "concat" if !matches!(l.first().map(|v| self.open(v.clone())).transpose()?, Some(Val { k: K::Str(_), .. })) => {
+                let mut out = Vec::new();
+                for v in l {
+                    out.extend(self.entries(v)?);
+                }
+                list(out)
+            }
             "join" | "concat" => {
                 let between = if name == "join" { self.displayed(one()?)? } else { String::new() };
                 let all: Result<Vec<String>, String> = l.into_iter().map(|v| self.displayed(v)).collect();
@@ -1748,6 +2109,10 @@ fn calculated(op: &str, a: i128, b: i128) -> Option<i128> {
     }
 }
 
+fn bits(kind: &str) -> Option<u32> {
+    kind.trim_start_matches(['u', 'i']).parse().ok().or(kind.ends_with("size").then_some(64))
+}
+
 fn of_int(n: i128, t: &'static str, name: &str, other: impl Fn() -> Result<i128, String>) -> Result<Option<Val>, String> {
     let int = |n: i128| Some(K::Int(n, t).into());
     if let Some((how, op)) = name.split_once('_')
@@ -1769,6 +2134,24 @@ fn of_int(n: i128, t: &'static str, name: &str, other: impl Fn() -> Result<i128,
         "min" => int(n.min(other()?)),
         "max" => int(n.max(other()?)),
         "abs_diff" => int((n - other()?).abs()),
+        "signum" => int(n.signum()),
+        "rem_euclid" => int(n.checked_rem_euclid(other()?).ok_or("division by zero")?),
+        "div_euclid" => int(n.checked_div_euclid(other()?).ok_or("division by zero")?),
+        "is_multiple_of" => {
+            let m = other()?;
+            Some(truth(if m == 0 { n == 0 } else { n % m == 0 }))
+        }
+        "div_ceil" => {
+            let m = other()?;
+            int(n.checked_div(m).ok_or("division by zero")? + i128::from(n % m != 0))
+        }
+        "is_positive" => Some(truth(n > 0)),
+        "is_negative" => Some(truth(n < 0)),
+        "leading_zeros" | "trailing_zeros" if bits(t).is_some() && n >= 0 => {
+            let bits = bits(t).expect("looked at");
+            let zeros = if name == "leading_zeros" { n.leading_zeros() - (128 - bits) } else { n.trailing_zeros().min(bits) };
+            Some(K::Int(zeros.into(), "u32").into())
+        }
         "pow" => {
             let r = u32::try_from(other()?).ok().and_then(|e| n.checked_pow(e)).filter(|r| fits(*r, t));
             int(r.ok_or("the result is too large for its type")?)
@@ -1891,6 +2274,11 @@ mod tests {
             ("{ let (a, b) = (1, 2.5); a as f64 + b }", "3.5"),
             ("(1..=4).rev().step_by(2).collect::<Vec<_>>()", "[4, 2]"),
             ("format!(\"{n}{{}} {:?}\", 'x')", "\"7{} 'x'\""),
+            ("{ let mut n = 0; for i in &items { n += i.id; } n }", "3"),
+            ("{ let mut n = 0; items.iter().map(|i| { n += i.id; n }).count() }", "a closure can't change what is outside of it here"),
+            ("items.iter().max_by(|a, b| b.id.cmp(&a.id)).unwrap().id", "1"),
+            ("\"a, b,c\".splitn(2, ',').map(str::trim).collect::<Vec<_>>()", "[\"a\", \"b,c\"]"),
+            ("many.binary_search(&4)", "Ok(3)"),
             ("nope.len()", "no nope"),
         ] {
             let said = evaluate(code, &Fake).map(|v| v["value"].as_str().unwrap().to_owned()).unwrap_or_else(|e| e);

@@ -55,6 +55,26 @@ class SemadexLldb:
         all_ = [t.GetFieldAtIndex(i) for i in range(t.GetNumberOfFields())]
         return [(f.GetName(), f.GetOffsetInBytes(), f.GetType()) for f in all_]
 
+    def field(self, v, name):
+        return step(v, name, "", None)
+
+    def is_x86(self):
+        return self.target().GetTriple().startswith("x86_64")
+
+    def is_apple_arm64(self):
+        triple = self.target().GetTriple()
+        return triple.startswith(("arm64-", "aarch64-")) and "-apple-" in triple
+
+    def word(self, address):
+        e = lldb.SBError()
+        n = self.frame.GetThread().GetProcess().ReadUnsignedFromMemory(address, 8, e)
+        if e.Fail():
+            raise SemadexRefused("the memory can't be read")
+        return n
+
+    def captured(self, v):
+        return [(n or "", t) for n, _, t in self.fields(v.GetType())]
+
     def type(self, v):
         return v.GetType()
 
@@ -84,12 +104,22 @@ class SemadexLldb:
         if size > left or of != process.GetProcessID():
             left = max(size, 1 << 16)
             e = lldb.SBError()
-            at = process.AllocateMemory(left, lldb.ePermissionsReadable | lldb.ePermissionsWritable, e)
+            # When another thread stopped at the same moment, LLDB may give the number of the system call for an address.
+            for _ in range(6):
+                at = process.AllocateMemory(left, lldb.ePermissionsReadable | lldb.ePermissionsWritable, e)
+                if e.Fail() or process.WriteMemory(at, b"\0" * 16, lldb.SBError()) == 16:
+                    break
+                # It would give the same place again for the same size.
+                left *= 2
+            else:
+                e.SetErrorString("no memory")
             if e.Fail():
                 raise SemadexRefused("the result of a call has no address here; keep it in a variable")
         self.room = (process.GetProcessID(), at + size, left - size)
         if data:
-            process.WriteMemory(at, data, lldb.SBError())
+            e = lldb.SBError()
+            if process.WriteMemory(at, data, e) != len(data):
+                raise SemadexRefused("the memory of the program can't be written: %s" % e)
         return at
 
     def value(self, data, t):
@@ -152,7 +182,7 @@ class SemadexLldb:
         if name in self.known[1]:
             return self.known[1][name]
         out, seen = [], set()
-        found = list(target.FindGlobalFunctions("::%s(::<.*>)?(::h[0-9a-f]{16})?$" % name, 1000, lldb.eMatchTypeRegex))
+        found = list(target.FindGlobalFunctions("::%s(::<.*>)?(::h[0-9a-f]{16})?$" % semadex_re.escape(name), 1000, lldb.eMatchTypeRegex))
         found += list(target.FindFunctions(name, lldb.eFunctionNameTypeBase))
         for c in found:
             symbol = c.GetSymbol()
@@ -208,6 +238,11 @@ class SemadexLldb:
         if name == "alloc::string::String":
             part = self.slice(child(v, "vec"))
             return part and part[:2] + ("str",)
+        if name in ("std::path::PathBuf", "std::ffi::os_str::OsString"):
+            while v.GetNumChildren() and self.name(v.GetType()) != "alloc::vec::Vec<u8, alloc::alloc::Global>":
+                v = v.GetNonSyntheticValue().GetChildAtIndex(0)
+            part = self.slice(v)
+            return part and part[:2] + (name.replace("Buf", "").replace("OsString", "OsStr"),)
         m = semadex_re.match(r"alloc::vec::Vec<(.*), alloc::alloc::Global>$", name)
         pointer = pointer_in(child(v, "buf")) if m else None
         return (number(pointer), number(child(v, "len")), "[%s]" % m.group(1)) if pointer is not None else None
