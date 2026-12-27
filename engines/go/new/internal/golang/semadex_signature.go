@@ -934,7 +934,7 @@ func hasEffects(info *types.Info, e ast.Expr) bool {
 			return false
 		case *ast.CallExpr:
 			tv := info.Types[n.Fun]
-			if !tv.IsType() && !tv.IsBuiltin() {
+			if !tv.IsType() && (!tv.IsBuiltin() || mutatingBuiltin(n.Fun)) {
 				found = true
 			}
 		case *ast.UnaryExpr:
@@ -945,6 +945,174 @@ func hasEffects(info *types.Info, e ast.Expr) bool {
 		return !found
 	})
 	return found
+}
+
+func mutatingBuiltin(fun ast.Expr) bool {
+	id, ok := ast.Unparen(fun).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	switch id.Name {
+	case "append", "copy", "delete", "close", "clear", "panic":
+		return true
+	}
+	return false
+}
+
+// argEffect rates what computing e can do or depend on: 0 pure (literals, plain locals),
+// 1 reads mutable state (fields, globals, pointers, slices/maps, addressed/captured locals),
+// 2 may have side effects (calls, channel receives, mutating builtins).
+func argEffect(info *types.Info, f *changeFile, curCall inspector.Cursor, e ast.Expr) int {
+	if hasEffects(info, e) {
+		return 2
+	}
+	level := 0
+	var scope ast.Node
+	ast.Inspect(e, func(n ast.Node) bool {
+		if level == 1 {
+			return false
+		}
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.StarExpr, *ast.IndexExpr, *ast.SliceExpr:
+			level = 1
+		case *ast.SelectorExpr:
+			if id, ok := n.X.(*ast.Ident); ok && is[*types.PkgName](info.Uses[id]) {
+				if is[*types.Var](info.Uses[n.Sel]) {
+					level = 1
+				}
+				return false
+			}
+			level = 1
+		case *ast.Ident:
+			v, ok := info.Uses[n].(*types.Var)
+			if !ok {
+				return true
+			}
+			if v.Parent() == f.pkg.Types().Scope() {
+				level = 1
+				return false
+			}
+			if scope == nil {
+				scope = enclosingDecl(curCall)
+			}
+			if mutableLocal(info, scope, v) {
+				level = 1
+			}
+		}
+		return level == 0
+	})
+	return level
+}
+
+// mutableLocal reports whether a local variable could be mutated by a call (its address is taken
+// or a closure in scope writes to it).
+func mutableLocal(info *types.Info, scope ast.Node, v *types.Var) bool {
+	if scope == nil {
+		return true
+	}
+	found := false
+	inClosure := 0
+	ast.Inspect(scope, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if n == nil {
+			return false
+		}
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			inClosure++
+			ast.Inspect(n.Body, func(inner ast.Node) bool {
+				if found {
+					return false
+				}
+				switch s := inner.(type) {
+				case *ast.AssignStmt:
+					for _, lhs := range s.Lhs {
+						if refersToVar(info, lhs, v) {
+							found = true
+						}
+					}
+				case *ast.IncDecStmt:
+					if refersToVar(info, s.X, v) {
+						found = true
+					}
+				case *ast.UnaryExpr:
+					if s.Op == token.AND && refersToVar(info, s.X, v) {
+						found = true
+					}
+				}
+				return !found
+			})
+			inClosure--
+			return false
+		case *ast.UnaryExpr:
+			if n.Op == token.AND && refersToVar(info, n.X, v) {
+				found = true
+			}
+		}
+		return !found
+	})
+	_ = inClosure
+	return found
+}
+
+func refersToVar(info *types.Info, e ast.Expr, v *types.Var) bool {
+	for {
+		switch x := ast.Unparen(e).(type) {
+		case *ast.Ident:
+			return info.Uses[x] == v || info.Defs[x] == v
+		case *ast.SelectorExpr:
+			e = x.X
+		case *ast.IndexExpr:
+			e = x.X
+		default:
+			return false
+		}
+	}
+}
+
+// valueHasCall reports whether a parsed caller value expression contains a call or channel receive.
+func valueHasCall(src string) bool {
+	e, err := parser.ParseExpr(src)
+	if err != nil {
+		return true
+	}
+	found := false
+	ast.Inspect(e, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.CallExpr:
+			if !isPredeclaredConversion(n.Fun) {
+				found = true
+			}
+		case *ast.UnaryExpr:
+			if n.Op == token.ARROW {
+				found = true
+			}
+		}
+		return !found
+	})
+	return found
+}
+
+func isPredeclaredConversion(fun ast.Expr) bool {
+	switch f := ast.Unparen(fun).(type) {
+	case *ast.ArrayType, *ast.MapType, *ast.ChanType, *ast.FuncType, *ast.StructType, *ast.InterfaceType, *ast.StarExpr:
+		return true
+	case *ast.Ident:
+		switch f.Name {
+		case "any", "bool", "byte", "complex64", "complex128", "error", "float32", "float64",
+			"int", "int8", "int16", "int32", "int64", "rune", "string",
+			"uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
+			"len", "cap", "new", "make", "min", "max", "complex", "real", "imag":
+			return true
+		}
+	}
+	return false
 }
 
 // use changes one place that mentions the function.
@@ -983,7 +1151,7 @@ climb:
 	curCall := fun.Parent()
 	call := curCall.Node().(*ast.CallExpr)
 	if !s.keepParams {
-		if err := s.arguments(f, call, shift); err != nil {
+		if err := s.arguments(f, curCall, call, shift); err != nil {
 			return err
 		}
 	}
@@ -1005,7 +1173,7 @@ func (s *signatureChange) sameTypes() bool {
 	return eq(s.params, s.oldParams) && eq(s.results, s.oldResults)
 }
 
-func (s *signatureChange) arguments(f *changeFile, call *ast.CallExpr, shift int) error {
+func (s *signatureChange) arguments(f *changeFile, curCall inspector.Cursor, call *ast.CallExpr, shift int) error {
 	if len(call.Args) < shift {
 		return fmt.Errorf("%s has too few arguments", s.c.at(f, call.Pos()))
 	}
@@ -1050,6 +1218,43 @@ func (s *signatureChange) arguments(f *changeFile, call *ast.CallExpr, shift int
 				return err
 			}
 			values[i] = v
+		}
+	}
+	// Go evaluates call arguments left to right: swapping arguments or inserting a call before
+	// existing arguments can change observable order of side effects.
+	type placed struct {
+		oldPos int      // -1 for an added parameter
+		expr   ast.Expr // non-nil when oldPos >= 0
+		text   string   // set when oldPos < 0
+		effect int
+	}
+	info := f.pkg.TypesInfo()
+	var order []placed
+	for i, p := range s.params {
+		switch {
+		case p.old >= 0:
+			for _, a := range given(p.old) {
+				pos := slices.Index(args, a)
+				order = append(order, placed{oldPos: pos, expr: a, effect: argEffect(info, f, curCall, a)})
+			}
+		case values[i] != "":
+			eff := 0
+			if valueHasCall(values[i]) {
+				eff = 2
+			}
+			order = append(order, placed{oldPos: -1, text: values[i], effect: eff})
+		}
+	}
+	for i, a := range order {
+		for _, b := range order[i+1:] {
+			if a.oldPos >= 0 && b.oldPos >= 0 && b.oldPos < a.oldPos && a.effect+b.effect >= 3 {
+				return fmt.Errorf("%s computes `%s` and `%s` in another order, which can change what the program does; put the first one into a variable before the call",
+					s.c.at(f, call.Pos()), f.source(b.expr.Pos(), b.expr.End()), f.source(a.expr.Pos(), a.expr.End()))
+			}
+			if a.oldPos < 0 && a.effect >= 2 && b.oldPos >= 0 && a.effect+b.effect >= 3 {
+				return fmt.Errorf("%s would call `%s` before `%s`, which can change what the program does; put `%s` into a variable before the call",
+					s.c.at(f, call.Pos()), a.text, f.source(b.expr.Pos(), b.expr.End()), f.source(b.expr.Pos(), b.expr.End()))
+			}
 		}
 	}
 	tall := len(call.Args) > 0 && f.line(call.Args[0].Pos()) > f.line(call.Lparen)

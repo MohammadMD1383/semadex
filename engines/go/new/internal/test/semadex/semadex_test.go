@@ -238,6 +238,67 @@ func TestRefactorings(t *testing.T) {
 	}
 }
 
+func TestChangeSignatureArgumentOrder(t *testing.T) {
+	const src = `
+-- go.mod --
+module example.com/m
+
+go 1.24
+-- main.go --
+package main
+
+type Box struct{ N int }
+
+var global int
+
+func side(n int) int       { global += n; return global }
+func inc(p *int) int       { *p++; return *p }
+func f(a, b int) int       { return a + b }
+func g(a int) int          { return a }
+func use(b *Box) int {
+	plain := 1
+	addr := 2
+	_ = plain + addr
+	return 0
+}
+`
+	for _, tc := range []struct {
+		name, body, target, param string
+		refused                   bool
+		want                      string
+	}{
+		{"two calls swapped", "return f(side(1), side(2))", `func (f)`, "(b, a int) int", true, "another order"},
+		{"field and call swapped", "return f(b.N, side(1))", `func (f)`, "(b, a int) int", true, "another order"},
+		{"global and call swapped", "return f(global, side(1))", `func (f)`, "(b, a int) int", true, "another order"},
+		{"addressed local and call swapped", "return f(addr, inc(&addr))", `func (f)`, "(b, a int) int", true, "another order"},
+		{"literal and call swapped", "return f(1, side(2))", `func (f)`, "(b, a int) int", false, "f(side(2), 1)"},
+		{"plain local and call swapped", "return f(plain, side(2))", `func (f)`, "(b, a int) int", false, "f(side(2), plain)"},
+		{"two field reads swapped", "return f(b.N, global)", `func (f)`, "(b, a int) int", false, "f(global, b.N)"},
+		{"call added before call", "return g(side(1))", `func (g)`, "(c int = side(2), a int) int", true, "would call `side(2)` before `side(1)`"},
+		{"call added before field", "return g(b.N)", `func (g)`, "(c int = side(2), a int) int", true, "would call `side(2)` before `b.N`"},
+		{"literal added before call", "return g(side(1))", `func (g)`, "(c int = 0, a int) int", false, "g(0, side(1))"},
+		{"call added before plain local", "return g(plain)", `func (g)`, "(c int = side(2), a int) int", false, "g(side(2), plain)"},
+		{"call added after call", "return g(side(1))", `func (g)`, "(a int, c int = side(2)) int", false, "g(side(1), side(2))"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code := strings.Replace(src, "return 0", tc.body, 1)
+			WithOptions(options()).Run(t, code, func(t *testing.T, env *Env) {
+				files, refused := refactor(t, env, "main.go", tc.target, "refactor.rewrite.changeSignature", tc.param)
+				if (refused != "") != tc.refused {
+					t.Fatalf("refused = %q, want refused=%v", refused, tc.refused)
+				}
+				got := refused
+				if !tc.refused {
+					got = files["main.go"]
+				}
+				if !strings.Contains(got, tc.want) {
+					t.Errorf("want %q in:\n%s", tc.want, got)
+				}
+			})
+		})
+	}
+}
+
 // check returns the errors of the whole project by file.
 func check(t *testing.T, env *Env) map[string][]string {
 	t.Helper()
