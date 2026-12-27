@@ -1145,7 +1145,9 @@ pub fn resolve(e: &Engine, action: &Value, old: &Path, new: &Path) -> Answer {
         let had = loads(e, new, t);
         for to in loads(e, new, &after) {
             let circle = if had.contains(&to) { to != old && now.contains(&to) || loaded_by(e, &to, &now).is_some() } else { loaded_by(e, &to, &[new.to_owned()]).is_some() };
-            if circle || to == old && now.contains(&to) {
+            // It may have got nothing of the old file so far, without anybody noticing.
+            let waits = to == old && (now.contains(&to) || parts.needs_old && loaded_by(e, old, &[new.to_owned()]).is_some());
+            if circle || waits {
                 let to = to.strip_prefix(e.root()).unwrap_or(&to).display().to_string();
                 return Err(failure(format!("files would need each other while they load: that file loads `{to}`, which needs that file in turn")));
             }
@@ -1180,6 +1182,19 @@ pub fn resolve(e: &Engine, action: &Value, old: &Path, new: &Path) -> Answer {
         changed.push((target, json!([{"range": text::range(&now, 0, now.len()), "newText": code}])));
     }
     changed.push((uri.to_owned(), edits_json(&source, parts.old)));
+    // Of files that load each other, the one asked for first finds the others ready.
+    for (uri, edits) in &changed {
+        let (Some(from), Some(t)) = (text::path_of(uri), e.text(uri)) else { continue };
+        let had = loads(e, &from, &t);
+        let after = super::loading::applied(&t, edits.as_array().map_or(&[], Vec::as_slice));
+        for to in loads(e, &from, &after).into_iter().filter(|to| !had.contains(to)) {
+            let on_circle = std::slice::from_ref(&to);
+            if loaded_by(e, &to, on_circle).is_some() && loaded_by(e, &from, on_circle).is_none() {
+                let show = |p: &Path| p.strip_prefix(e.root()).unwrap_or(p).display().to_string();
+                return Err(failure(format!("`{}` would have to load `{}`, which is one of some files that load each other, and they would load in another order", show(&from), show(&to))));
+            }
+        }
+    }
     out.extend(changed.into_iter().map(|(uri, edits)| json!({"textDocument": {"uri": uri, "version": null}, "edits": edits})));
     let mut action = action.clone();
     action["edit"] = json!({"documentChanges": out});

@@ -258,7 +258,7 @@ pub fn new_circle(e: &Engine, edit: &Value) -> Option<String> {
     None
 }
 
-fn applied(source: &str, edits: &[Value]) -> String {
+pub fn applied(source: &str, edits: &[Value]) -> String {
     let index = text::Index::new(source);
     let mut all: Vec<_> = edits.iter().map(|t| (index.offset(&t["range"]["start"]), index.offset(&t["range"]["end"]), t["newText"].as_str().unwrap_or(""))).collect();
     all.sort_by_key(|(a, b, _)| (*a, *b));
