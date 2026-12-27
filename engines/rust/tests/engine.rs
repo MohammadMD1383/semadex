@@ -1368,7 +1368,8 @@ fn unreachable_code_and_tests_that_a_macro_writes_are_known() {
              trait Part {\n        fn part(&self);\n    }\n    impl Part for char {\n        fn part(&self) {}\n    }\n    \
              impl<P: Part> Fold<P> for &str {\n        fn fold(self, p: P) {\n            p.part()\n        }\n    }\n}\nmod all;\n\
              pub use all::*;\npub use inner::Passed;\nconst LIMIT: u8 = 1;\npub fn make() -> inner::Given {\n    println!(\"{LIMIT}\");\n    \
-             inner::Fold::fold(\"\", 'a');\n    inner::Given\n}\n",
+             inner::Fold::fold(\"\", 'a');\n    inner::Given\n}\n\
+             macro_rules! when {\n    ($i:item) => { #[cfg(windows)] #[cfg(unix)] $i };\n}\nwhen! {\n    fn elsewhere() {}\n}\n",
         ),
         (
             "src/all.rs",
@@ -1402,4 +1403,29 @@ fn a_copy_of_a_project_gets_an_index_of_its_own() {
     let found = e.ask("textDocument/references", p);
     assert_eq!(e.lines(&found).len(), 1, "{found}");
     assert!(found[0]["uri"].as_str().unwrap().starts_with(&e.uri("")), "{found}");
+}
+
+#[test]
+fn a_crate_without_std_has_no_tests_and_std_adds_to_core() {
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"bare\", \"full\"]\nresolver = \"3\"\n"),
+        ("bare/Cargo.toml", "[package]\nname = \"bare\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        (
+            "bare/src/lib.rs",
+            "#![no_std]\n#[panic_handler]\nfn panic(_: &core::panic::PanicInfo) -> ! {\n    loop {}\n}\npub fn one() -> u8 {\n    1\n}\n",
+        ),
+        ("full/Cargo.toml", "[package]\nname = \"full\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("full/src/lib.rs", "use std::io;\npub fn fail() -> io::Error {\n    io::Error::other(\"x\")\n}\n"),
+    ]);
+    for file in ["bare/src/lib.rs", "bare/Cargo.toml", "Cargo.toml", "full/src/lib.rs"] {
+        assert_eq!(e.problems(file), [""; 0], "{file}");
+    }
+    let mut p = e.place("full/src/lib.rs", "Error::other", 7);
+    p["context"] = json!({"triggerKind": 1});
+    let found = e.ask("textDocument/completion", p);
+    let items = if found.is_array() { &found } else { &found["items"] };
+    let names: Vec<_> = items.as_array().into_iter().flatten().filter_map(|i| i["label"].as_str()).collect();
+    for name in ["new", "other", "last_os_error", "kind"] {
+        assert!(names.iter().any(|n| n.split('(').next() == Some(name)), "{name}: {names:?}");
+    }
 }

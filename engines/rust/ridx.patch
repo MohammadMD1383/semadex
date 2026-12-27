@@ -220,6 +220,49 @@ index 3efc127..516b6da 100644
          if let rustc_middle::ty::ClauseKind::Trait(trait_pred) = clause.kind().skip_binder() {
              let self_ty = trait_pred.self_ty();
              if let rustc_middle::ty::TyKind::Param(p) = self_ty.kind() {
+diff --git a/crates/ridx-driver/src/sysroot/cas.rs b/crates/ridx-driver/src/sysroot/cas.rs
+index 11d05c4..fd5ebe7 100644
+--- a/crates/ridx-driver/src/sysroot/cas.rs
++++ b/crates/ridx-driver/src/sysroot/cas.rs
+@@ -19,7 +19,7 @@ use super::{extract_sysroot_crate, SysrootExtractStats};
+ /// Sysroot extraction schema version salt included in `compute_sysroot_cas_key_str`.
+ /// Bump whenever the set of materialized sysroot items or v5 tables changes
+ /// (e.g. v2: `alloc::alloc::Global` and `core::alloc::Allocator` default type definitions).
+-pub const SYSROOT_SCHEMA_VERSION: u32 = 2;
++pub const SYSROOT_SCHEMA_VERSION: u32 = 3;
+ 
+ /// Computes the unique deterministic CAS key for a target triple and optional rustc version string:
+ /// `fnv1a_64(rustc version, target triple, format version, sysroot schema version, driver hash)`.
+diff --git a/crates/ridx-driver/src/sysroot/primitives.rs b/crates/ridx-driver/src/sysroot/primitives.rs
+index 4d5c6a4..1d45e0d 100644
+--- a/crates/ridx-driver/src/sysroot/primitives.rs
++++ b/crates/ridx-driver/src/sysroot/primitives.rs
+@@ -88,6 +88,25 @@ pub fn extract_primitive_inherent_impls<'tcx>(
+         }
+     }
+ 
++    // Types of one library that another gives functions: `core::io::Error::new` is written in `alloc`, `CStr::to_string_lossy` too.
++    for &src_cnum in tcx.crates(()) {
++        if src_cnum == cnum || !matches!(tcx.crate_name(src_cnum).as_str(), "core" | "alloc" | "std") {
++            continue;
++        }
++        let mut types = HashSet::new();
++        for &trait_impl in tcx.trait_impls_in_crate(src_cnum) {
++            let Some(adt) = tcx.type_of(trait_impl).skip_binder().ty_adt_def().filter(|adt| adt.did().krate == src_cnum && types.insert(adt.did())) else {
++                continue;
++            };
++            for &impl_did in tcx.incoherent_impls(SimplifiedType::Adt(adt.did())) {
++                if impl_did.krate == cnum {
++                    collector.register_impl(impl_did);
++                    extract_incoherent_assoc_defs(tcx, impl_did, &compiler_path(tcx, adt.did()), writer, visited, collector, sysroot_src);
++                }
++            }
++        }
++    }
++
+     // Remaining non-ADT incoherent buckets (`!`, `dyn Send + Sync`, `&T`, `&mut T`, tuples, `fn` pointers)
+     let mut extra_buckets = vec![SimplifiedType::Never, SimplifiedType::MarkerTraitObject, SimplifiedType::Ref(Mutability::Not), SimplifiedType::Ref(Mutability::Mut)];
+     for arity in 0..=12 {
 diff --git a/crates/ridx-driver/src/tests/macro_defs.rs b/crates/ridx-driver/src/tests/macro_defs.rs
 index 35f629c..6bebc65 100644
 --- a/crates/ridx-driver/src/tests/macro_defs.rs
@@ -430,15 +473,16 @@ index 2b9ac8e..f619ea1 100644
  pub(crate) fn is_name(text: &str) -> bool {
      raw_names::token_at(text, 0).is_some_and(|name| name == (0..text.len())) && !matches!(text, "Self" | "self" | "super" | "crate" | "_")
 diff --git a/crates/ridx-format/src/format.rs b/crates/ridx-format/src/format.rs
-index 52d3ae5..1eda71d 100644
+index 52d3ae5..e2d8357 100644
 --- a/crates/ridx-format/src/format.rs
 +++ b/crates/ridx-format/src/format.rs
-@@ -24,7 +24,7 @@ pub const EXTRACTOR_VERSION: &str = "0.1.0";
+@@ -24,7 +24,8 @@ pub const EXTRACTOR_VERSION: &str = "0.1.0";
  /// crate, with everything in it, under its complete path (issue #106). 5: a name that is a keyword in some editions only
  /// without `r#` (issue #108). 6: whether a reference has the name of its target, or one that a `use … as` gives it
  /// (issue #116), and the names in the bodies of `macro_rules!` with what they stand for (issue #148).
 -pub const EXTRACTOR_REVISION: u32 = 6;
-+pub const EXTRACTOR_REVISION: u32 = 7;
++/// 7: calls that operators make. 8: functions that one crate of the standard library gives a type of another.
++pub const EXTRACTOR_REVISION: u32 = 8;
  
  /// Whether a manifest of `format_version` can be opened: versions 3 and 4 read with empty newer tables.
  pub fn is_readable_format_version(format_version: u32) -> bool {

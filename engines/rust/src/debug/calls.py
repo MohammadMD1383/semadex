@@ -1,0 +1,349 @@
+# Calls in expressions, for GDB and LLDB. GDB finds only the methods of the type itself, and passes and returns values as C
+# does: `Some(4)` of an `Option<u32>` comes back as `Some(0)`. LLDB takes Rust for C++. So calls are made here, with each
+# value taken apart into what stands in one register, and the rest of the expression gets the results. What is not the same
+# in both is in `semadex_side`, an object with these methods:
+#   name(type), size(type), pointee(type), shape(type)
+#   type(value), data(value), number(value), address(value), read(way), inner(value), slice(value)
+#   value(bytes, type), pointer(address, type), call(address, scalars, returned, type), functions(name), named(path), keep(value)
+import json as semadex_json
+import re as semadex_re
+
+SEMADEX_ASKED = {"len", "is_empty", "is_some", "is_none", "is_ok", "is_err"}
+SEMADEX_PASSED = {"unwrap", "borrow", "borrow_mut", "as_ref", "as_mut", "as_str", "as_slice", "iter", "clone", "lock", "read", "write", "deref", "get_mut"}
+SEMADEX_LIBRARY = semadex_re.compile(r"(&|\[|\(|\*|(alloc|core|std|hashbrown)::)")
+SEMADEX_WORD = semadex_re.compile(r"\$?[^\W\d]\w*")
+SEMADEX_QUOTED = semadex_re.compile(r"\"(\\.|[^\"\\])*\"|'(\\.[^']*|[^'\\])'")
+SEMADEX_LEFT_OUT = "Generic functions, and those that nothing calls, are left out of it"
+semadex_side = None
+
+
+class SemadexRefused(Exception):
+    pass
+
+
+class SemadexFunction:
+    def __init__(self, name, address, takes, gives):
+        self.name, self.address, self.takes, self.gives = name, address, takes, gives
+
+
+def semadex_parts(t, fields=None):
+    """The scalars a type is made of as `(offset, size, kind)`, where kind is `i`, `s` (signed), `p` or `f`. Rust passes
+    one or two of them in registers of their own. `None` for anything else. `fields` are those of a variant, which is as
+    large as the whole."""
+    variant = fields is not None
+    if not variant:
+        if semadex_side.size(t) == 0:
+            return []
+        shape = semadex_side.shape(t)
+        if shape is None:
+            return None
+        if shape[0] == "scalar":
+            return [(0, semadex_side.size(t), shape[1])]
+        if shape[0] == "enum":
+            return semadex_enum_parts(shape[1], [semadex_parts(t, f) for f in shape[2]])
+        fields = shape[1]
+    all_ = []
+    for offset, of in fields:
+        if semadex_side.size(of):
+            inner = semadex_parts(of)
+            if inner is None:
+                return None
+            all_.append((of, [(offset + o, s, k) for o, s, k in inner]))
+    if not variant and shape[0] == "union":
+        return all_[0][1] if all_ and all(p == all_[0][1] for _, p in all_) else None
+    if not all_:
+        return [] if variant else None
+    if len(all_) == 1:
+        of, p = all_[0]
+        return p if variant or semadex_side.size(of) == semadex_side.size(t) else None
+    if len(all_) == 2 and all(len(p) == 1 for _, p in all_):
+        return sorted(all_[0][1] + all_[1][1])
+    return None
+
+
+def semadex_enum_parts(tag, variants):
+    if None in variants:
+        return None
+    full = [v for v in variants if v]
+    tag = [(tag[0], tag[1], "i")] if tag else []
+    if not full:
+        return tag or None
+    if not tag or any(o <= tag[0][0] < o + s for v in full for o, s, _ in v):
+        # The tag is a value that the only variant with data can't have.
+        return full[0] if len(full) == 1 else None
+    first = full[0]
+    same = all(len(v) == 1 and v[0][:2] == first[0][:2] and (v[0][2] == "f") == (first[0][2] == "f") for v in full)
+    return sorted(tag + first) if same else None
+
+
+def semadex_owns(t, deep=0):
+    """Whether a value of this type is used up by the function that gets it."""
+    name = semadex_side.name(t)
+    if name.startswith("alloc::boxed::Box<"):
+        return True
+    if name.startswith("&") or deep > 8:
+        return False
+    shape = semadex_side.shape(t)
+    if shape is None:
+        return False
+    if shape[0] == "scalar":
+        return shape[1] == "p" and deep > 0
+    fields = [f for v in shape[2] for f in v] if shape[0] == "enum" else shape[1]
+    return any(semadex_owns(of, deep + 1) for _, of in fields)
+
+
+def semadex_scalars(v):
+    """How Rust passes a value: `(kind, size, number)` for each register."""
+    import struct
+
+    t = semadex_side.type(v)
+    size, data, parts = semadex_side.size(t), semadex_side.data(v), semadex_parts(t)
+    if parts is None:
+        if size > 8:
+            return [("p", 8, semadex_side.address(v))]
+        parts = [(0, size, "i")]
+    out = []
+    for offset, size, kind in parts:
+        part = data[offset : offset + size]
+        if kind == "f" and size in (4, 8):
+            out.append((kind, size, struct.unpack("<f" if size == 4 else "<d", part)[0]))
+        elif size > 8:
+            out += [("i", 8, int.from_bytes(part[:8], "little")), ("i", 8, int.from_bytes(part[8:], "little"))]
+        else:
+            out.append((kind, size, int.from_bytes(part, "little", signed=kind == "s")))
+    return out
+
+
+def semadex_invoke(f, given):
+    """Calls a function of the program with values as they are."""
+    side = semadex_side
+    if len(f.takes) != len(given):
+        raise SemadexRefused("it takes %d arguments, and %d are given" % (len(f.takes), len(given)))
+    scalars = []
+    for i, (v, w) in enumerate(zip(given, f.takes)):
+        if semadex_owns(w):
+            raise SemadexRefused("it takes `%s` by value and would use it up, so it is not called" % side.name(w))
+        own, wanted = side.shape(side.type(v)), side.shape(w)
+        if own and wanted and own[0] == wanted[0] == "scalar" and not (own[1] == "f" and wanted[1] != "f"):
+            number = side.number(v)
+            size = side.size(w)
+            if wanted[1] == "f":
+                scalars.append(("f", size, float(number)))
+            elif size > 8:
+                scalars += [("i", 8, int(number) % (1 << 64)), ("i", 8, (int(number) >> 64) % (1 << 64))]
+            else:
+                number = int(number) % (1 << 8 * size)
+                scalars.append((wanted[1], size, number - (1 << 8 * size) if wanted[1] == "s" and number >> 8 * size - 1 else number))
+        elif side.name(side.type(v)) != side.name(w):
+            raise SemadexRefused("argument %d is a `%s`, and it takes a `%s`" % (i + 1, side.name(side.type(v)), side.name(w)))
+        else:
+            scalars += semadex_scalars(v)
+    if any(k == "f" and (n != n or n in (float("inf"), float("-inf"))) for k, _, n in scalars):
+        raise SemadexRefused("infinite numbers and NaN can't be passed here")
+    size = side.size(f.gives) if f.gives is not None else 0
+    if size == 0:
+        side.call(f.address, scalars, [], f.gives)
+        return None
+    parts = semadex_parts(f.gives)
+    if parts is None:
+        # In memory that the caller provides, from 9 bytes on.
+        parts = [(0, size, "i" if size <= 8 else "m")]
+    elif len(parts) == 1 and parts[0][1] > 8:
+        o, _, k = parts[0]
+        if k == "f":
+            raise SemadexRefused("a `%s` that it returns can't be read" % side.name(f.gives))
+        parts = [(o, 8, "i"), (o + 8, 8, "i")]
+    data = bytearray(size)
+    for (o, s, _), got in zip(parts, side.call(f.address, scalars, parts, f.gives)):
+        data[o : o + s] = got[:s]
+    return side.value(bytes(data), f.gives)
+
+
+def semadex_method(v, name, given, quiet=False):
+    """Calls a method the way Rust looks for it: on the value, then on what it leads to."""
+    side, first, found = semadex_side, v, None
+    for _ in range(12):
+        if v is None:
+            break
+        t = side.name(side.type(v))
+        if quiet and SEMADEX_LIBRARY.match(t):
+            v = side.inner(v)
+            continue
+        if found is None:
+            found = [f for f in side.functions(name) if f.takes]
+        fits = []
+        for f in found:
+            to = side.pointee(f.takes[0])
+            if to is not None and side.name(to) == t and not side.name(f.takes[0]).startswith("alloc::boxed"):
+                fits.append((f, True))
+            elif side.name(f.takes[0]) == t:
+                fits.append((f, False))
+        if not fits:
+            part = side.slice(v)
+            for f in found if part else ():
+                if side.name(f.takes[0]) in ("&" + part[2], "&mut " + part[2]):
+                    data = part[0].to_bytes(8, "little") + part[1].to_bytes(8, "little")
+                    return semadex_invoke(f, [side.value(data, f.takes[0])] + given)
+        if len(fits) > 1:
+            # Those of the type itself go before those of traits.
+            base = semadex_re.sub(r"<.*", "", t)
+            own = semadex_re.compile(r"<?%s(<.*>)?>?::\w+(<.*)?$" % semadex_re.escape(base))
+            fits = [x for x in fits if own.match(x[0].name) and " as " not in x[0].name] or fits
+        if len(fits) > 1:
+            raise SemadexRefused("several traits give `%s` a method `%s`: %s" % (t, name, ", ".join(x[0].name for x in fits[:5])))
+        if fits:
+            f, by_pointer = fits[0]
+            return semadex_invoke(f, [side.pointer(side.address(v), f.takes[0]) if by_pointer else v] + given)
+        v = side.inner(v)
+    if quiet:
+        return NotImplemented
+    raise SemadexRefused("`%s` has no method `%s` in this program. %s" % (side.name(side.type(first)), name, SEMADEX_LEFT_OUT))
+
+
+def semadex_function(path):
+    """A function by its path; `None` for a struct or variant that is written like a call."""
+    f = semadex_side.named(path)
+    if f is not None:
+        return f
+    if path.split("::")[-1][:1].isupper():
+        return None
+    plain = semadex_re.sub(r"::<.*", "", "::".join(p for p in path.split("::") if p not in ("crate", "self", "super")))
+    found = []
+    for f in semadex_side.functions(plain.split("::")[-1]):
+        # `<shop::Cart>::new` and `shop::Cart::new` are one.
+        name = semadex_re.sub(r"^<([^<> ]*)[^ ]*>::", r"\1::", f.name)
+        if ("::" + semadex_re.sub(r"<.*", "", name)).endswith("::" + plain):
+            found.append(f)
+    if len(found) == 1:
+        return found[0]
+    if found:
+        raise SemadexRefused("`%s` can be %s" % (path, " or ".join(f.name for f in found[:5])))
+    raise SemadexRefused("no function `%s` is in this program. %s" % (path, SEMADEX_LEFT_OUT))
+
+
+def semadex_until(code, i):
+    """Where the bracket at `i` closes."""
+    depth = 0
+    while i < len(code):
+        c = code[i]
+        quoted = SEMADEX_QUOTED.match(code, i)
+        if quoted:
+            i = quoted.end() - 1
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    raise SemadexRefused("a bracket is not closed")
+
+
+def semadex_arguments(code):
+    out, start, i = [], 0, 0
+    while i < len(code):
+        m = SEMADEX_QUOTED.match(code, i)
+        if m or code[i] in "([{":
+            i = m.end() if m else semadex_until(code, i) + 1
+            continue
+        if code[i] == ",":
+            out.append(code[start:i])
+            start = i + 1
+        i += 1
+    out.append(code[start:])
+    values = []
+    for a in (a.strip() for a in out if a.strip()):
+        a = semadex_calls(a)
+        try:
+            values.append(semadex_side.read(a))
+        except SemadexRefused:
+            if not a.startswith("&"):
+                raise
+            v = semadex_side.read(semadex_re.sub(r"^&(mut )?", "", a))
+            values.append(semadex_side.pointer(semadex_side.address(v), None, v))
+    return values
+
+
+def semadex_calls(code):
+    """The expression with every call made and its result in the place of it."""
+    out, i = "", 0
+    while i < len(code):
+        c = code[i]
+        text = SEMADEX_QUOTED.match(code, i) or semadex_re.compile(r"\d[\w.]*").match(code, i)
+        if text:
+            out += text.group()
+            i = text.end()
+            continue
+        m = SEMADEX_WORD.match(code, i)
+        if m:
+            way = m.group()
+            i = m.end()
+            while code.startswith("::", i):
+                if code.startswith("::<", i):
+                    depth, j = 0, i + 2
+                    while j < len(code):
+                        depth += {"<": 1, ">": -1}.get(code[j], 0)
+                        j += 1
+                        if depth == 0:
+                            break
+                    way += code[i:j]
+                    i = j
+                    continue
+                m = SEMADEX_WORD.match(code, i + 2)
+                if not m:
+                    break
+                way += "::" + m.group()
+                i = m.end()
+            if code.startswith("(", i):
+                end = semadex_until(code, i)
+                f = semadex_function(way)
+                if f is None:
+                    way += "(" + semadex_calls(code[i + 1 : end]) + ")"
+                else:
+                    r = semadex_invoke(f, semadex_arguments(code[i + 1 : end]))
+                    way = "()" if r is None else semadex_side.keep(r)
+                i = end + 1
+        elif c == "(":
+            end = semadex_until(code, i)
+            way = "(" + semadex_calls(code[i + 1 : end]) + ")"
+            i = end + 1
+        else:
+            out += c
+            i += 1
+            continue
+        while i < len(code):
+            if code[i] == "[":
+                end = semadex_until(code, i)
+                way += "[" + semadex_calls(code[i + 1 : end]) + "]"
+                i = end + 1
+                continue
+            m = semadex_re.compile(r"\.\s*(\w+)").match(code, i)
+            if not m:
+                break
+            name, i = m.group(1), m.end()
+            if not code.startswith("(", i):
+                way += "." + name
+                continue
+            end = semadex_until(code, i)
+            inside = code[i + 1 : end].strip()
+            i = end + 1
+            known = not inside and (name in SEMADEX_ASKED or name in SEMADEX_PASSED)
+            try:
+                r = semadex_method(semadex_side.read(way), name, semadex_arguments(inside), known)
+            except SemadexRefused:
+                if not known:
+                    raise
+                r = NotImplemented
+            if r is NotImplemented:
+                way += ".%s()" % name
+            else:
+                way = "()" if r is None else semadex_side.keep(r)
+        out += way
+    return out
+
+
+def semadex_made(code):
+    try:
+        return {"code": semadex_calls(code)}
+    except (SemadexRefused, RuntimeError, OverflowError, ValueError, TypeError) as e:
+        return {"error": str(e)}

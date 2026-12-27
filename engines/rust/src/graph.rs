@@ -558,6 +558,13 @@ impl Graph {
             for (w, d) in words.iter().zip(a["definitions"].as_array().into_iter().flatten()) {
                 let from = self.at(&by_file, file, w.at);
                 let number = |i: usize| d[i].as_u64().unwrap_or(0) as u32;
+                if let (false, true, Some(from)) = (d.is_array(), w.in_macro, from)
+                    && w.at == self.nodes[from].at
+                    && self.nodes[from].kind != Kind::Call
+                {
+                    self.nodes[from].built = false;
+                    continue;
+                }
                 if let (true, Some(from)) = (w.in_macro && w.item_like, from) {
                     // One macro can use several of one name.
                     self.perhaps[from].extend(named(w));

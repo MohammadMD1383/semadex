@@ -800,7 +800,7 @@ impl Workspace {
             String::from_utf8_lossy(&b).into_owned()
         });
         let lines = BufReader::new(child.stdout.take().expect("piped")).split(b'\n').map_while(Result::ok);
-        let mut r = Collector { root: &self.root, report: Report::default(), done: HashSet::new() };
+        let mut r = Collector { root: &self.root, report: Report::default(), done: HashSet::new(), no_tests: false };
         let mut crashed = false;
         lines.for_each(|l| {
             crashed |= is_crash(&String::from_utf8_lossy(&l));
@@ -844,7 +844,7 @@ pub fn read_report<'a>(
     success: bool,
     stderr: &str,
 ) -> Result<Report, Value> {
-    let mut r = Collector { root, report: Report::default(), done: HashSet::new() };
+    let mut r = Collector { root, report: Report::default(), done: HashSet::new(), no_tests: false };
     out.for_each(|l| r.line(l.as_bytes()));
     r.finish(meta, success, stderr)
 }
@@ -892,6 +892,8 @@ struct Collector<'a> {
     report: Report,
     /// Root files of targets that compiled.
     done: HashSet<PathBuf>,
+    /// The tests of a crate without `std` were left out, for which Cargo fails too.
+    no_tests: bool,
 }
 
 impl Collector<'_> {
@@ -948,6 +950,19 @@ impl Collector<'_> {
         let head = d["message"].as_str().unwrap_or("");
         let spans: Vec<&Value> = d["spans"].as_array().into_iter().flatten().collect();
         if spans.is_empty() && (head.starts_with("aborting due to") || head.contains(" emitted") || head.contains("warnings generated")) {
+            return;
+        }
+        // `--all-targets` also builds the tests of a crate without `std`, for which there can be none. Its other build
+        // tells all that is wrong with it.
+        let no_tests = head.contains("can't find crate for `test`")
+            || d["code"]["code"] == json!("E0152")
+                && d["children"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|c| c["message"].as_str().is_some_and(|m| m.contains("which `test` depends on")));
+        if no_tests {
+            self.no_tests = true;
             return;
         }
         if severity == 1 {
@@ -1099,7 +1114,7 @@ impl Collector<'_> {
             r.gaps.push(format!("not checked is {}: its settings need a nightly compiler", self.root.display()));
             return Ok(self.report);
         }
-        if !success && r.broken.is_empty() && r.nightly.is_empty() {
+        if !success && r.broken.is_empty() && r.nightly.is_empty() && !self.no_tests {
             return self.report.stopped_by(stderr, self.root, meta);
         }
         r.add(manifest::said(stderr, self.root, meta));

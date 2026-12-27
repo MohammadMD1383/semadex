@@ -393,7 +393,7 @@ pub struct Item { pub price: u32, pub kind: Kind, pub next: Option<Box<Item>> }
 #[derive(Clone, Copy)]
 pub enum Level { Low, High = 7 }
 pub struct Wrap(pub i64);
-pub trait Shape { fn area(&self) -> f64; }
+pub trait Shape { fn area(&self) -> f64; fn times(&self, n: u8) -> f64 { self.area() * n as f64 } }
 impl Shape for Wrap { fn area(&self) -> f64 { self.0 as f64 } }
 pub fn look(items: &[Item], text: &str) -> usize {
     let (small, minus, large, half, letter, yes, unit) = (200u8, -3i8, 1u128 << 100, 1.5f32, 'é', true, ());
@@ -419,10 +419,34 @@ pub fn look(items: &[Item], text: &str) -> usize {
     let part = &three.2[..1];
     let shape: Box<dyn Shape> = Box::new(Wrap(8));
     let path = std::path::PathBuf::from("/tmp/x");
+    let by = Three { a: 1, b: 1.5, c: 0 };
+    std::hint::black_box(&by);
     std::hint::black_box((&small, &minus, &large, &half, &letter, &yes, &unit, &three, &nested, &quoted, &some, &none));
     std::hint::black_box((&no_text, &first, &bad, &kinds, &levels, &map, &set, &tree, &letters, &ring, &count, &shared));
     std::hint::black_box((&cell, &counted, &bytes, &part, &shape, &path));
     text.len() // here
+}
+#[derive(Clone, Copy)]
+pub struct Three { pub a: u32, pub b: f32, pub c: u32 }
+impl Item {
+    pub fn cost(&self, more: Option<u32>) -> Option<u32> { Some(self.price + more.unwrap_or(0)) }
+    pub fn three(&self, by: Three) -> Three { Three { a: by.a + self.price, b: by.b * 2.0, c: 9 } }
+    pub fn pair(&self) -> (u8, u32) { (1, self.price) }
+    pub fn tag(&self) -> &str { "tag" }
+    pub fn title(&self) -> String { format!("item {}", self.price) }
+    pub fn half(&self) -> Option<f64> { Some(0.5) }
+    pub fn into_kind(self) -> Kind { self.kind }
+    pub fn fails(&self) -> u8 { panic!("never") }
+}
+pub trait Sum { fn sum_all(&self) -> u32; }
+impl Sum for [Item] { fn sum_all(&self) -> u32 { self.iter().map(|i| i.price).sum() } }
+impl Sum for str { fn sum_all(&self) -> u32 { self.bytes().map(u32::from).sum() } }
+#[test]
+fn all_is_compiled() {
+    let i = Item { price: 2, kind: Kind::Plain, next: None };
+    let _ = (i.cost(None), i.three(Three { a: 1, b: 1.5, c: 1 }).c, i.pair(), i.tag(), i.title(), i.half(), [i.clone()].sum_all());
+    let _ = ("a".sum_all(), Wrap(1).times(2), i.price == 7 && i.fails() == 1);
+    i.into_kind();
 }
 #[cfg(test)]
 mod tests {
@@ -502,6 +526,34 @@ fn values_look_like_rust(lldb: bool) {
         ("shape.0", "8"),
     ] {
         assert_eq!(a.eval(thread, code), value, "{code}");
+    }
+    let eight = if lldb { "8.0" } else { "8" };
+    for (code, value) in [
+        ("items[0].cost(some)", "Some(5)"),
+        ("items[0].cost(none).unwrap() + 1", "3"),
+        ("items[0].three(by).c + items[0].three(by).a", "12"),
+        ("items[0].pair().1", "2"),
+        ("items[0].tag().len()", "3"),
+        ("items[0].title() == \"item 2\"", "true"),
+        ("items[0].half()", "Some(0.5)"),
+        ("shape.area()", eight),
+        ("shape.times(2) == 16.0", "true"),
+        ("count.area() > 4.5", "false"),
+        ("items.sum_all()", "2"),
+        ("quoted.sum_all()", "239"),
+    ] {
+        assert_eq!(a.eval(thread, code), value, "{code}");
+    }
+    for (code, why) in [
+        ("items[0].into_kind()", "would use it up"),
+        ("items[0].fails()", "panicked"),
+        ("items[0].nothing()", "has no method `nothing`"),
+        ("shape.times()", "it takes 2 arguments, and 1 are given"),
+    ] {
+        let f = a.ask("stackTrace", json!({"threadId": thread}))["stackFrames"][0]["id"].clone();
+        let seq = a.send("evaluate", json!({"expression": code, "frameId": f}));
+        let said = a.answer(seq)["message"].as_str().unwrap_or("").to_owned();
+        assert!(said.contains(why), "{code}: {said}");
     }
 }
 

@@ -60,10 +60,11 @@ const LIMIT: Duration = Duration::from_secs(50);
 
 /// Requests whose answer is a list that has to be complete. They wait until the index has caught
 /// up with the files; the others are answered at once from the index and the text.
-const EXHAUSTIVE: [&str; 12] = [
+const EXHAUSTIVE: [&str; 13] = [
     "textDocument/references",
     "textDocument/implementation",
     "textDocument/rename",
+    "textDocument/prepareRename",
     "textDocument/prepareCallHierarchy",
     "callHierarchy/incomingCalls",
     "callHierarchy/outgoingCalls",
@@ -108,6 +109,8 @@ struct Engine {
     tried: Mutex<Option<(trial::Texts, Report)>>,
     /// The warning that the main workspace could not be indexed.
     unindexed: Mutex<Option<String>>,
+    /// When an index was last tried again that a missing target prevented.
+    retried: Mutex<Option<Instant>>,
 }
 
 fn main() -> std::process::ExitCode {
@@ -148,6 +151,7 @@ fn main() -> std::process::ExitCode {
         params: OnceLock::new(),
         tried: Default::default(),
         unindexed: Default::default(),
+        retried: Default::default(),
     });
     let _ = e.me.set(Arc::downgrade(&e));
     let idle = e.clone();
@@ -380,6 +384,22 @@ impl Engine {
                 if let Some(e) = r["error"].as_str()
                     && r["building"] != json!(true)
                 {
+                    // A target that was missing may be there now, and no file tells of it.
+                    let missing = e.contains("can't find crate for `core`") || e.contains("can't find crate for `std`");
+                    let mut retried = self.retried.lock().unwrap();
+                    if missing && retried.is_none_or(|at| at.elapsed() > IDLE / 6) {
+                        *retried = Some(Instant::now());
+                        let change = json!([{"uri": text::uri(&root.join("Cargo.toml")), "type": 2}]);
+                        ridx.notify("workspace/didChangeWatchedFiles", json!({"changes": change}));
+                        std::thread::sleep(Duration::from_millis(500));
+                        continue;
+                    }
+                    if missing {
+                        return Err(format!(
+                            "{} could not be indexed: the target that .cargo/config.toml names is not there for Rust {TOOLCHAIN}, which the index is made with; `rustup target add TARGET --toolchain {TOOLCHAIN}` adds it",
+                            root.display()
+                        ));
+                    }
                     let old = if r["indexed"] == json!(true) { "; answers come from an older index" } else { "" };
                     return Err(format!("{} could not be indexed{old}: {e}", root.display()));
                 }
@@ -389,7 +409,7 @@ impl Engine {
                 idle = None;
             } else if idle.get_or_insert_with(Instant::now).elapsed() > IDLE {
                 return Err(format!(
-                    "{} has no index, and none is being made; delete {} and run `semadex restart`",
+                    "{} has no index, and none is being made; delete {} and run `semadex stop`, then ask again",
                     root.display(),
                     root.join("target/ridx").display()
                 ));
