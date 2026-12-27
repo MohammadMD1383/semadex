@@ -85,12 +85,51 @@ fn owners(f: &mut File, n: P<Node>) -> Vec<P<Type>> {
             wanted = of.map(|of| declared_type(f, of));
         }
         Kind::CallExpression | Kind::NewExpression => constrained(f, p, n, &mut out),
+        Kind::PropertyAssignment if p.name() != Some(n) => {
+            let of = p.parent().and_then(|l| f.checker.get_contextual_type_exported(l, ContextFlags::None));
+            for s in of.map_or_else(Vec::new, |t| f.checker.get_property_symbols_from_contextual_type(p, t, true)) {
+                s.declarations().iter().filter_map(|d| d.type_node()).for_each(|t| written(f, t, &mut out, 0));
+            }
+        }
+        Kind::VariableDeclaration | Kind::Parameter | Kind::PropertyDeclaration if p.initializer() == Some(n) => {
+            p.type_node().into_iter().for_each(|t| written(f, t, &mut out, 0));
+        }
+        Kind::ReturnStatement => {
+            let t = ast::get_containing_function(p).and_then(|h| h.type_node());
+            t.into_iter().for_each(|t| written(f, t, &mut out, 0));
+        }
         _ => {}
+    }
+    if let Some(alias) = wanted.and_then(|t| t.alias()) {
+        alias.symbol().into_iter().flat_map(|s| s.declarations().iter()).filter_map(|d| d.type_node()).for_each(|t| written(f, t, &mut out, 0));
     }
     if let Some(t) = wanted {
         keyed(f, t, &mut out, 0);
     }
     out
+}
+
+/// The same by how the type is written: `keyof typeof all` is a plain union to the type checker.
+fn written(f: &mut File, t: P<Node>, out: &mut Vec<P<Type>>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    match t.kind() {
+        Kind::TypeOperator => {
+            if let Some(of) = key_of(t) {
+                out.push(f.checker.get_type_from_type_node_exported(of));
+            }
+        }
+        Kind::ParenthesizedType => t.type_node().into_iter().for_each(|t| written(f, t, out, depth + 1)),
+        Kind::UnionType => t.as_union_type_node().types().nodes().iter().for_each(|t| written(f, *t, out, depth + 1)),
+        Kind::IntersectionType => t.as_intersection_type_node().types().nodes().iter().for_each(|t| written(f, *t, out, depth + 1)),
+        Kind::TypeReference => {
+            let symbol = f.checker.get_symbol_at_location_exported(t.as_type_reference_node().type_name).map(|s| f.checker.skip_alias(s));
+            let alias = symbol.and_then(|s| s.declarations().iter().copied().find(|d| d.kind() == Kind::TypeAliasDeclaration));
+            alias.and_then(|d| d.type_node()).into_iter().for_each(|t| written(f, t, out, depth + 1));
+        }
+        _ => {}
+    }
 }
 
 /// The type of a variable before anything was found out about its value.
@@ -136,6 +175,7 @@ fn constrained(f: &mut File, call: P<Node>, n: P<Node>, out: &mut Vec<P<Type>>) 
     // `key: K` or `...keys: K[]`
     let of = |i: usize| d.parameters().get(i).or(d.parameters().last()).and_then(|p| p.type_node()).map(|t| if t.kind() == Kind::ArrayType { t.as_array_type_node().element_type } else { t });
     let Some(key) = of(i) else { return };
+    written(f, key, out, 0);
     let limit = named(key).and_then(|k| d.type_parameters().iter().find(|p| p.name().is_some_and(|n| n.text() == k)).copied()).and_then(|p| p.as_type_parameter_declaration().constraint);
     let Some(from) = limit.or(Some(key)).and_then(key_of).and_then(named) else { return };
     let given: Vec<P<Node>> = call.arguments().iter().enumerate().filter(|(j, _)| of(*j).and_then(named) == Some(from)).map(|(_, a)| *a).collect();
