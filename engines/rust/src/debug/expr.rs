@@ -152,7 +152,8 @@ const OF_JSON: [&str; 19] = [
     "as_f64",
     "as_bool",
 ];
-const AROUND: [&str; 9] = ["Box", "Rc", "Arc", "Cell", "RefCell", "Mutex", "RwLock", "Ref", "RefMut"];
+const AROUND: [&str; 12] =
+    ["Box", "Rc", "Arc", "Cell", "RefCell", "Mutex", "RwLock", "Ref", "RefMut", "MutexGuard", "RwLockReadGuard", "RwLockWriteGuard"];
 
 impl Reader<'_> {
     fn read(text: &str) -> Option<Val> {
@@ -321,6 +322,12 @@ fn settle(v: &mut Val, path: Option<&str>) {
                 settle(v, below(if held { format!("{path}.unwrap()") } else { format!("{path}.{n}") }).as_deref());
             }
         }
+        // No Rust, but ways that lead there in both debuggers.
+        K::Map(m) => m.iter_mut().enumerate().for_each(|(i, (k, v))| {
+            settle(k, below(format!("{path}.semadex_key{i}")).as_deref());
+            settle(v, below(format!("{path}.semadex_value{i}")).as_deref());
+        }),
+        K::Set(l) => l.iter_mut().enumerate().for_each(|(i, v)| settle(v, below(format!("{path}.semadex_key{i}")).as_deref())),
         _ => {}
     }
 }
@@ -753,6 +760,11 @@ impl Run<'_> {
             }
             None => self.open(v)?,
         };
+        // One that only wraps a list or a map mostly gives the entries of that.
+        let v = match v.k {
+            K::Made(_, _, mut fields) if fields.len() == 1 && !fields[0].0.starts_with('_') => self.open(fields.remove(0).1)?,
+            _ => v,
+        };
         match (v.k, at.k) {
             (K::List(l), K::Int(n, _)) => {
                 let len = l.len();
@@ -864,7 +876,10 @@ impl Run<'_> {
         if let syn::UnOp::Deref(_) = u.op {
             let v = self.eval(&u.expr)?;
             return Ok(match (&v.path, &v.k) {
-                (Some(p), K::Raw(_)) => self.ask(&format!("*{p}")).unwrap_or(v),
+                (Some(p), K::Raw(raw)) => {
+                    let guard = raw["type"].as_str().is_some_and(|t| t.starts_with("std::") && t.contains("Guard<"));
+                    if guard { self.open(v)? } else { self.ask(&format!("*{p}")).unwrap_or(v) }
+                }
                 _ => Val { lent: false, ..v },
             });
         }
@@ -1419,15 +1434,32 @@ impl Run<'_> {
         if r.is_err() && passes {
             return Ok(v);
         }
+        // Where an iterator of the library stands can't be looked into, so what it goes over is taken.
+        let hidden = |v: &Val| {
+            let K::Raw(raw) = &v.k else { return false };
+            let kind = raw["type"].as_str().unwrap_or("");
+            let name = super::value::bare(kind);
+            ["alloc::", "core::", "std::", "hashbrown::"].iter().any(|p| kind.starts_with(p))
+                && (name.contains("Iter") || matches!(name, "Values" | "Keys" | "Range" | "Drain" | "Map" | "Filter" | "Rev"))
+        };
         // Something around one value, such as `CachePadded`, which the program reaches through by `Deref`.
-        if r.is_err()
+        if r.as_ref().map_or(true, hidden)
             && own
-            && let K::Made(_, _, mut fields) = self.open(v)?.k
+            && let Ok(Val { k: K::Made(_, _, mut fields), .. }) = self.open(v)
             && fields.len() == 1
             && let Ok(inner) = self.open(fields.remove(0).1)
-            && let Ok(Some(v)) = given().and_then(|args| self.library(inner, &name, args))
+            && let Ok(args) = given()
         {
-            return Ok(v);
+            let of_path = |p: &str| of_path(p, &name, args.first().and_then(|a| self.open(a.clone()).ok()));
+            if let K::Str(p) = &inner.k
+                && kind.ends_with("PathBuf")
+                && let Some(v) = of_path(p)
+            {
+                return Ok(v);
+            }
+            if let Ok(Some(v)) = self.library(inner, &name, args) {
+                return Ok(v);
+            }
         }
         r
     }

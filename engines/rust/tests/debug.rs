@@ -434,6 +434,10 @@ pub fn look(items: &[Item], text: &str) -> usize {
     fn length(s: &str) -> usize { s.len() }
     let three_bytes = [1u8, 2, 3];
     std::hint::black_box((costs(&items[0], 1), total(&nested[0]), length(&quoted), total(&three_bytes)));
+    let priced = BTreeMap::from([(1u8, items[0].clone())]);
+    let (other, all_names) = (Mutex::new(5u8), std::sync::RwLock::new(vec!["n"]));
+    let (held, names) = (other.lock().unwrap(), all_names.read().unwrap());
+    std::hint::black_box((&priced, &held, &names));
     let gone = { let s = quoted.clone(); move || s };
     std::hint::black_box((more(1), title(&items[0], '.'), hit(), twice(2)));
     std::hint::black_box((&more, &title, &mut hit, &twice));
@@ -593,6 +597,10 @@ fn values_look_like_rust(lldb: bool) {
         ("more(5) + 1", "206"),
         ("title(&items[0], '!')", "\"2200!\""),
         ("hit()", "2"),
+        ("priced[&1].title()", "\"item 2\""),
+        ("priced.values().map(|i| i.pair().1).sum::<u32>()", "2"),
+        ("*held + 1", "6"),
+        ("names[0].len() + names.len()", "2"),
         ("costs(&items[0], 5)", "7"),
         ("items.iter().map(|i| costs(i, 1)).sum::<u32>()", "3"),
         ("total(&nested[0]) + length(&quoted)", "9"),

@@ -257,7 +257,7 @@ class SemadexGdb:
             return None
         all_ = list(semadex_first(p.children(), 3))
         for n, c in all_:
-            if len(all_) == 1 or n in ("value", "data", "pointer"):
+            if len(all_) == 1 or n in ("value", "data", "pointer") or n == "lock" and "Guard<" in self.name(t):
                 return c if isinstance(c, gdb.Value) else None
         return None
 
@@ -268,9 +268,17 @@ class SemadexGdb:
         return [(f.name or "", f.type) for f in v.type.strip_typedefs().fields()]
 
     def field(self, v, name):
+        # An entry of a map or set.
+        way = semadex_re.match(r"semadex_(key|value)(\d+)$", name)
         for _ in range(16):
             if v is None:
                 return None
+            p = gdb.default_visualizer(v) if way else None
+            if p is not None and hasattr(p, "children") and semadex_re.search(r"(Map|Set)(<|$)", self.name(v.type)):
+                i = int(way.group(2))
+                if getattr(p, "display_hint", lambda: None)() == "map":
+                    i = 2 * i + (way.group(1) == "value")
+                return next((c for _, c in semadex_first(p.children(), i, i + 1)), None)
             t = v.type.strip_typedefs()
             if t.code in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION):
                 names = [f.name for f in t.fields()]

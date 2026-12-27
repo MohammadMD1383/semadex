@@ -172,6 +172,9 @@ fn at(v: &Value, parts: &Parts, deep: usize, many: usize) -> String {
     let inner = match name {
         "Box" | "Rc" | "Arc" | "Cell" | "RefCell" | "UnsafeCell" | "Ref" | "RefMut" => field("value"),
         "Mutex" | "RwLock" => field("data"),
+        // What a lock gives leads to the lock.
+        "MutexGuard" | "RwLockWriteGuard" if kind.starts_with("std::") => field("lock"),
+        "RwLockReadGuard" if kind.starts_with("std::") => field("data"),
         "MaybeDangling" | "ManuallyDrop" => field("value").or(field("__0")),
         "NonNull" | "Unique" => field("pointer"),
         "PathBuf" | "Path" | "OsString" | "OsStr" => field("inner"),
@@ -184,6 +187,11 @@ fn at(v: &Value, parts: &Parts, deep: usize, many: usize) -> String {
     };
     if let Some(i) = inner {
         let value = at(i, parts, deep, many);
+        if name.ends_with("Guard") {
+            let value = value.trim_start_matches('&');
+            let held = ["Mutex(", "RwLock("].iter().find_map(|p| value.strip_prefix(p)?.strip_suffix(')'));
+            return format!("{name}({})", held.unwrap_or(value));
+        }
         if name == "Number" {
             let plain = ["PosInt(", "NegInt(", "Float("].iter().find_map(|p| value.strip_prefix(p)?.strip_suffix(')'));
             return plain.unwrap_or(value.trim_matches('"')).to_owned();
@@ -308,6 +316,13 @@ fn path(text: &str, from: usize) -> Option<(&str, Vec<Step<'_>>, usize)> {
     }
 }
 
+/// `semadex_value3`: which entry of a map, and whether it is the value or the key.
+fn entry_of(field: &str) -> Option<(usize, bool)> {
+    let r = field.strip_prefix("semadex_")?;
+    let (n, value) = r.strip_prefix("value").map(|n| (n, true)).or(r.strip_prefix("key").map(|n| (n, false)))?;
+    Some((n.parse().ok()?, value))
+}
+
 /// Follows the steps from a variable. Pointers, boxes, locks and the only variant with data are passed through.
 fn walk(start: Value, steps: &[Step], parts: &Parts) -> Option<Value> {
     let mut v = start;
@@ -339,6 +354,16 @@ fn walk(start: Value, steps: &[Step], parts: &Parts) -> Option<Value> {
                 return None;
             }
             left -= 1;
+            if let Step::Field(f) = s
+                && let Some((i, value)) = entry_of(f)
+                && text.contains("size=")
+                && let map = bare(&kind).ends_with("Map")
+                && (map || bare(&kind).ends_with("Set"))
+            {
+                let i = if map { 2 * i + usize::from(value) } else { i };
+                let mut all = parts(reference, i + 1);
+                break (i < all.len()).then(|| all.swap_remove(i))?;
+            }
             let wanted = |p: &Value| {
                 let n = p["name"].as_str().unwrap_or("");
                 match s {
@@ -355,7 +380,8 @@ fn walk(start: Value, steps: &[Step], parts: &Parts) -> Option<Value> {
             if let Some(i) = all.iter().position(wanted) {
                 break all.swap_remove(i);
             }
-            let through = |p: &Value| matches!(p["name"].as_str(), Some("value" | "data" | "pointer"));
+            let guard = kind.starts_with("std::") && kind.contains("Guard<");
+            let through = |p: &Value| matches!(p["name"].as_str(), Some("value" | "data" | "pointer")) || guard && p["name"] == "lock";
             let i = if all.len() == 1 { 0 } else { all.iter().position(through)? };
             v = all.swap_remove(i);
         };
@@ -365,7 +391,9 @@ fn walk(start: Value, steps: &[Step], parts: &Parts) -> Option<Value> {
 
 /// The highest index written in an expression.
 pub fn furthest(code: &str) -> Option<usize> {
-    code.split('[').skip(1).filter_map(|r| r.split_once(']')?.0.trim().parse().ok()).max()
+    let of_map = |w: &str| entry_of(w).map(|(i, _)| 2 * i + 1);
+    let entries = code.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter_map(of_map);
+    code.split('[').skip(1).filter_map(|r| r.split_once(']')?.0.trim().parse().ok()).chain(entries).max()
 }
 
 /// Evaluates with help for what debuggers can't do: entries of a `Vec`, `len()`, and comparing strings.
