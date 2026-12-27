@@ -260,6 +260,20 @@ fn tells_why_a_condition_fails() {
     assert!(why("i.price >").1.starts_with("SyntaxError"));
     // A generator doesn't see the variables of the function by itself.
     assert_eq!(why("any(i.price > n for n in [2])"), (true, String::new()));
+
+    // A condition that fails only sometimes (issue #308): `it` is `None` once, then has `.price`.
+    let partial = "class Item:\n    def __init__(self, price):\n        self.price = price\nfor it in [None, Item(5)]:\n    x = it\n";
+    let mut d = Debugger::new("partial", &[("p.py", partial)], &["python3", "p.py"], &[("p.py", 5, json!({"condition": "it.price > 1"}))]);
+    let mut msgs = vec![];
+    let stopped = loop {
+        let m = d.next();
+        msgs.extend(m["body"]["breakpoint"]["message"].as_str().map(|m| m.rsplit_once("fulfilled: ").unwrap().1.to_owned()));
+        if m["event"] == "stopped" || m["event"] == "terminated" {
+            break m["event"] == "stopped";
+        }
+    };
+    assert!(stopped);
+    assert_eq!(msgs, ["AttributeError: 'NoneType' object has no attribute 'price'"]);
 }
 
 #[test]

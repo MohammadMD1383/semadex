@@ -344,11 +344,57 @@ fn a_running_program_is_attached_to_and_let_go() {
 
 #[test]
 fn a_condition_that_fails_is_told() {
-    let mut a = Adapter::on(&[("a.js", "const other = 1;\nfunction f(n) {\n  return n + 1;\n}\nf(1);\nf(2);\nlet end = 3;\nend++;\n")]);
-    a.run(&["node", "a.js"], "a.js", json!([{"line": 3, "condition": "other == 1"}, {"line": 8}]));
-    let (stop, said) = a.next();
-    assert_eq!(a.place(&stop).0, "(anonymous) a.js:8");
-    assert!(said.len() == 1 && said[0].contains("a.js:3 does not stop") && said[0].contains("other is not defined"), "{said:?}");
+    let problems = |code: &str, breakpoints: Value| -> (Value, Vec<String>) {
+        let mut a = Adapter::on(&[("a.js", code)]);
+        a.run(&["node", "a.js"], "a.js", breakpoints);
+        let mut msgs = Vec::new();
+        loop {
+            let e = if a.events.is_empty() { a.read() } else { a.events.remove(0) };
+            match e["event"].as_str().unwrap() {
+                "breakpoint" => {
+                    if let Some(m) = e["body"]["breakpoint"]["message"].as_str() {
+                        msgs.push(m.to_owned());
+                    }
+                }
+                "stopped" | "exited" => return (e["body"].clone(), msgs),
+                _ => {}
+            }
+        }
+    };
+
+    // Outer variable not captured by closure (fails twice with same error -> reported once).
+    let code = "const other = 1;\nfunction f(n) {\n  return n + 1;\n}\nf(1);\nf(2);\nlet end = 3;\nend++;\n";
+    let (stop, msgs) = problems(code, json!([{"line": 3, "condition": "other == 1"}, {"line": 8}]));
+    assert_eq!(stop["reason"], "breakpoint");
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert!(msgs[0].contains("counts as not fulfilled: ReferenceError: other is not defined"), "{msgs:?}");
+    assert!(msgs[0].contains("outer variables"), "{msgs:?}");
+
+    // Typo in condition on a program that runs to completion (issue #308).
+    let (end, msgs) = problems("function f(n) {\n  return n + 1;\n}\nf(1);\nf(2);\n", json!([{"line": 2, "condition": "nope > 1"}]));
+    assert_eq!(end["exitCode"], 0);
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert!(msgs[0].contains("ReferenceError: nope is not defined"), "{msgs:?}");
+
+    // Syntax error in condition.
+    let (end, msgs) = problems("function f(n) {\n  return n + 1;\n}\nf(1);\n", json!([{"line": 2, "condition": "n >"}]));
+    assert_eq!(end["exitCode"], 0);
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert!(msgs[0].contains("counts as not fulfilled: SyntaxError"), "{msgs:?}");
+
+    // Condition that fails only sometimes (null item then valid item -> reports problem AND stops).
+    let items = "for (const it of [null, { price: 5 }]) {\n  const x = it;\n}\n";
+    let (stop, msgs) = problems(items, json!([{"line": 2, "condition": "it.price > 1"}]));
+    assert_eq!(stop["reason"], "breakpoint");
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert!(msgs[0].contains("counts as not fulfilled: TypeError"), "{msgs:?}");
+
+    // Different errors on successive runs report the last failed try.
+    let changing = "for (const it of [null, undefined]) {\n  const x = it;\n}\n";
+    let (end, msgs) = problems(changing, json!([{"line": 2, "condition": "it.price > 1"}]));
+    assert_eq!(end["exitCode"], 0);
+    assert_eq!(msgs.len(), 2, "{msgs:?}");
+    assert!(msgs[0].contains("null") && msgs[1].contains("undefined"), "{msgs:?}");
 }
 
 #[test]
