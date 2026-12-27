@@ -695,7 +695,9 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   panic. Values are shown as Rust writes them. It needs GDB 14 or newer, or `lldb-dap` of LLVM 18 or newer, which
   comes with Xcode's command line tools. There the system may ask for a password until `sudo DevToolsSecurity -enable`
   has allowed debugging. With GDB, programs that the debugged one starts are followed: a breakpoint in your program also
-  stops there when a test runs it. With LLDB, and so on macOS, join them with `debug attach`. `debug attach PID --at src/lib.rs:12` joins a program that runs already, and `debug stop`
+  stops there when a test runs it. With LLDB, and so on macOS, join them with `debug attach`. `debug eval` takes paths, indexes and
+  arithmetic, and calls functions and methods, also those of traits, through boxes and on slices:
+  `debug eval 'shapes[1].area() * 2.0'`. `debug attach PID --at src/lib.rs:12` joins a program that runs already, and `debug stop`
   lets it run on. On Linux that may need `kernel.yama.ptrace_scope=0` or root.
 - Code for other platforms or features is covered by naming those builds in `Cargo.toml`. Then `check` compiles all of
   them, usages and definitions come from all of them, and a rename changes them together:
@@ -719,12 +721,14 @@ Known gaps:
 
 - Refactorings other than a rename see one set of features and one platform. They are compiled for all `builds` before
   they are shown, and refused if one of them breaks.
-- About one in five refactorings is refused, mostly because of the borrow checker, private fields, or names that
-  are not known at the new place. The refusal has the compiler's words.
+- About one in ten refactorings is refused, mostly because of the borrow checker or because the result would run code
+  another number of times or in another order. The refusal has the compiler's words or the reason.
 - With `rust-project.json`, libraries and their build variables are as exact as that file is, and code that the other
   build tool generates has to be there. A library that doesn't compile is named. Write the file again when dependencies change.
 - LLDB follows one program. To look into one that it starts, use `debug attach PID`, or start that program itself with
   the arguments it gets. GDB follows both.
+- While debugging, only functions that are in the program can be called: a generic one only for types that the code uses
+  it with, and one that nothing calls not at all. Those that take a value for themselves, such as `into_iter`, are refused.
 - Projects that need a compiler newer than Rust 1.101.0 can't be indexed. Those on a nightly compiler can, as far as
   that version knows the unstable features they use. The plugin moves on with each release of Rust.
 

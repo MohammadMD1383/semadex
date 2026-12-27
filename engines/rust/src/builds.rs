@@ -594,7 +594,7 @@ fn common(a: (usize, usize), b: (usize, usize)) -> Option<(usize, usize)> {
     (c.0 < c.1).then_some(c)
 }
 
-fn add_calls(all: &mut Value, more: Value) {
+pub fn add_calls(all: &mut Value, more: Value) {
     let more = more.as_array().cloned().unwrap_or_default();
     let place = |c: &Value| json!([c["from"]["uri"], c["from"]["selectionRange"]["start"]]);
     for m in more {
