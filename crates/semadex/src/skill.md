@@ -20,8 +20,8 @@ comments, configuration and plain words.
 4. **Don't guess an API.** `semadex complete src/cart.ts:40:1 --expr 'cart.'` lists the members of `cart` on that
    line, without touching the file. The line has to be inside the
    function where `cart` is known; its name does too: `semadex complete 'Cart#total' --expr 'this.'`.
-5. **Edit** with any tool, or let semadex do it: `semadex rename 'Cart#total' sum`, `semadex rename src/a.ts src/b/a.ts`,
-   and `fixes` for the rest. On a declared name, `semadex fixes src/cart.ts:12:total`, it can change
+5. **Edit** with any tool, or let semadex do it: `semadex rename 'Cart#total' sum`, `semadex rename src/a.ts src/b/a.ts`
+   (`A.java` to `A.kt` turns it into Kotlin), and `fixes` for the rest. On a declared name, `semadex fixes src/cart.ts:12:total`, it can change
    the signature, move or delete; on lines, `semadex fixes src/cart.ts:12-20`, it extracts. It lists what is possible,
    and `--pick 2` shows that one as a diff. With `--apply` a command writes its change, all files or none. A rename
    leaves most comments, documents and names in strings alone, so search for the old name afterwards.

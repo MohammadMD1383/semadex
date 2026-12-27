@@ -123,16 +123,12 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   saved by the editor in the encoding it uses for them.
 - **Directories compiled by several modules**: a Gradle module can compile source directories that
   belong to another module (`compileJava { source "../new/src/main/java" }`,
-  `srcDir "../new/src/main/java"`). In that module, and in modules that depend on it, uses of
-  those classes are not checked, and completion and navigation do not find them. A file that
-  imports static members of such a class, or a class that extends or implements one, can use a
-  name that does not exist without any error: unresolved static imports and supertypes switch
-  these checks off, and the error about the import or the supertype itself is gone. A member type
-  that does not exist (`Shared.Gone` after `import demo.Shared`) and ambiguity between a member
-  imported from such a class and another name are not reported either. The classes are still
+  `srcDir "../new/src/main/java"`). In that module, and in modules that depend on it, those classes
+  are found, completed and checked like others. What their own code uses is resolved with the
+  dependencies of the module that has the folder. The classes are still
   reported as unresolved unless the `main` or `test` source set declares the directory as a plain
   path: not when the path is lazy (a provider, a closure, `files(...)`) or a single file, or a
-  filter is written as code. The same goes for members the class inherits, for a module with a
+  filter is written as code. The same goes for a module with a
   `module-info.java`, and before Gradle 6.3. The import assumes that a module compiles the
   directories it declares and ships the classes, and that the files that use them are compiled
   only by their own module. Where that is false, a name that Gradle cannot find is not reported:

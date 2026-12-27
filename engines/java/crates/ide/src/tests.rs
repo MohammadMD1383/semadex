@@ -1167,16 +1167,42 @@ class Use { Foo make() { return new Foo(1); } }
     assert_eq!(incoming.len(), 1);
     assert_eq!(incoming[0].target.name, "make");
 
-    // 写了多个构造器时不知道指哪个；接口也不是调用层级的起点
-    for text in [
-        "class Fo$0o { Foo() {} Foo(int x) {} }",
-        "interface Fo$0o {}",
+    // 接口不是调用层级的起点
+    let fx = fixture("interface Fo$0o {}");
+    assert!(hierarchy::prepare_call_hierarchy(&fx.db, position(&fx)).is_none());
+}
+
+/// semadex: a class with several constructors is asked for all of them, and `C::new` is a call of
+/// the one that it chooses.
+#[test]
+fn callers_of_constructors() {
+    let text = r#"
+import java.util.function.*;
+class Foo { Foo(int x) {} Foo() { this(0); } }
+class Sub extends Foo { Sub() { super(1); } }
+class Use {
+    Foo made() { return new Foo(1); }
+    IntFunction<Foo> reference() { return Foo::new; }
+    Supplier<Foo> other() { return Foo::new; }
+    Foo typed(Foo foo) { return foo; }
+}
+"#;
+    for (place, expected) in [
+        ("class Foo", "Foo, Sub, made, other, reference"),
+        ("Foo(int x)", "Foo, Sub, made, reference"),
+        ("Foo() {", "other"),
     ] {
-        let fx = fixture(text);
-        assert!(
-            hierarchy::prepare_call_hierarchy(&fx.db, position(&fx)).is_none(),
-            "{text}"
-        );
+        let at = text.find(place).unwrap() + place.find("Foo").unwrap();
+        let fx = fixture(&format!("{}$0{}", &text[..at + 1], &text[at + 1..]));
+        let items = hierarchy::prepare_call_hierarchy(&fx.db, position(&fx)).unwrap();
+        let key = items[0].key.clone().unwrap();
+        let mut found: Vec<String> =
+            hierarchy::incoming_calls(&fx.db, hir::Platform::of_workspace(&fx.db), &key)
+                .into_iter()
+                .map(|call| call.target.name.to_string())
+                .collect();
+        found.sort();
+        assert_eq!(found.join(", "), expected, "{place}");
     }
 }
 

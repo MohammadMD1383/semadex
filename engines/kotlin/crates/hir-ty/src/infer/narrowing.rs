@@ -61,7 +61,15 @@ impl Inferrer<'_> {
                 // semadex: a class can have an operator `not`.
                 Some(operand) if is_leaf_condition(operand) => {
                     let ty = self.expression(operand, None);
-                    if self.operator_result(&ty, "not", Vec::new()).is_none() {
+                    if self
+                        .implicit_call(
+                            syntax::token(node, "!").map(TextRange::of),
+                            &ty,
+                            "not",
+                            Vec::new(),
+                        )
+                        .is_none()
+                    {
                         self.check_condition(operand, &ty);
                     }
                     self.leaf_narrowing(operand).negated()
@@ -121,13 +129,18 @@ impl Inferrer<'_> {
                     .map(|operand| self.expression(*operand, None))
                     .collect();
                 // semadex: `a < b` needs `compareTo`.
-                let compares = ["<", ">", "<=", ">="]
+                let sign = ["<", ">", "<=", ">="]
                     .into_iter()
-                    .any(|token| has_token(node, token));
-                if let ([left, _], [left_type, right_type], true) =
-                    (&operands[..], &types[..], compares)
+                    .find_map(|token| syntax::token(node, token));
+                if let ([left, _], [left_type, right_type], Some(sign)) =
+                    (&operands[..], &types[..], sign)
                     && self
-                        .operator_result(left_type, "compareTo", vec![right_type.clone()])
+                        .implicit_call(
+                            Some(TextRange::of(sign)),
+                            left_type,
+                            "compareTo",
+                            vec![right_type.clone()],
+                        )
                         .is_none()
                 {
                     self.check_operator(node, *left, left_type, "compareTo");
@@ -184,6 +197,7 @@ impl Inferrer<'_> {
         };
         let is_not_equal = has_token(node, "!=") || has_token(node, "!==");
         self.check_compared((left, &types[0]), (right, &types[1]));
+        self.record_equality(node, &types[0], &types[1]);
         let compared = match (left.kind(), right.kind()) {
             (_, "null_literal") => Some((left, &types[0])),
             ("null_literal", _) => Some((right, &types[1])),
@@ -275,6 +289,11 @@ impl Inferrer<'_> {
             for other in rest {
                 let ty = self.expression(*other, None);
                 self.check_membership((operand, &operand_type), (*other, &ty));
+                let sign = syntax::token(node, "in").or_else(|| syntax::token(node, "!in"));
+                if let Some(sign) = sign {
+                    let given = vec![operand_type.clone()];
+                    self.implicit_call(Some(TextRange::of(sign)), &ty, "contains", given);
+                }
             }
             return Narrowing::default();
         }

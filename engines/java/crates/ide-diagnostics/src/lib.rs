@@ -19,6 +19,7 @@ pub use field_local::{fields_to_locals, FieldToLocal};
 pub use language_level::language_level;
 pub use loops::string_concat_in_loops;
 pub use may_be_static::methods_that_may_be_static;
+pub use nullness::{is_null_marked, method_nullness};
 pub use optionals::unchecked_optional_get_diagnostics;
 pub use probable_bugs::probable_bug_diagnostics;
 pub use redundancy::{redundancy_fixes, RedundancyFix};
@@ -816,6 +817,13 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     continue
                 }
                 InferDiagnosticKind::UnresolvedName { name } => unresolved_name(name),
+                InferDiagnosticKind::NotAValue { name, is_package } => (
+                    match is_package {
+                        true => format!("`{name}` is a package, not a value"),
+                        false => format!("`{name}` is a type, not a value"),
+                    },
+                    DiagnosticCode::UnresolvedName,
+                ),
                 InferDiagnosticKind::UnresolvedField { name, receiver } => {
                     unresolved_field(name, receiver)
                 }
@@ -1806,6 +1814,19 @@ fn import_diagnostics(
             }
         }
 
+        // semadex: the class, and those around it, have to be in reach and called by their own names.
+        let class_segments = &segments[..segments.len() - usize::from(is_static && !on_demand)];
+        if let Some((message, code)) = import_out_of_reach(db, file, class_segments) {
+            out.push(Diagnostic {
+                range: name.syntax().text_range(),
+                message,
+                severity: Severity::Error,
+                code,
+                unused: false,
+            });
+            continue;
+        }
+
         // 单个静态导入 `import static Type.member;`：成员必须存在并且是静态的。
         // 按需导入（`Type.*`）没法逐个确认，不在这里检查。
         if is_static && !on_demand {
@@ -1817,6 +1838,7 @@ fn import_diagnostics(
                     platform,
                     class,
                     last.as_str(),
+                    hir::file_scope(db, file).package(),
                     name.syntax().text_range(),
                     out,
                 );
@@ -2049,6 +2071,62 @@ fn borrowed_import(
         })
 }
 
+/// semadex: whether an import may name what has these modifiers: nothing private, also not what the
+/// file itself declares, and only the package's own of what isn't public.
+fn is_importable(flags: hir::Modifiers, declared_in: &str, package: &str) -> bool {
+    match flags.visibility() {
+        hir::Visibility::Public => true,
+        hir::Visibility::Private => false,
+        hir::Visibility::Package | hir::Visibility::Protected => declared_in == package,
+    }
+}
+
+/// semadex: what is wrong with the class that an import names: it can't be reached from the file,
+/// or has another name (`Child.Inner` for the `Inner` that `Child` inherits).
+fn import_out_of_reach(
+    db: &dyn Db,
+    file: SourceFile,
+    segments: &[hir::Name],
+) -> Option<(String, DiagnosticCode)> {
+    let scope = hir::file_scope(db, file);
+    let package = scope.package();
+    let class = hir::resolve_qualified_class_visible(db, file, segments)?;
+    let mut names = Vec::new();
+    let mut current = Some(class);
+    let mut hidden = None;
+    while let Some(class) = current {
+        let data = hir::class_header(db, class)?;
+        if !is_importable(data.flags, data.package(), package) {
+            hidden = Some((class, data.clone()));
+        }
+        names.push(data.name.clone());
+        current = hir::outer_class(db, class);
+    }
+    names.reverse();
+    if package.contains('\\') || names.iter().any(|name| name.contains('\\')) {
+        return None;
+    }
+    if !segments.ends_with(&names) {
+        let own = hir::class_header(db, class)?.package().replace('/', ".");
+        let name = names.join(".");
+        return Some((
+            format!("An import has to use the class's own name, `{own}.{name}`"),
+            DiagnosticCode::UnresolvedImport,
+        ));
+    }
+    let (class, data) = hidden?;
+    let owner = typeck::type_owner_name(db, class);
+    let name = &data.name;
+    let message = match data.flags.visibility() {
+        hir::Visibility::Private => format!("`{name}` has private access in `{owner}`"),
+        hir::Visibility::Protected => format!("`{name}` has protected access in `{owner}`"),
+        _ => {
+            format!("`{name}` is not public in `{owner}`; cannot be accessed from outside package")
+        }
+    };
+    Some((message, DiagnosticCode::InaccessibleMember))
+}
+
 /// 单个静态导入 `import static Type.member;` 的成员检查：成员必须存在，并且至少有一个
 /// 同名的静态字段 / 方法（成员类型也算）。继承来的静态成员同样合法。
 ///
@@ -2059,23 +2137,38 @@ fn static_import_member(
     platform: hir::Platform,
     class: hir::ClassId,
     member: &str,
+    package: &str,
     range: TextRange,
     out: &mut Vec<Diagnostic>,
 ) {
     if !hierarchy_is_resolved(db, class) || typeck::lombok_involved(db, class) {
         return;
     }
+    // semadex: `None` when the modifiers aren't known.
+    let mut hidden: Option<bool> = Some(true);
+    let mut seen = |flags: Option<hir::Modifiers>, owner: hir::ClassId| {
+        let declared_in = hir::class_header(db, owner).map(|it| it.package().to_owned());
+        let is_hidden = flags
+            .zip(declared_in)
+            .map(|(flags, declared_in)| !is_importable(flags, &declared_in, package));
+        hidden = hidden.zip(is_hidden).map(|(all, this)| all && this);
+    };
     let receiver = hir::Ty::class(class);
     let mut found = false;
     let mut is_static = false;
     if let Some(field) = hir::lookup_field(db, platform, &receiver, member) {
         found = true;
+        seen(hir::field_flags(db, field.id), field.id.class);
         // 拿不到修饰符时从宽当成静态
         is_static |= hir::field_flags(db, field.id).is_none_or(|flags| flags.is_static());
     }
     let methods = hir::lookup_methods(db, platform, &receiver, member);
     if !methods.is_empty() {
         found = true;
+        for method in &methods {
+            let flags = hir::method_data(db, method.id).map(|data| data.flags);
+            seen(flags, method.id.class);
+        }
         is_static |= methods.iter().any(|method| {
             hir::method_data(db, method.id).is_some_and(|data| data.flags.is_static())
         });
@@ -2083,9 +2176,21 @@ fn static_import_member(
     // 成员类型：静态导入一个静态嵌套类型（含接口里隐式 static 的成员类型）才是合法的；
     // 非静态成员类型要靠外层实例，静态导入找不到它。
     if let Some(member_class) = hir::member_type(db, class, member) {
-        if hir::class_header(db, member_class).is_some_and(|data| data.flags.is_static()) {
-            return;
+        if let Some(data) = hir::class_header(db, member_class) {
+            if data.flags.is_static() && is_importable(data.flags, data.package(), package) {
+                return;
+            }
         }
+    }
+    if found && is_static && hidden == Some(true) {
+        out.push(Diagnostic {
+            range,
+            message: format!("`{member}` can't be imported: it isn't accessible from here"),
+            severity: Severity::Error,
+            code: DiagnosticCode::InaccessibleMember,
+            unused: false,
+        });
+        return;
     }
     if found && is_static {
         return;
@@ -3626,10 +3731,11 @@ class JC implements IB { void m() { JC.super.g("x"); } }
     #[test]
     fn classes_borrowed_from_another_module_are_not_reported_missing() {
         use DiagnosticCode::{
-            ConflictingImport, UnresolvedImport, UnresolvedMethod, UnresolvedName, UnresolvedType,
+            ConflictingImport, InaccessibleMember, UnresolvedField, UnresolvedImport,
+            UnresolvedMethod, UnresolvedName, UnresolvedType,
         };
         let cases: &[(&str, &str, &[DiagnosticCode])] = &[
-            ("/m1/a/Single.java", "import demo.Shared; class Single { Shared s; Object o = Shared.K; Object p = new Shared().nope(); }", &[]),
+            ("/m1/a/Single.java", "import demo.Shared; class Single { Shared s; Object o = Shared.K; Object p = new Shared().nope(); }", &[UnresolvedMethod]),
             ("/m1/a/OnDemand.java", "import demo.*; class OnDemand { @Mark Shared s; Object o = Shared.K; Shared.Inner i; }", &[]),
             ("/m1/a/Static.java", "import static demo.Shared.K; import static demo.Shared.f; import static demo.Shared.Inner; class Static { Object o = K; Inner i; }", &[]),
             ("/m1/a/StaticOnDemand.java", "import static demo.Shared.*; class StaticOnDemand { Object o = K; Inner i; }", &[]),
@@ -3638,28 +3744,28 @@ class JC implements IB { void m() { JC.super.g("x"); } }
             ("/m1/demo/Same.java", "class Same { @Mark Shared s; Object o = Shared.K; Shared.Inner i; Hidden h; Object c = Shared.class; Runnable r = Shared::f; java.util.function.Supplier<Shared> n = Shared::new; }", &[]),
             ("/m2/a/App.java", "import demo.Shared; class App { Shared s; }", &[]),
             ("/m1/a/Missing.java", "import demo.Nope; class Missing { Absent a; Object o = demo.Gone.K; Object p = Gone.K; }", &[UnresolvedImport, UnresolvedType, UnresolvedName, UnresolvedName]),
-            ("/m1/a/MissingMember.java", "import demo.Shared.Nope; import static demo.Shared.nope; import static demo.Shared.instance; import static demo.Shared.secret; class MissingMember {}", &[UnresolvedImport; 4]),
+            ("/m1/a/MissingMember.java", "import demo.Shared.Nope; import static demo.Shared.nope; import static demo.Shared.instance; import static demo.Shared.secret; class MissingMember {}", &[UnresolvedImport, UnresolvedImport, UnresolvedImport, InaccessibleMember]),
             ("/m1/demo/Value.java", "class Value { Object o = Shared; Object p = demo.Shared; Shared.Nope n; }", &[UnresolvedName, UnresolvedName, UnresolvedType]),
             ("/m1/a/Members.java", "import demo.Shared; class Members { Object a = Shared.Inner.class, b = demo.Shared.Inner.class; Runnable r = Shared.Inner::new; }", &[]),
-            ("/m1/a/NoMember.java", "import demo.*; class NoMember { Object a = Shared.Gone.class, b = demo.Shared.Gone.class; Runnable r = Shared.Gone::new; }", &[UnresolvedName; 3]),
+            ("/m1/a/NoMember.java", "import demo.*; class NoMember { Object a = Shared.Gone.class, b = demo.Shared.Gone.class; Runnable r = Shared.Gone::new; }", &[UnresolvedField; 3]),
             ("/m1/a/Clash.java", "import demo.Shared; import other.Shared; class Clash {}", &[ConflictingImport]),
             ("/m1/b/Local.java", "import demo.Shared; class Local {} class Shared {}", &[ConflictingImport]),
 ("/m1/a/Inherits.java", "import demo.Plain; import demo.Holder; class Inherits extends Holder { Plain.OnlyHere a; static class Nested { Plain.OnlyHere b; } }", &[]),
-            ("/m1/a/ThisSuper.java", "import demo.*; class ThisSuper { Object a = Shared.Gone.this; String b = demo.Shared.Gone.super.toString(); }", &[UnresolvedName; 2]),
-            ("/m1/a/StarClash.java", "import demo.sub.*; import other.*; class StarClash { Deep d; }", &[UnresolvedImport]),
-            ("/m1/a/Inaccessible.java", "import demo.Hidden; class Inaccessible {}", &[UnresolvedImport]),
+            ("/m1/a/ThisSuper.java", "import demo.*; class ThisSuper { Object a = Shared.Gone.this; String b = demo.Shared.Gone.super.toString(); }", &[UnresolvedField; 2]),
+            ("/m1/a/StarClash.java", "import demo.sub.*; import other.*; class StarClash { Deep d; }", &[UnresolvedType]),
+            ("/m1/a/Inaccessible.java", "import demo.Hidden; class Inaccessible {}", &[InaccessibleMember]),
             ("/m1/a/Excluded.java", "import demo.skip.Excluded; class Excluded1 {}", &[UnresolvedImport]),
             ("/m1/extra/OtherSet.java", "import demo.Shared; class OtherSet {}", &[UnresolvedImport]),
             ("/m2/tests/OfTest.java", "import demo.Shared; class OfTest {}", &[]),
             ("/m1/a/BinaryName.java", "import demo.Shared$Inner; class BinaryName {}", &[UnresolvedImport]),
-            ("/m1/a/Inherited.java", "import demo.Child.Inner; import static demo.Child.K; class Inherited {}", &[UnresolvedImport; 2]),
+            ("/m1/a/Inherited.java", "import demo.Child.Inner; import static demo.Child.K; class Inherited {}", &[UnresolvedImport]),
             ("/m2/a/First.java", "import static demo.Twice.FIRST; class First {}", &[]),
             ("/m1/a/Twice.java", "import demo.Twice; class Twice1 {}", &[UnresolvedImport]),
             ("/m1/tests/InTest.java", "import demo.Shared; class InTest { Shared s; }", &[]),
             ("/m3/a/Other.java", "import demo.Shared; class Other { Object o = Shared.K; }", &[UnresolvedImport, UnresolvedName]),
             ("/m2/a/Deep.java", "import demo.sub.Deep; class Deep1 {}", &[]),
-            ("/m5/a/Before.java", "import demo.Shared; import demo.Shared.Inner; import demo.sub.Deep; class Before {}", &[UnresolvedImport; 2]),
-            ("/m5/a/Star.java", "import demo.sub.*; class Star { Deep d; }", &[UnresolvedType]),
+            ("/m5/a/Before.java", "import demo.Shared; import demo.Shared.Inner; import demo.sub.Deep; class Before {}", &[UnresolvedImport]),
+            ("/m5/a/Star.java", "import demo.sub.*; class Star { Deep d; }", &[]),
             ("/m7/a/Modular.java", "import demo.Shared; class Modular {}", &[UnresolvedImport]),
             ("/m8/a/ClassDir.java", "import demo.Shared; import demo.Child; class ClassDir {}", &[UnresolvedImport]),
             ("/m4/a/Sees.java", "import demo.Shared; import demo.Nope; class Sees { Object o = new Shared().nope(); }", &[UnresolvedImport, UnresolvedMethod]),
@@ -10486,7 +10592,8 @@ public class Handles {
             .filter(|(_, code, _)| *code == DiagnosticCode::InaccessibleMember)
             .map(|(path, _, text)| (path.as_str(), text.as_str()))
             .collect();
-        assert_eq!(inaccessible, [("/b/Use.java", "drop")], "{errors:#?}");
+        let expected = [("/b/Use.java", "a.Handles.drop"), ("/b/Use.java", "drop")];
+        assert_eq!(inaccessible, expected, "{errors:#?}");
         assert!(
             errors
                 .iter()
@@ -19274,7 +19381,7 @@ class Main {
     }
 
     /// 跨包引用包私有的顶层类 / 成员类型，以及不满足访问规则的 protected 成员类型（#308）。
-    /// javac 在 import 行和每次使用处都报错；这里只在使用处报。
+    /// semadex: in the import and at each use, as javac.
     #[test]
     fn reports_inaccessible_types_across_packages() {
         let errors = errors_in_all_files(
@@ -19300,6 +19407,11 @@ class D { A.N n; P.M m; }
         assert_eq!(
             errors,
             [
+                (
+                    "/app/b/C.java".to_owned(),
+                    DiagnosticCode::InaccessibleMember,
+                    "app.a.S".to_owned()
+                ),
                 (
                     "/app/b/C.java".to_owned(),
                     DiagnosticCode::InaccessibleMember,
@@ -19383,6 +19495,101 @@ class Sub extends P {
 "#,
         );
         assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// semadex: as javac: private ones can't be imported anywhere, and a class only by its own name.
+    #[test]
+    fn imports_of_what_is_out_of_reach_are_reported() {
+        let errors = errors_in_all_files(
+            r#"
+//- /app/a/Shared.java
+package app.a;
+import app.a.Shared.Own;
+import app.a.Shared.Near;
+import static app.a.Shared.near;
+public class Shared {
+    private static int secret;
+    static int near;
+    protected static int kept;
+    public static int open;
+    public static class Inner { }
+    private static class Own { }
+    static class Near { }
+}
+//- /app/a/Child.java
+package app.a;
+public class Child extends Shared { }
+//- /app/b/Use.java
+package app.b;
+import app.a.Child.Inner;
+import app.a.Shared.Near;
+import static app.a.Shared.secret;
+import static app.a.Shared.near;
+import static app.a.Shared.kept;
+import static app.a.Shared.open;
+import static app.a.Child.open;
+import static app.a.Shared.Near.*;
+import static app.a.Child.Inner;
+class Use { }
+"#,
+        );
+        let found: Vec<String> = errors
+            .iter()
+            .map(|(path, code, text)| format!("{path} {code:?} {text}"))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "/app/a/Shared.java InaccessibleMember app.a.Shared.Own",
+                "/app/b/Use.java UnresolvedImport app.a.Child.Inner",
+                "/app/b/Use.java InaccessibleMember app.a.Shared.Near",
+                "/app/b/Use.java InaccessibleMember app.a.Shared.secret",
+                "/app/b/Use.java InaccessibleMember app.a.Shared.near",
+                "/app/b/Use.java InaccessibleMember app.a.Shared.kept",
+                "/app/b/Use.java InaccessibleMember app.a.Shared.Near",
+            ]
+        );
+    }
+
+    /// semadex: `Object o = String;`
+    #[test]
+    fn a_type_or_a_package_is_no_value() {
+        let errors = errors_in_all_files(
+            r#"
+//- /app/a/Color.java
+package app.a;
+enum Color { RED, Text }
+class Text { static int size; static class Part { } static int of(Object it) { return 1; } }
+class Use {
+    Object a = Text;
+    Object b = app.a.Text;
+    Object c = app.a;
+    Object d = Text.Part;
+    int e = Text.of(Text) + Text.size;
+    Object f = Text.class;
+    boolean g(Color color, Object it) {
+        switch (color) { case RED: return true; case Text: return false; }
+        if (it instanceof Text) { return Text; }
+        return ((Text) it) == null;
+    }
+}
+"#,
+        );
+        let found: Vec<String> = errors
+            .iter()
+            .map(|(_, code, text)| format!("{code:?} {text}"))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "UnresolvedName Text",
+                "UnresolvedName Text",
+                "UnresolvedName a",
+                "UnresolvedName Part",
+                "UnresolvedName Text",
+                "UnresolvedName Text",
+            ]
+        );
     }
 
     /// 别的类的私有成员类型在类外也访问不到。
@@ -22422,8 +22629,48 @@ class Main {
 
     /// semadex: code of well-known projects that compiles, cut down to what was reported wrongly.
     #[test]
+    fn a_class_that_never_fits_is_told_without_its_type_arguments() {
+        let code = r#"
+interface Shelf<T> { static <T> Shelf<T> of() { return null; } }
+class Wide<T> implements Shelf<T> { static <T> Shelf<T> hidden(Shelf<? extends T> it) { return it == null ? null : null; } }
+class Tall<T> implements Shelf<T> {}
+class Main {
+    Wide<String> a = Shelf.of();
+    Wide<String> b = Wide.hidden(new Wide<>());
+    Wide<String> c = new Tall<>();
+    String d = Shelf.of();
+    Shelf<String> e = new Tall<>();
+    Shelf<String> f = Wide.hidden(new Wide<>());
+    Object g = Shelf.of();
+    <T> T any() { return null; }
+    Wide<String> h = any();
+}
+"#;
+        let found = check(code);
+        let found: Vec<_> = found
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .collect();
+        assert_eq!(found.len(), 4, "{found:?}");
+    }
+
+    #[test]
     fn what_well_known_projects_write_is_right() {
         let cases = [
+            (
+                "two functions that give different types where the parameter takes less",
+                r#"
+interface Fn<A, B> { B apply(A a); }
+class Main {
+    static class Name {}
+    static class Emp { Name name() { return null; } }
+    static final Fn<Emp, String> FIRST = e -> "";
+    static <U, T> T of(Fn<? super U, ? extends T> a, Fn<? super U, ? extends T> b) { return null; }
+    static <U, T> T all(Fn<? super U, ? extends T>... all) { return null; }
+    void run() { Object a = Main.<Object>of(null, null); of(FIRST, Emp::name); all(FIRST, Emp::name); }
+}
+"#,
+            ),
             (
                 "a functional interface that inherits its method from a generic one",
                 r#"

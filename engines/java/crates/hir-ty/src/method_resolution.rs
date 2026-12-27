@@ -602,7 +602,18 @@ impl Call {
             }
             let formal = self.formal_param_ty(idx);
             if !*is_functional {
-                return formal == Ty::TypeParam(param) || !mentions(&formal);
+                // semadex: `Function<A, ? extends V>` takes a function that gives less than `V`
+                let only_below = |arg: &Ty| match arg {
+                    Ty::Wildcard(crate::ty::Wildcard::Extends(bound)) => {
+                        **bound == Ty::TypeParam(param) || !mentions(bound)
+                    }
+                    other => !mentions(other),
+                };
+                return match &formal {
+                    Ty::TypeParam(_) => true,
+                    Ty::Class(_, args) => args.iter().all(only_below),
+                    _ => !mentions(&formal),
+                };
             }
             match functional_sig(db, platform, &formal) {
                 Some((_, ret)) => ret == Ty::TypeParam(param) || !mentions(&ret),

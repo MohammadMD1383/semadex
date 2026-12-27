@@ -11,7 +11,10 @@
 //!   without an import (same package, or a star import) gets one; and the
 //!   moved file gets imports of what it used from its old package.
 
-use hir::{FileId, ItemKind, ItemLocation, RootDatabase, SourceDatabase};
+use hir::{
+    FileId, ItemKind, ItemLocation, RootDatabase, Signature, SourceDatabase, SourceFile,
+    SourceSetId,
+};
 use intern::Path;
 use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{Parse, SyntaxNode, TextRange, named_children};
@@ -30,6 +33,100 @@ pub struct FileMove {
     /// The package its new directory implies; `None` outside every source
     /// root.
     pub new_directory_package: Option<Path>,
+    /// semadex: what its new directory is compiled with.
+    pub new_source_set: Option<SourceSetId>,
+}
+
+/// semadex: a use of `name` that a move takes out of its sight.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct OutOfSight {
+    pub file: FileId,
+    pub offset: u32,
+    pub name: String,
+}
+
+/// semadex: the uses that break as tests or modules that don't see each other come between.
+pub(crate) fn out_of_sight(db: &RootDatabase, moves: &[FileMove]) -> Vec<OutOfSight> {
+    let source_set = |file: FileId| {
+        let moved = moves.iter().find(|it| it.file == file);
+        match moved.and_then(|it| it.new_source_set) {
+            Some(new) => Some(new),
+            None => db.source_file(file)?.source_set(db),
+        }
+    };
+    let model = db.workspace().model(db);
+    let sees = |from: SourceSetId, to: SourceSetId| {
+        from == to || model.visible_source_sets(from).contains(&to)
+    };
+    let mut lost = std::collections::BTreeSet::new();
+    for file_move in moves {
+        let Some(source) = db.source_file(file_move.file) else {
+            continue;
+        };
+        let (Some(old), Some(new)) = (source.source_set(db), file_move.new_source_set) else {
+            continue;
+        };
+        if old == new {
+            continue;
+        }
+        if source.language(db) == hir::Language::Kotlin {
+            for (range, location) in declarations_used(db, source) {
+                let there = location.file().map(|it| it.file_id(db));
+                let there = there.filter(|it| *it != file_move.file);
+                if there.and_then(source_set).is_some_and(|it| !sees(new, it)) {
+                    let tree = hir::item_tree(db, location.container);
+                    lost.insert(OutOfSight {
+                        file: file_move.file,
+                        offset: range.start,
+                        name: tree.item(location.item).name.to_string(),
+                    });
+                }
+            }
+        }
+        let tree = hir::file_item_tree(db, source);
+        for item in &tree.top_level {
+            let declaration = ItemLocation::in_file(source, *item);
+            for used in references::declaration_occurrences(db, declaration) {
+                let is_other = used.file != file_move.file && is_kotlin_file(db, used.file);
+                let from = source_set(used.file).filter(|_| is_other);
+                if from.is_some_and(|from| !sees(from, new)) {
+                    lost.insert(OutOfSight {
+                        file: used.file,
+                        offset: used.range.start,
+                        name: tree.item(*item).name.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    lost.into_iter().collect()
+}
+
+/// The declarations that a file names, and where.
+fn declarations_used(db: &RootDatabase, source: SourceFile) -> Vec<(TextRange, ItemLocation)> {
+    let mut used: Vec<(TextRange, ItemLocation)> = hir::type_references(db, source)
+        .iter()
+        .map(|reference| (reference.range, reference.declaration))
+        .collect();
+    let inference = hir::infer_file(db, source);
+    used.extend(
+        inference
+            .names()
+            .filter_map(|(start, resolved)| match resolved.reference {
+                hir::Reference::Declaration(location) => {
+                    let name = hir::item_tree(db, location.container)
+                        .item(location.item)
+                        .name;
+                    let range = TextRange {
+                        start,
+                        end: start + name.as_str().len() as u32,
+                    };
+                    Some((range, location))
+                }
+                _ => None,
+            }),
+    );
+    used
 }
 
 pub(crate) fn will_rename_files(db: &RootDatabase, moves: &[FileMove]) -> SourceChange {
@@ -236,14 +333,14 @@ fn move_to_package(
         .iter()
         .filter(|item| {
             let item = tree.item(**item);
-            item.visibility != hir::Visibility::Private
-                && matches!(
-                    item.kind,
-                    ItemKind::Class(_)
-                        | ItemKind::Function
-                        | ItemKind::Property { .. }
-                        | ItemKind::TypeAlias
-                )
+            // semadex: a private one too, which the file's own imports can name.
+            matches!(
+                item.kind,
+                ItemKind::Class(_)
+                    | ItemKind::Function
+                    | ItemKind::Property { .. }
+                    | ItemKind::TypeAlias
+            )
         })
         .map(|item| ItemLocation::in_file(source, *item))
         .collect();
@@ -259,9 +356,13 @@ fn move_to_package(
             old: tree.item(declaration.item).name.to_string(),
             new: renamed.get(&declaration).cloned(),
         };
-        for occurrence in references::declaration_occurrences(db, declaration) {
-            if occurrence.file != file && is_kotlin_file(db, occurrence.file) {
-                follow.occurrence(occurrence.file, occurrence.range, &names);
+        for occurrence in references::declaration_uses(db, declaration) {
+            if is_kotlin_file(db, occurrence.file) {
+                let use_of = Use {
+                    is_own: occurrence.file == file,
+                    is_extension: is_extension(db, declaration),
+                };
+                follow.occurrence(occurrence.file, occurrence.range, &names, use_of);
             }
         }
     }
@@ -316,6 +417,25 @@ impl Names {
     }
 }
 
+/// semadex: what a use of a moved declaration is.
+#[derive(Clone, Copy)]
+struct Use {
+    /// In the moved file itself.
+    is_own: bool,
+    is_extension: bool,
+}
+
+/// semadex: `fun Type.asArray()`.
+fn is_extension(db: &RootDatabase, declaration: ItemLocation) -> bool {
+    let tree = hir::item_tree(db, declaration.container);
+    match &tree.item(declaration.item).signature {
+        Signature::Function { receiver, .. } | Signature::Property { receiver, .. } => {
+            receiver.is_some()
+        }
+        _ => false,
+    }
+}
+
 /// How the uses of a moved declaration follow it.
 struct Follow<'change> {
     db: &'change RootDatabase,
@@ -330,7 +450,7 @@ impl Follow<'_> {
     /// import's or a qualified name's package changes; a plain use gets
     /// an import, unless `file` ends up in the new package or imports the
     /// name already.
-    fn occurrence(&mut self, file: FileId, range: TextRange, names: &Names) {
+    fn occurrence(&mut self, file: FileId, range: TextRange, names: &Names, use_of: Use) {
         let Some(parse) = self.parse(file) else {
             return;
         };
@@ -362,7 +482,8 @@ impl Follow<'_> {
         }
         // Reached through a receiver (`order.Item`): not a top-level use.
         let after_dot = text[..range.start as usize].trim_end().ends_with('.');
-        if after_dot {
+        // semadex: `type.asArray()` does need its import when it's an extension.
+        if after_dot && !use_of.is_extension || use_of.is_own {
             return;
         }
         let in_new_package =
@@ -425,28 +546,7 @@ fn imports_of_old_package(
         return;
     };
     let text = parse.text();
-    let mut used: Vec<(TextRange, ItemLocation)> = hir::type_references(db, source)
-        .iter()
-        .map(|reference| (reference.range, reference.declaration))
-        .collect();
-    let inference = hir::infer_file(db, source);
-    used.extend(
-        inference
-            .names()
-            .filter_map(|(start, resolved)| match resolved.reference {
-                hir::Reference::Declaration(location) => {
-                    let name = hir::item_tree(db, location.container)
-                        .item(location.item)
-                        .name;
-                    let range = TextRange {
-                        start,
-                        end: start + name.as_str().len() as u32,
-                    };
-                    Some((range, location))
-                }
-                _ => None,
-            }),
-    );
+    let used = declarations_used(db, source);
     let old = package_move.from.to_string();
     let mut imported: FxHashSet<String> = FxHashSet::default();
     for (range, location) in used {
@@ -456,10 +556,22 @@ fn imports_of_old_package(
         let declaring_id = declaring.file_id(db);
         let stays_behind = declaring_id != file && !packages.moves(declaring_id);
         let tree = hir::item_tree(db, location.container);
+        // semadex: a call of a constructor names the class.
+        let location = match (
+            tree.item(location.item).kind,
+            tree.item(location.item).parent,
+        ) {
+            (ItemKind::Constructor, Some(class)) => ItemLocation {
+                item: class,
+                ..location
+            },
+            _ => location,
+        };
         let item = tree.item(location.item);
         let top_level_of_old = item.parent.is_none() && tree.package == package_move.from;
         // Written plainly: not after a `.`, nor in an import.
-        let plain = !text[..range.start as usize].trim_end().ends_with('.')
+        let plain = (!text[..range.start as usize].trim_end().ends_with('.')
+            || is_extension(db, location))
             && enclosing(parse, range, "import_header").is_none();
         if !(stays_behind && top_level_of_old && plain) {
             continue;
