@@ -1469,6 +1469,29 @@ fn what_runs_a_constructor_is_found_through_require() {
 }
 
 #[test]
+fn usages_in_files_that_other_tools_run() {
+    let mut e = Engine::on(&[
+        ("package.json", r#"{"type": "module"}"#),
+        ("tsconfig.json", r#"{"compilerOptions": {"module": "nodenext", "types": []}}"#),
+        ("pkg/tsconfig.json", r#"{"extends": "../tsconfig.json", "compilerOptions": {"module": "esnext", "moduleResolution": "bundler", "paths": {"~/*": ["./src/*"]}}, "include": ["src"]}"#),
+        ("pkg/tests/tsconfig.json", r#"{"extends": "../tsconfig.json", "include": ["."]}"#),
+        ("pkg/src/a.ts", "export function look() {}\n"),
+        ("pkg/tests/a.ts", "import { look } from \"~/a\";\nlook();\n"),
+        ("b.ts", "export function other() {}\n"),
+        ("i.ts", "export { other } from \"./b\";\n"),
+        // Without the `.js` that these options ask for.
+        ("b.spec.ts", "import { other } from \"./i\";\nother();\n"),
+        ("docs/.vitepress/config.mts", "import { other } from \"../../b\";\nother();\n"),
+    ]);
+    // Loads the config at the top, which has all files.
+    let r = e.at("textDocument/references", "b.ts", "other", json!({"context": {"includeDeclaration": false}}));
+    let found = e.places(&r);
+    assert!(found.contains(&"b.spec.ts:2".to_owned()) && found.contains(&"docs/.vitepress/config.mts:2".to_owned()), "{found:?}");
+    let r = e.at("textDocument/references", "pkg/src/a.ts", "look", json!({"context": {"includeDeclaration": false}}));
+    assert_eq!(e.places(&r), ["pkg/tests/a.ts:2"]);
+}
+
+#[test]
 fn usages_that_typescript_does_not_follow_back() {
     let mut e = Engine::on(&[
         ("package.json", r#"{"type": "module"}"#),
