@@ -689,6 +689,59 @@ fn a_rename_of_a_parameter_sees_through_decorators() {
 }
 
 #[test]
+fn a_rename_reaches_the_examples_in_text() {
+    let code = "\
+from dataclasses import dataclass
+
+@dataclass
+class Item:
+    size: int = 1
+
+class Cart:
+    \"\"\"Holds things.
+
+    ```python
+    cart = Cart()
+    cart.add(
+        1, count=2)
+    Cart(1).add(3)
+    other.add(5)
+    ```
+    \"\"\"
+    def __init__(self, n=0): ...
+    def add(self, x, count=1):
+        \"\"\"Adds it.
+
+        >>> Cart(n=1).add(1, count=1)
+        >>> Item(size=2)
+        \"\"\"
+        return self  # Cart(n=2)
+
+class Big(Cart): ...
+
+def pack(items, fast=False):
+    \"\"\"Like `pack(items, fast=True)`, or shop.pack([], fast=True), not json.pack(fast=1).\"\"\"
+";
+    let guide = "```python\nfrom shop import Big, Item, pack\nbig = Big(n=1)\nbig.add(1, count=2)\npack([Item(size=1)], fast=True)\n```\n";
+    let files = |at: &str| [("pyproject.toml", PROJECT.to_string()), ("shop.py", code.replacen(at, &format!("|{at}"), 1)), ("README.md", guide.to_string())];
+    let now = |name: &str, at: &str| {
+        let files = files(at);
+        renamed(name, &files.iter().map(|(p, t)| (*p, t.as_str())).collect::<Vec<_>>(), "to").unwrap()
+    };
+    let new = now("x1", "count=1):");
+    assert_eq!(new["shop.py"], code.replace("count", "to"));
+    assert_eq!(new["README.md"], guide.replace("count", "to"));
+    let new = now("x2", "size: int");
+    assert_eq!((&new["shop.py"], &new["README.md"]), (&code.replace("size", "to"), &guide.replace("size", "to")));
+    let new = now("x3", "n=0");
+    assert_eq!((&new["shop.py"], &new["README.md"]), (&code.replace("n=", "to="), &guide.replace("n=", "to=")));
+    let new = now("x4", "fast=False");
+    assert_eq!((&new["shop.py"], &new["README.md"]), (&code.replace("fast", "to").replace("json.pack(to", "json.pack(fast"), &guide.replace("fast", "to")));
+    let new = now("x5", "add(self");
+    assert_eq!(new["shop.py"], code.replace("add(", "to(").replace("other.to(", "other.add("));
+}
+
+#[test]
 fn code_that_seems_unreachable_counts() {
     let code = "\
 import sys
@@ -2143,7 +2196,7 @@ An example::
 Then https://x.org/shop.total and shop.total(3).
 ";
     assert_eq!(now["docs/index.rst"], expected, "{}", now["docs/index.rst"]);
-    assert_eq!(now["README.md"], md.replace(":members: pay", ":members: zz"), "{}", now["README.md"]);
+    assert_eq!(now["README.md"], md.replace(":members: pay", ":members: zz").replace("Cart().pay()", "Cart().zz()"), "{}", now["README.md"]);
     let now = all("total");
     let expected = rst.replace(":func:`total`", ":func:`zz`").replace("shop.cart.total", "shop.cart.zz").replace("autofunction:: total", "autofunction:: zz").replace("Cart, total", "Cart, zz")
         .replace("(total(\"total\"), total=total)", "(zz(\"total\"), total=zz)").replace("shop.total(3)", "shop.zz(3)").replace("return total(3)", "return zz(3)");

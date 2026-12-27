@@ -2,7 +2,7 @@
 //! that override it, the parameters of pytest fixtures, docstrings. It refuses where the new name
 //! would mean something else.
 
-use crate::docs;
+use crate::{docs, examples};
 use crate::imports::{Edits, ProjectFiles, Source, in_each, is_docstring};
 use crate::moving::Change;
 use crate::names::Names;
@@ -16,7 +16,7 @@ use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Stmt};
 use ruff_python_stdlib::identifiers::is_identifier;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::FxHashSet;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use ty_ide::HasNavigationTargets as _;
 use ty_project::{ProjectDatabase, SemanticDb as _};
 use ty_python_semantic::HasType as _;
@@ -521,6 +521,11 @@ impl Rename<'_> {
         if !is_local && !is_private(&self.old) {
             told = self.documentation(&mut change);
         }
+        if !is_private(&self.old) {
+            told.extend(self.named_in_text(&mut change));
+            told.sort();
+            told.dedup();
+        }
         let places = self.places();
         for f in places.iter().map(|(f, _)| *f).collect::<FxHashSet<_>>() {
             let edits: Edits = places.iter().filter(|(x, _)| *x == f).map(|(_, r)| (*r, self.new.to_string())).collect();
@@ -615,10 +620,23 @@ impl Rename<'_> {
         })
     }
 
-    /// Changes the documentation of the project. Returns the places that may mean it as well.
-    fn documentation(&self, change: &mut Change) -> Vec<String> {
+    /// Changes the documentation of the project and the examples in docstrings. Returns the places that may
+    /// mean it as well.
+    fn documentation(&mut self, change: &mut Change) -> Vec<String> {
         let all: Vec<_> = docs::files(self.db).into_iter().filter_map(|(f, is_history)| Some((f, is_history, docs::with_word(self.db, f, &self.old)?))).collect();
-        if all.is_empty() {
+        let old = self.old.clone();
+        let files: Vec<File> = self.db.project_files().filter(|f| text::has_word(source_text(self.db, *f).as_str(), &old)).collect();
+        // Docstrings with an example, and what the names of their module mean.
+        let examples: Vec<_> = in_each(self.db, files, |db, file| {
+            let s = Source::new(db, file);
+            let mut all = docstrings(&s);
+            all.retain(|r| text::has_word(s.str(*r), &old) && [">>>", "```", "::"].iter().any(|m| s.str(*r).contains(m)));
+            let module = if all.is_empty() { String::new() } else { members::module(db, &s).0 };
+            let bound = if all.is_empty() { vec![] } else { scopes::bound(s.body()) };
+            (file, all, bound.into_iter().map(|(n, _)| (n.clone(), format!("{module}.{n}"))).collect::<rustc_hash::FxHashMap<_, _>>())
+        });
+        let examples: Vec<_> = examples.into_iter().filter(|(_, all, _)| !all.is_empty()).collect();
+        if all.is_empty() && examples.is_empty() {
             return vec![];
         }
         let is_member = !self.classes.is_empty();
@@ -655,16 +673,135 @@ impl Rename<'_> {
             let source = source_text(self.db, f);
             source.as_str().match_indices(&format!("def {}(", self.old)).any(|(i, _)| source.as_str()[..i].ends_with([' ', '\t']))
         });
-        let thing = docs::Thing { db: self.db, names: &names, old: &self.old, full: full.clone(), is_member, is_only_one: &is_only_one, is_also_member };
+        let thing = docs::Thing { db: self.db, names: &names, old: &old, full: full.clone(), is_member, is_only_one: &is_only_one, is_also_member };
         let root = ty_project::Db::project(self.db).root(self.db);
         let mut unsure = Vec::new();
         for (file, is_history, text) in all {
             let path = text::disk_path(self.db, file);
-            let found = docs::mentions(&thing, &text, path.is_some_and(|p| matches!(p.extension(), Some("md" | "mdx"))), is_history);
+            let is_markdown = path.is_some_and(|p| matches!(p.extension(), Some("md" | "mdx")));
+            let found = docs::mentions(&thing, &text, if is_markdown { docs::Format::Markdown } else { docs::Format::Restructured }, is_history);
             change.add(self.db, file, found.certain.into_iter().map(|r| (r, self.new.to_string())).collect());
             let shown = path.map_or("", |p| p.strip_prefix(root).unwrap_or(p).as_str());
             unsure.extend(found.unsure.into_iter().map(|n| format!("{shown}:{}", n + 1)));
         }
+        let mut more = Vec::new();
+        for (file, all, imported) in examples {
+            let s = Source::new(self.db, file);
+            for r in all {
+                let found = docs::mentions(&thing, s.str(r), docs::Format::Docstring(imported.clone()), false);
+                more.extend(found.certain.into_iter().map(|x| (file, x + r.start())));
+                let first = s.str(TextRange::new(TextSize::new(0), r.start())).matches('\n').count();
+                // A member of that name of something else is all that most examples show.
+                let is_near = || full.iter().any(|f| text::has_word(s.str(r), f.rsplit('.').next().unwrap_or("")) || self.classes.iter().any(|c| c.file == file));
+                if !found.unsure.is_empty() && is_near() {
+                    let place = s.place(TextSize::new(0));
+                    let path = place.rsplit_once(':').map_or("", |p| p.0);
+                    unsure.extend(found.unsure.into_iter().map(|n| format!("{path}:{}", first + n + 1)));
+                }
+            }
+        }
+        self.found.extend(more);
+        unsure
+    }
+
+    /// `make(old=1)` in docstrings, comments and documentation, where a parameter or field changes.
+    fn named_in_text(&mut self, change: &mut Change) -> Vec<String> {
+        // What the calls are called, and whether that is a method, which has something before it.
+        let mut called: BTreeMap<String, bool> = BTreeMap::new();
+        let mut packages: Vec<String> = Vec::new();
+        for (file, r) in self.places() {
+            let s = Source::new(self.db, file);
+            let around = covering_node(s.parsed.syntax().into(), r);
+            let class = around.ancestors().find_map(|n| if let AnyNodeRef::StmtClassDef(c) = n { Some(c) } else { None });
+            let function = match kind_at(&s, r) {
+                Kind::Parameter(f) => Some(f),
+                // A field of a dataclass or the like.
+                Kind::Name if class.is_some_and(|c| c.body.iter().any(|b| matches!(b, Stmt::AnnAssign(a) if a.target.range() == r))) => None,
+                _ => continue,
+            };
+            let is_method = function.is_some_and(|f| class.is_some_and(|c| c.body.iter().any(|b| b.range() == f.range())));
+            match (function, class) {
+                (Some(f), _) if !is_method => called.insert(f.name.to_string(), false),
+                (Some(f), _) if !f.name.starts_with("__") => called.insert(f.name.to_string(), true),
+                (f, Some(c)) if f.is_none_or(|f| f.name.as_str() == "__init__" || f.name.as_str() == "__new__") => {
+                    // Subclasses are made the same way, unless they say otherwise.
+                    let mut next = vec![Place { file, name: c.name.range() }];
+                    let mut seen: Vec<Place> = Vec::new();
+                    while let Some(p) = next.pop() {
+                        if seen.iter().any(|x| is_same(x, &p)) || !seen.is_empty() && !given_at(self.db, &p, "__init__").is_empty() {
+                            continue;
+                        }
+                        next.extend(members::below(self.db, &p).into_iter().map(|(_, p)| p));
+                        seen.push(p);
+                    }
+                    seen.iter().for_each(|p| _ = called.insert(source_text(self.db, p.file).as_str()[p.name].to_string(), false));
+                    None
+                }
+                _ => continue,
+            };
+            let module = members::module(self.db, &s).0;
+            packages.push(module.split('.').next().unwrap_or("").to_string());
+        }
+        if called.is_empty() {
+            return vec![];
+        }
+        let packages: Vec<&str> = packages.iter().map(String::as_str).collect();
+        let old = self.old.as_str();
+        // Another function of the project that is called the same and takes the same.
+        let found = &self.found;
+        let functions: Vec<&String> = called.keys().collect();
+        let files: Vec<File> = self.db.project_files().filter(|f| functions.iter().any(|n| text::has_word(source_text(self.db, *f).as_str(), n))).collect();
+        let looks: Vec<_> = in_each(self.db, files, |db, file| {
+            let s = Source::new(db, file);
+            let mut others = Others { called: &called, old, found: vec![] };
+            s.body().iter().for_each(|b| others.visit_stmt(b));
+            others.found.retain(|(_, r)| r.is_none_or(|r| !found.contains(&(file, r))));
+            let mut texts = docstrings(&s);
+            texts.extend(s.parsed.tokens(db).iter().filter(|t| t.kind() == ruff_python_ast::token::TokenKind::Comment).map(|t| t.range()));
+            texts.retain(|r| text::has_word(s.str(*r), old));
+            (file, texts, others.found.into_iter().map(|(n, _)| n).collect::<Vec<_>>())
+        });
+        let ambiguous: FxHashSet<String> = looks.iter().flat_map(|(_, _, o)| o.iter().cloned()).collect();
+        let mut texts: Vec<(File, TextRange, String)> = Vec::new();
+        for (file, all, _) in &looks {
+            let source = source_text(self.db, *file);
+            texts.extend(all.iter().map(|r| (*file, *r, source.as_str()[*r].to_string())));
+        }
+        for (file, _) in docs::files(self.db).into_iter().filter(|(_, is_history)| !is_history) {
+            if let Some(text) = docs::with_word(self.db, file, old) {
+                texts.push((file, TextRange::up_to(text::size(text.len())), text));
+            }
+        }
+        let root = ty_project::Db::project(self.db).root(self.db);
+        let (mut unsure, mut own) = (Vec::new(), Vec::new());
+        let is_code: FxHashSet<File> = looks.iter().map(|(f, ..)| *f).collect();
+        for (file, at, text) in texts {
+            let mut certain: Edits = Vec::new();
+            for (function, is_method) in &called {
+                let is_foreign = !is_method && examples::is_imported_from_elsewhere(&text, function, &packages);
+                for (r, before) in examples::named(&text, function, old) {
+                    let is_it = match before {
+                        examples::Before::Nothing => !is_method && !is_foreign,
+                        examples::Before::Path(p) => *is_method || packages.contains(&p.split('.').next().unwrap_or("")),
+                        examples::Before::Other => *is_method,
+                    };
+                    if is_it && !ambiguous.contains(function) {
+                        certain.push((TextRange::new(text::size(r.start), text::size(r.end)) + at.start(), self.new.to_string()));
+                    } else if is_it {
+                        let source = source_text(self.db, file);
+                        let line = source.as_str()[..at.start().to_usize() + r.start].matches('\n').count() + 1;
+                        let path = text::disk_path(self.db, file).map_or("", |p| p.strip_prefix(root).unwrap_or(p).as_str());
+                        unsure.push(format!("{path}:{line}"));
+                    }
+                }
+            }
+            if is_code.contains(&file) {
+                own.extend(certain.into_iter().map(|(r, _)| (file, r)));
+            } else {
+                change.add(self.db, file, certain);
+            }
+        }
+        self.found.extend(own);
         unsure
     }
 
@@ -1053,6 +1190,54 @@ impl<'n> SourceOrderVisitor<'n> for Requests<'_> {
             _ => {}
         }
         TraversalSignal::Traverse
+    }
+}
+
+/// The docstrings of a file, and other texts that stand by themselves.
+fn docstrings(s: &Source) -> Vec<TextRange> {
+    struct Texts(Vec<TextRange>);
+    impl<'n> SourceOrderVisitor<'n> for Texts {
+        fn enter_node(&mut self, node: AnyNodeRef<'n>) -> TraversalSignal {
+            if let AnyNodeRef::StmtExpr(e) = node
+                && e.value.is_string_literal_expr()
+            {
+                self.0.push(e.range());
+            }
+            if node.is_expression() { TraversalSignal::Skip } else { TraversalSignal::Traverse }
+        }
+    }
+    let mut t = Texts(vec![]);
+    s.body().iter().for_each(|b| t.visit_stmt(b));
+    t.0
+}
+
+/// Functions and classes of these names that take an argument of that name.
+struct Others<'a> {
+    called: &'a BTreeMap<String, bool>,
+    old: &'a str,
+    found: Vec<(String, Option<TextRange>)>,
+}
+
+impl<'n> SourceOrderVisitor<'n> for Others<'_> {
+    fn enter_node(&mut self, node: AnyNodeRef<'n>) -> TraversalSignal {
+        if let AnyNodeRef::StmtFunctionDef(f) = node
+            && self.called.contains_key(f.name.as_str())
+            && let Some(p) = f.parameters.iter().find(|p| p.name().as_str() == self.old)
+        {
+            self.found.push((f.name.to_string(), Some(p.name().range())));
+        }
+        if let AnyNodeRef::StmtClassDef(c) = node
+            && self.called.contains_key(c.name.as_str())
+        {
+            for b in &c.body {
+                match b {
+                    Stmt::FunctionDef(f) if f.name.as_str() == "__init__" => self.found.extend(f.parameters.iter().filter(|p| p.name().as_str() == self.old).map(|p| (c.name.to_string(), Some(p.name().range())))),
+                    Stmt::AnnAssign(a) if matches!(&*a.target, Expr::Name(n) if n.id == self.old) => self.found.push((c.name.to_string(), Some(a.target.range()))),
+                    _ => {}
+                }
+            }
+        }
+        if node.is_expression() { TraversalSignal::Skip } else { TraversalSignal::Traverse }
     }
 }
 

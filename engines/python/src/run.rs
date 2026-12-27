@@ -4,7 +4,8 @@
 //! What fails is printed as `@path:line:column: error: message [code]`, whatever tool found it.
 
 use crate::env;
-use ruff_db::system::SystemPathBuf;
+use ruff_db::system::{SystemPath, SystemPathBuf};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -131,10 +132,19 @@ impl Project {
         if args.first().is_some_and(|a| a == "--affected") {
             args.remove(0);
             let since = if args.first().is_some_and(|a| a == "--since") && args.len() > 1 { args.drain(..2).nth(1) } else { None };
-            match self.affected(since.as_deref().unwrap_or("HEAD"))? {
-                Some(names) => args.splice(0..0, names),
-                None => return Ok(ExitCode::SUCCESS),
+            let mut groups = self.affected(since.as_deref().unwrap_or("HEAD"))?;
+            let Some(own) = groups.remove(&self.root).or_else(|| groups.is_empty().then(Vec::new)) else {
+                return self.test_each(groups, &args);
             };
+            if !groups.is_empty() {
+                let more = Self::at(&self.root).test_list(own, &args)?;
+                let others = self.test_each(groups, &args)?;
+                return Ok(if more == ExitCode::SUCCESS { others } else { more });
+            }
+            if own.is_empty() {
+                return Ok(ExitCode::SUCCESS);
+            }
+            args.splice(0..0, own);
         }
         let mut c = self.test_command(&args)?;
         let done = if self.runs_django() { ends(&mut c, traceback) } else { self.pytest(&mut c) };
@@ -144,38 +154,86 @@ impl Project {
         done
     }
 
+    fn test_list(&self, names: Vec<String>, args: &[String]) -> Done {
+        self.test(&names.into_iter().chain(args.iter().cloned()).collect::<Vec<_>>())
+    }
+
+    /// The tests of projects further down, each with its own environment.
+    fn test_each(&self, groups: BTreeMap<PathBuf, Vec<String>>, args: &[String]) -> Done {
+        let mut worst = ExitCode::SUCCESS;
+        for (home, names) in groups {
+            let below = home.strip_prefix(&self.root).unwrap_or(&home).display().to_string();
+            println!("{below}:");
+            let project = Project::at(&home);
+            let all: Vec<String> = names.into_iter().chain(args.iter().cloned()).collect();
+            let done = project.test_command(&all).and_then(|mut c| ends(&mut c, |l| l.strip_prefix('@').map_or_else(|| reported(l), |l| format!("@{below}/{l}"))));
+            match done {
+                Ok(ExitCode::SUCCESS) => {}
+                Ok(e) => worst = e,
+                Err(e) => {
+                    println!("{e}");
+                    worst = ExitCode::FAILURE;
+                }
+            }
+        }
+        Ok(worst)
+    }
+
     /// Whether it says which packages it needs.
     fn lists_packages(&self) -> bool {
         self.pyproject.contains_key("project") || self.tool("poetry").is_some() || self.has("Pipfile") || self.has("requirements.txt") || self.has("setup.py")
     }
 
     fn pytest(&self, c: &mut Command) -> Done {
-        // Our own reporter has named the failed tests already.
-        ends(c, |l| if ["FAILED ", "ERROR ", "=====", "!!!!!"].iter().any(|s| l.starts_with(s)) { String::new() } else { l.to_string() })
+        ends(c, reported)
     }
 
-    /// The tests that a change can break; none if there are none.
-    fn affected(&self, since: &str) -> Result<Option<Vec<String>>, String> {
-        if !self.uses_pytest() {
+    /// The tests that a change can break, by the project that they belong to.
+    fn affected(&self, since: &str) -> Result<BTreeMap<PathBuf, Vec<String>>, String> {
+        let system_path = |p: &Path| SystemPathBuf::from_path_buf(p.to_path_buf()).map_err(|p| format!("{} is no text", p.display()));
+        let own = system_path(&self.root.canonicalize().unwrap_or_else(|_| self.root.clone()))?;
+        // A change in another project of the repository may break them too.
+        let top = crate::git::top(&own).filter(|t| own.starts_with(t)).unwrap_or_else(|| own.clone());
+        crate::packages::find(top.as_std_path());
+        let home = |path: &SystemPath| ty_module_resolver::package_around(path).map(|p| p.folder.clone());
+        let is_one_of_several = home(&own.join("a.py")).is_some();
+        let root = if is_one_of_several { top } else { own.clone() };
+        if !is_one_of_several && !self.uses_pytest() {
             return Err("`--affected` needs pytest; `semadex run affected-tests` names the tests".into());
         }
-        let root = SystemPathBuf::from_path_buf(self.root.clone()).map_err(|p| format!("{} is no text", p.display()))?;
         let changed = crate::git::changed(&root, since, true)?;
+        if changed.lines.is_empty() {
+            println!("Nothing changed since {since}.");
+            return Ok(BTreeMap::new());
+        }
         let system = ruff_db::system::OsSystem::new(&root);
         let mut metadata = ty_project::ProjectMetadata::discover(&root, &system).map_err(|e| e.to_string())?;
         metadata.apply_configuration_files(&system).map_err(|e| e.to_string())?;
         let db = ty_project::ProjectDatabase::fallible(metadata, system).map_err(|e| e.to_string())?;
         let found = crate::graph::tests_for(&db, &changed.lines, &root);
-        if changed.lines.is_empty() {
-            println!("Nothing changed since {since}.");
-            return Ok(None);
-        }
         if found.names.is_empty() {
             println!("No test gets to what changed since {since}, as far as the code shows.");
-            return Ok(None);
+            return Ok(BTreeMap::new());
         }
         println!("{} of {} tests can notice what changed since {since}.", found.count, found.all);
-        Ok(Some(found.names))
+        let mut groups: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+        let mut elsewhere: BTreeSet<String> = BTreeSet::new();
+        for name in found.names {
+            let path = root.join(name.split("::").next().unwrap_or(""));
+            let home = home(&path).unwrap_or_else(|| own.clone());
+            if home.starts_with(&own) {
+                // From its own folder.
+                let name = root.join(&name).strip_prefix(&home).map_or(name.clone(), |n| n.to_string());
+                groups.entry(if home == own { self.root.clone() } else { home.into_std_path_buf() }).or_default().push(name);
+            } else {
+                elsewhere.insert(home.strip_prefix(&root).map_or(home.to_string(), |h| if h.as_str().is_empty() { ".".into() } else { h.to_string() }));
+            }
+        }
+        if !elsewhere.is_empty() {
+            let all: Vec<String> = elsewhere.into_iter().collect();
+            println!("Some of them belong to other projects, and don't run here: {}{}", all[..all.len().min(8)].join(", "), if all.len() > 8 { format!(" and {} more", all.len() - 8) } else { String::new() });
+        }
+        Ok(groups)
     }
 
     /// Tests that `unittest` doesn't find: functions of their own, or with `import pytest`.
@@ -613,6 +671,11 @@ fn traceback(l: &str) -> String {
         own.then(|| format!("@{path}:{}: error: in {}", line.trim(), if place.is_empty() { "this file" } else { place }))
     });
     found.unwrap_or_else(|| l.to_string())
+}
+
+/// What pytest prints. Our own reporter has named the failed tests already.
+fn reported(line: &str) -> String {
+    if ["FAILED ", "ERROR ", "=====", "!!!!!"].iter().any(|s| line.starts_with(s)) { String::new() } else { line.to_string() }
 }
 
 #[cfg(test)]

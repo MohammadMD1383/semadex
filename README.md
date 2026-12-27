@@ -766,7 +766,7 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
 - Jupyter notebooks are read as one program, cell after cell. Errors, usages, renames, `fixes` and `format` work in them, with the
   lines of the `.ipynb` file, and leave outputs as they are. A name that only a later cell defines is a warning.
 - `rename` changes every use, with the methods that override or are overridden, pytest fixtures, `getattr(x, "name")`,
-  `patch("package.module.name")`, `__all__` and docstrings. In `.rst`, `.md` and `.txt` files of the project it changes Sphinx roles
+  `patch("package.module.name")`, `__all__` and docstrings with their examples, also `Cart(size=1)` in text. In `.rst`, `.md` and `.txt` files of the project it changes Sphinx roles
   and directives, `:::` lines of mkdocs, full names, and code blocks, and names the lines that may mean something else; what a
   changelog says of old versions stays. It is refused where the new name is taken or would mean something else, and
   tells the places that it left alone because the type there is unknown. `rename OLD_PATH NEW_PATH` moves modules and packages with every import, relative ones too, and with
@@ -796,7 +796,8 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   unless you add `--public`. What decorators register, frameworks load by its place, and settings or templates name is left out.
 - `run affected-tests` names the tests that can notice a change: of what git shows as changed, since a commit (`--since main`), or
   of a file or `FILE:LINE`. It follows calls, fixtures, `conftest.py`, overrides and what decorators register, and tells the tests that
-  surely get there from those that may. `run test --affected` runs them. In 214 tries on Flask and httpx no test that
+  surely get there from those that may. `run test --affected` runs them,
+  in a repository with several projects each with its own environment. In 214 tries on Flask and httpx no test that
   ran the function was missing.
 - `run coverage` runs the tests and lists the lines that none of them ran. With a path or `--since main` it runs only the tests that
   can get there. Each project of the repository runs its own tests with its own environment. `run profile FILE.py`, `-m MODULE`, `test` or a command of the environment shows which functions and lines take

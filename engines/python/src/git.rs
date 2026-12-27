@@ -10,6 +10,13 @@ pub struct Changed {
     pub gone: Vec<SystemPathBuf>,
 }
 
+/// The folder of the repository.
+pub fn top(folder: &SystemPath) -> Option<SystemPathBuf> {
+    let out = Command::new("git").arg("-C").arg(folder.as_std_path()).args(["rev-parse", "--show-toplevel"]).output().ok()?;
+    let path = String::from_utf8(out.stdout).ok()?;
+    (out.status.success() && !path.trim().is_empty()).then(|| SystemPathBuf::from(path.trim()))
+}
+
 /// `beside` adds the lines beside those that were taken out.
 pub fn changed(root: &SystemPath, since: &str, beside: bool) -> Result<Changed, String> {
     let git = |args: &[&str]| -> Result<String, String> {
