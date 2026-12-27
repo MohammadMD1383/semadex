@@ -5,6 +5,7 @@
 //! Where there is no GDB, as on macOS, LLDB does it. It takes Rust for C++, so `lldb_rust.py` inside of it
 //! writes the values and follows paths; Rust's own formatters for LLDB 18 hang on a `Vec`.
 
+mod expr;
 pub mod target;
 mod value;
 
@@ -217,8 +218,26 @@ impl Debugger {
     }
 
     fn evaluate(&self, code: &str, frame: &Value) -> Result<Value, String> {
+        expr::evaluate(code.trim(), &Stopped { debugger: self, frame })
+    }
+
+    /// Without what only [`expr`] knows.
+    fn ask(&self, code: &str, frame: &Value) -> Result<Value, String> {
+        let mut v = self.asked(code, frame)?;
+        // A call isn't made again when its result is needed again.
+        if let (Value::Object(o), true) = (&mut v.0, code.contains('(')) {
+            o.insert("path".into(), json!(v.1));
+        }
+        Ok(v.0)
+    }
+
+    fn asked(&self, code: &str, frame: &Value) -> Result<(Value, String), String> {
         if self.lldb {
-            return value::evaluate(&self.with_calls(code, frame)?, &|c| self.command("semadex-eval", frame, &ascii(c)), None);
+            let code = self.with_calls(code, frame)?;
+            if code == "()" {
+                return Ok((json!({"value": "()", "type": "()", "variablesReference": 0}), code));
+            }
+            return Ok((value::evaluate(&code, &|c| self.command("semadex-eval", frame, &ascii(c)), None)?, code));
         }
         let ask = |c: &str| self.request("evaluate", json!({"expression": c, "frameId": frame, "context": "watch"}));
         let far = value::furthest(code).filter(|n| *n >= 200);
@@ -232,7 +251,7 @@ impl Debugger {
             }
             limit(n + 1);
         }
-        let r = self.with_calls(code, frame).and_then(|code| value::evaluate(&code, &ask, Some(&|r, n| self.parts(r, n))));
+        let r = self.with_calls(code, frame).and_then(|code| Ok((value::evaluate(&code, &ask, Some(&|r, n| self.parts(r, n)))?, code)));
         if far.is_some() {
             limit(200);
         }
@@ -264,6 +283,37 @@ impl Debugger {
             return v["value"].as_str().unwrap_or("").to_owned();
         }
         value::render(v, &|r, n| self.parts(r, n))
+    }
+}
+
+/// A frame of the program, for expressions.
+struct Stopped<'a> {
+    debugger: &'a Debugger,
+    frame: &'a Value,
+}
+
+impl expr::Program for Stopped<'_> {
+    fn ask(&self, code: &str) -> Result<Value, String> {
+        self.debugger.ask(code, self.frame)
+    }
+
+    fn text(&self, v: &Value) -> String {
+        self.debugger.render(v)
+    }
+
+    fn whole(&self, path: &str) -> Result<String, String> {
+        let d = self.debugger;
+        if d.lldb {
+            let wide = json!([path, expr::MOST]).to_string();
+            return Ok(d.render(&d.command("semadex-eval", self.frame, &wide)?));
+        }
+        let set = |entries: usize, letters: usize| {
+            d.python(&format!("semadex_limit[0] = {entries}; gdb.execute('set print elements {letters}')"))
+        };
+        set(expr::MOST + 1, 1_000_000)?;
+        let r = d.ask(path, self.frame).map(|v| value::render_all(&v, &|r, n| d.parts(r, n), expr::MOST));
+        set(200, 1000)?;
+        r
     }
 }
 
@@ -568,8 +618,8 @@ impl Session {
                             // So may the stop at a panic, before the message of it.
                             let until = Instant::now() + PANIC_WORDS;
                             while is(&m, "stopped")
-                                && me.waits_for_message(&m["body"])
-                                && let Ok(next) = heard.recv_timeout(until.saturating_duration_since(Instant::now()))
+                                && let Some(most) = me.waits_for_message(&m["body"])
+                                && let Ok(next) = heard.recv_timeout(until.saturating_duration_since(Instant::now()).min(most))
                             {
                                 if is(&next, "output") { me.heard(next) } else { later.push_back(next) }
                             }
@@ -729,8 +779,8 @@ impl Session {
             let (condition, log) = (b["condition"].as_str().map(str::to_owned), b["logMessage"].as_str().map(str::to_owned));
             // Comparing numbers is quicker in the debugger. It can't call `len()` or look into a `Vec`.
             // LLDB takes no `.` after a reference either.
-            let beyond = |c: char| matches!(c, '(' | '[' | '"' | '\'') || d.lldb && matches!(c, '.' | '*');
-            let simple = condition.as_ref().is_none_or(|c| !c.contains(beyond));
+            let beyond = |c: char| matches!(c, '(' | '[' | '"' | '\'' | ':' | '{') || d.lldb && matches!(c, '.' | '*');
+            let simple = condition.as_ref().is_none_or(|c| !c.contains(beyond) && !(d.lldb && c.contains(" as ")));
             if simple && log.is_none() {
                 ours.push(None);
                 continue;
@@ -925,13 +975,15 @@ impl Session {
         m
     }
 
-    /// Whether a stop is at a panic whose message has not arrived yet.
-    fn waits_for_message(&self, stop: &Value) -> bool {
+    /// How long to wait for more of the message, if a stop is at a panic. It can come in several pieces.
+    fn waits_for_message(&self, stop: &Value) -> Option<Duration> {
         let s = lock(&self.state);
         let hit = |h: &Value| h.as_u64().is_some_and(|h| s.panics.contains(&h));
-        stop["hitBreakpointIds"].as_array().is_some_and(|h| h.iter().any(hit))
-            && !self.attached.load(Ordering::SeqCst)
-            && message(&s.said).is_none()
+        let at_panic = stop["hitBreakpointIds"].as_array().is_some_and(|h| h.iter().any(hit)) && !self.attached.load(Ordering::SeqCst);
+        if !at_panic || s.said.rsplit_once("panicked at ").is_some_and(|(_, m)| m.contains("\nnote: ")) {
+            return None;
+        }
+        Some(if message(&s.said).is_none() { PANIC_WORDS } else { Duration::from_millis(80) })
     }
 }
 

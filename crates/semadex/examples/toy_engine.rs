@@ -148,7 +148,7 @@ fn main() {
         let words = files.words();
         let here = words.iter().find(|w| w.uri == uri && json!(w.line) == p["position"]["line"]);
         let named = |declares: bool| words.iter().filter(move |w| here.is_some_and(|h| h.name == w.name) && w.declares == declares);
-        let symbol = |w: &Word| json!({"name": w.name, "kind": 12, "range": w.range(), "selectionRange": w.range(), "location": w.location()});
+        let symbol = |w: &Word| json!({"name": w.name, "kind": if w.name.starts_with("method") { 6 } else { 12 }, "range": w.range(), "selectionRange": w.range(), "location": w.location()});
         let item = |w: &Word| json!({"name": w.name, "kind": 5, "uri": w.uri, "range": w.range(), "selectionRange": w.range()});
         let result = match m["method"].as_str().unwrap_or("") {
             "initialize" => {

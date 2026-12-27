@@ -435,6 +435,10 @@ fn an_engine_does_a_task_of_its_own() {
     assert_eq!(p.ok(&["run", "ask", "--", "a", "b"]), "a b\n");
     let answer: Value = serde_json::from_str(&p.ok(&["run", "ask", "--json", "--", "a"])).unwrap();
     assert_eq!(answer["data"]["words"], serde_json::json!(["a"]));
+    let answer: Value = serde_json::from_str(&p.ok(&["run", "ask", "a", "--json"])).unwrap();
+    assert_eq!((&answer["text"], &answer["task"]), (&json!("a"), &json!("ask")));
+    assert!(p.ok(&["run", "ask", "a", "--yaml"]).contains("text: a\n"));
+    assert_eq!(p.ok(&["run", "ask", "a", "--", "--json"]), "a -- --json\n");
     assert_eq!(p.run(&["run", "ask"]).0, 1);
     // What it wants to have written is written, and checked.
     let said = p.ok(&["run", "ask", "--", "write", "a.toy", "use nowhere"]);
@@ -501,6 +505,75 @@ fn formatting_what_changed_leaves_the_other_lines() {
 }
 
 #[test]
+fn a_variable_is_found_without_its_dollar_sign() {
+    let p = Project::new();
+    p.write("a.toy", "def $one\ndef two\nuse $one\n");
+    let refs = p.ok(&["refs", "a.toy:1:$one"]);
+    assert_eq!(p.ok(&["refs", "a.toy:1:one"]), refs);
+    let (code, _, err) = p.run(&["refs", "a.toy:2:one"]);
+    assert_eq!((code, err.contains("`one` is not on a.toy:2")), (1, true), "{err}");
+}
+
+#[test]
+fn usages_that_the_engine_does_not_know_are_told() {
+    let p = Project::new();
+    p.write("a.toy", "def method1\ndef plain1\ndef method2\n");
+    p.write("b.toy", "use method1\nany.method1\nany.plain1\n// any.method1\nimport any.method1\n");
+    let note = "because the type before `.method1` is unknown there: b.toy:2\n";
+    let refs = p.ok(&["refs", "a.toy:1:method1"]);
+    assert!(refs.contains("1:5  use method1\n") && refs.ends_with(&format!("note: not counted, {note}")), "{refs}");
+    let renamed = p.ok(&["rename", "a.toy:1:method1", "other"]);
+    assert!(renamed.contains(&format!("note: not changed, {note}")), "{renamed}");
+    // It has no dot in front where it is used, or nobody says its name.
+    for name in ["2:plain1", "3:method2"] {
+        let (_, out, err) = p.run(&["refs", &format!("a.toy:{name}")]);
+        assert!(!(out + &err).contains("unknown there"));
+    }
+}
+
+#[test]
+fn a_rename_to_a_name_that_is_taken_is_refused() {
+    let p = Project::new();
+    p.write("a.toy", "def one\ndef three\n");
+    p.write("b.toy", "def two\nuse one\nuse two\n");
+    let (code, out, err) = p.run(&["rename", "a.toy:1:one", "two", "--apply"]);
+    assert_eq!(code, 3, "{out}{err}");
+    assert!(err.contains("nothing was changed: the name `two` is taken. `"), "{err}");
+    assert_eq!(p.read("b.toy"), "def two\nuse one\nuse two\n");
+    // The engine is back at what the files say, and another file's names are no matter.
+    assert!(p.ok(&["refs", "a.toy:1:one"]).contains("b.toy\n  2:5"));
+    p.ok(&["rename", "a.toy:2:three", "two2", "--apply"]);
+    p.ok(&["rename", "a.toy:1:one", "four", "--apply"]);
+    assert_eq!(p.read("b.toy"), "def two\nuse four\nuse two\n");
+}
+
+#[test]
+fn another_worktree_inside_the_project_is_left_alone() {
+    let p = Project::new();
+    p.write("a.toy", "def one\n");
+    p.write("b.toy", "use one\n");
+    let git = |args: &[&str]| {
+        let who = ["-c", "user.name=Toy", "-c", "user.email=toy@localhost", "-c", "commit.gpgsign=false"];
+        assert!(Command::new("git").args(who).args(args).current_dir(&p.root).output().unwrap().status.success());
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "one"]);
+    git(&["worktree", "add", "-q", "trees/fix"]);
+    let refs = p.ok(&["refs", "a.toy:1:one"]);
+    assert!(refs.contains("b.toy") && !refs.contains("trees"), "{refs}");
+    p.ok(&["rename", "a.toy:1:one", "two", "--apply"]);
+    assert_eq!((p.read("b.toy"), p.read("trees/fix/b.toy")), ("use two\n".into(), "use one\n".into()));
+    for at in ["trees/fix/a.toy:1:one", "trees/fix/a.toy#one", "trees/fix/a.toy:one"] {
+        let (code, _, err) = p.run(&["refs", at]);
+        assert_eq!(code, 3);
+        assert!(err.contains("is in another worktree of this repository; ask in that one: `-C "), "{err}");
+    }
+    let there = p.ok(&["-C", "trees/fix", "refs", "a.toy:1:one"]);
+    assert!(there.contains("b.toy"), "{there}");
+}
+
+#[test]
 fn a_task_of_a_language_that_is_not_here_is_refused() {
     let p = Project::new();
     for file in ["toy.root", "a.toy", "b.toy"] {
@@ -562,6 +635,7 @@ fn a_program_is_debugged() {
     let next = p.ok(&["debug", "next"]);
     assert_eq!(next, format!("c.toy:3  line = three\n| ran two\n{}", stopped(3, "step", &code(3), "three")));
     assert_eq!(p.ok(&["debug", "clear", "c.toy:3"]), "breakpoint c.toy:2: reached\n");
+    assert_eq!(p.ok(&["debug", "clear"]), "no breakpoints are left\n");
     assert_eq!(p.ok(&["debug", "continue"]), "| ran three\n| ran four\nended with exit code 0\n");
     let (code, _, err) = p.run(&["debug", "next"]);
     assert_eq!((code, err.contains("debug start")), (1, true), "{err}");
@@ -1167,6 +1241,17 @@ fn errors_are_told_in_files_that_still_say_the_old_name() {
     (0..21).for_each(|i| p.write(&format!("u{i}.toy"), "use shared\n"));
     let out = p.ok(&["rename", "other.toy:1:shared", "common", "--apply"]);
     assert!(out.ends_with("note: so many files changed that they weren't looked at for new errors; `check --all` does it\n"), "{out}");
+}
+
+#[test]
+fn a_folder_without_source_says_so() {
+    let p = Project::new();
+    let empty = p.dir.path().canonicalize().unwrap().join("empty");
+    std::fs::create_dir_all(empty.join(".git")).unwrap();
+    let at = empty.to_str().unwrap();
+    let (code, _, told) = p.run(&["search", "thing", "-C", at]);
+    assert!(code == 4 && told.starts_with("there is no source file here of Toy, ") && told.ends_with(&format!("; the folder is {at}\n")), "{told}");
+    p.run(&["stop", "-C", at]);
 }
 
 #[test]

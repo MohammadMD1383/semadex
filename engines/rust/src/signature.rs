@@ -414,6 +414,19 @@ pub fn edits(text: &str, places: &[usize], plan: &Plan, shown: impl Fn(usize) ->
                         return Err(format!("the argument `{gone}` at {} may do more than give a value, and would be gone", shown(at)));
                     }
                 }
+                let kept: Vec<usize> = plan.from.iter().filter_map(|f| f.as_ref().ok().copied()).collect();
+                for (n, &i) in kept.iter().enumerate() {
+                    for &j in kept[n + 1..].iter().filter(|j| **j < i) {
+                        let (one, two) = (&text[args[j + first].clone()], &text[args[i + first].clone()]);
+                        if crate::keeps::order_matters(one, two) {
+                            return Err(format!(
+                                "the arguments `{one}` and `{two}` at {} would be computed in another order, which can change what the \
+                                 program does; put the first one into a variable before the call",
+                                shown(at)
+                            ));
+                        }
+                    }
+                }
                 let mut pieces: Vec<Piece> = args[..first].iter().cloned().map(Piece::Old).collect();
                 for f in &plan.from {
                     pieces.push(match f {
@@ -447,6 +460,72 @@ pub fn edits(text: &str, places: &[usize], plan: &Plan, shown: impl Fn(usize) ->
     }
     out.sort_by_key(|e| e.at.start);
     Ok(out)
+}
+
+/// Whether a function with `self` is called what stands there.
+pub fn is_method(text: &str, at: usize) -> bool {
+    struct Find(usize, bool);
+    impl<'a> Visit<'a> for Find {
+        fn visit_signature(&mut self, s: &'a syn::Signature) {
+            self.1 |= range(s.ident.span()).contains(&self.0) && s.receiver().is_some();
+        }
+    }
+    let line = &text[text[..at.min(text.len())].rfind('\n').map_or(0, |n| n + 1)..at.min(text.len())];
+    if !line.trim_end().ends_with("fn") {
+        return false;
+    }
+    let Ok(file) = syn::parse_file(text) else { return false };
+    let mut f = Find(at, false);
+    f.visit_file(&file);
+    f.1
+}
+
+/// Where the struct is named that has the field at a place of `S { field: value }`, also in a pattern.
+pub fn struct_with_field(text: &str, at: usize) -> Option<usize> {
+    struct Find(usize, Option<usize>);
+    impl Find {
+        fn look<'a>(&mut self, path: &syn::Path, mut fields: impl Iterator<Item = &'a syn::Member>) {
+            if fields.any(|m| matches!(m, syn::Member::Named(i) if range(i.span()).contains(&self.0))) {
+                self.1 = path.segments.last().map(|s| range(s.ident.span()).start);
+            }
+        }
+    }
+    impl<'a> Visit<'a> for Find {
+        fn visit_expr_struct(&mut self, s: &'a syn::ExprStruct) {
+            self.look(&s.path, s.fields.iter().map(|f| &f.member));
+            syn::visit::visit_expr_struct(self, s);
+        }
+        fn visit_pat_struct(&mut self, s: &'a syn::PatStruct) {
+            self.look(&s.path, s.fields.iter().map(|f| &f.member));
+            syn::visit::visit_pat_struct(self, s);
+        }
+    }
+    let mut f = Find(at, None);
+    f.visit_file(&syn::parse_file(text).ok()?);
+    f.1
+}
+
+/// Where a struct or variant, named at a place, declares a field.
+pub fn field_of(text: &str, at: usize, name: &str) -> Option<usize> {
+    struct Find<'n>(usize, &'n str, Option<usize>);
+    impl Find<'_> {
+        fn look(&mut self, of: &syn::Ident, fields: &syn::Fields) {
+            if range(of.span()).contains(&self.0) {
+                self.2 = fields.iter().filter_map(|f| f.ident.as_ref()).find(|i| *i == self.1).map(|i| range(i.span()).start);
+            }
+        }
+    }
+    impl<'a> Visit<'a> for Find<'_> {
+        fn visit_item_struct(&mut self, s: &'a syn::ItemStruct) {
+            self.look(&s.ident, &s.fields);
+        }
+        fn visit_variant(&mut self, v: &'a syn::Variant) {
+            self.look(&v.ident, &v.fields);
+        }
+    }
+    let mut f = Find(at, name, None);
+    f.visit_file(&syn::parse_file(text).ok()?);
+    f.2
 }
 
 #[derive(Debug)]
@@ -665,6 +744,20 @@ fn main() {
         let call = "fn run(a: u8) {}\nfn f() { run(next()); }";
         assert!(apply(call, &all(call), "").unwrap_err().contains("may do more than give a value"));
         assert_eq!(apply("fn run(a: u8) {}\nfn f() { run(b.len()); }", &[3, 26], "").unwrap(), "fn run() {}\nfn f() { run(); }");
+        for (a, b, fine) in [
+            ("x()", "y()", false),
+            ("x()?", "y", true),
+            ("v.pop()", "v.len()", false),
+            ("next(&mut n)", "n", false),
+            ("v.pop()", "w.len()", true),
+            ("&a.b", "c.clone()", true),
+            ("|| x()", "y()", true),
+            ("{ n += 1; n }", "n", false),
+        ] {
+            let code = format!("fn run(a: u8, b: u8) {{}}\nfn f() {{ run({a}, {b}); }}");
+            let new = apply(&code, &[3, 34], "b, a");
+            assert_eq!(new.is_ok(), fine, "{a}, {b}: {new:?}");
+        }
         let types = "fn run(a: u8) {}\ncheck!(run(_): Send);";
         assert_eq!(apply(types, &all(types), "a, b: u8 = 1").unwrap_err(), "a macro reads its arguments in its own way, at line 2");
         assert_eq!(

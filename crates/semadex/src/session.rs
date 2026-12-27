@@ -54,15 +54,17 @@ pub struct Session {
     pub reports: Mutex<HashMap<String, (Value, Vec<Value>)>>,
 }
 
-/// Every file under `root` that git would show and `keep` accepts.
+/// Every file under `root` that git would show and `keep` accepts. Like git, it leaves other worktrees out.
 pub fn walk(root: &Path, keep: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let others = crate::worktrees::inside(root);
     ignore::WalkBuilder::new(root)
         .require_git(false)
-        .filter_entry(|e| {
-            !(e.file_type().is_some_and(|t| t.is_dir())
+        .filter_entry(move |e| {
+            let is_output = e.file_type().is_some_and(|t| t.is_dir())
                 && matches!(e.file_name().to_str(), Some("node_modules" | "target" | "build" | "out" | ".gradle"))
                 && e.depth() > 0
-                && !is_source_dir(e.path()))
+                && !is_source_dir(e.path());
+            !is_output && !others.iter().any(|w| w == e.path())
         })
         .build()
         .flatten()
@@ -107,7 +109,7 @@ fn read_at_start(spec: &EngineSpec, root: &Path) -> Vec<Option<Stamp>> {
 }
 
 pub fn read(p: &Path) -> Result<String> {
-    std::fs::read_to_string(p).map_err(|e| Error::io(p.display(), e))
+    std::fs::read(p).map(text::decode).map_err(|e| Error::io(p.display(), e))
 }
 
 /// Problems by file.
@@ -307,22 +309,33 @@ impl Session {
 
     /// Runs `ask` while the engine sees `draft` in place of the file on disk.
     pub fn with_draft<T>(&self, p: &Path, draft: &str, ask: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.open(p)?;
-        // Held throughout, so no other query sees the draft.
+        self.with_drafts(&[(p, draft)], ask)
+    }
+
+    /// The same for several files, of which each is named once.
+    pub fn with_drafts<T>(&self, drafts: &[(&Path, &str)], ask: impl FnOnce() -> Result<T>) -> Result<T> {
+        for (p, _) in drafts {
+            self.open(p)?;
+        }
+        // Held throughout, so no other query sees the drafts.
         let mut f = self.files.lock().unwrap();
-        let Some(doc) = f.open.get_mut(p) else { return Err(Error::internal("the file was closed meanwhile")) };
-        let mut show = |t: &str| {
+        if !drafts.iter().all(|(p, _)| f.open.contains_key(*p)) {
+            return Err(Error::internal("a file was closed meanwhile"));
+        }
+        let mut show = |p: &Path, t: &str| {
+            let doc = f.open.get_mut(p).expect("looked at above");
             doc.version += 1;
+            t.clone_into(&mut doc.text);
             self.client.notify(
                 "textDocument/didChange",
                 json!({"textDocument": {"uri": text::uri(p), "version": doc.version}, "contentChanges": [{"text": t}]}),
             )
         };
-        show(draft)?;
-        let answer = ask();
-        let original = read(p)?;
-        show(&original)?;
-        doc.text = original;
+        let shown = drafts.iter().try_for_each(|(p, t)| show(p, t));
+        let answer = shown.and_then(|()| ask());
+        // Every file is put back, also if one can't be read any more.
+        let back: Vec<Result<()>> = drafts.iter().map(|(p, _)| show(p, &read(p)?)).collect();
+        back.into_iter().collect::<Result<()>>()?;
         answer
     }
 

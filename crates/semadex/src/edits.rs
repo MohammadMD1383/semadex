@@ -262,7 +262,7 @@ fn put(p: &Path, content: Option<&str>) -> std::io::Result<()> {
     let name = target.file_name().unwrap_or_default().to_string_lossy();
     let tmp = dir.join(format!(".{name}.semadex-{}", std::process::id()));
     let write = || {
-        std::fs::write(&tmp, content)?;
+        std::fs::write(&tmp, text::encode(content))?;
         if let Ok(m) = std::fs::metadata(&target) {
             std::fs::set_permissions(&tmp, m.permissions())?;
         }
