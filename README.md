@@ -700,9 +700,11 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   panic. Values are shown as Rust writes them. It needs GDB 14 or newer, or `lldb-dap` of LLVM 18 or newer, which
   comes with Xcode's command line tools. There the system may ask for a password until `sudo DevToolsSecurity -enable`
   has allowed debugging. With GDB, programs that the debugged one starts are followed: a breakpoint in your program also
-  stops there when a test runs it. With LLDB, and so on macOS, join them with `debug attach`. `debug eval` takes paths, indexes and
-  arithmetic, and calls functions and methods, also those of traits, through boxes and on slices:
-  `debug eval 'shapes[1].area() * 2.0'`. `debug attach PID --at src/lib.rs:12` joins a program that runs already, and `debug stop`
+  stops there when a test runs it. With LLDB, and so on macOS, join them with `debug attach`. `debug eval` and
+  the conditions of breakpoints take Rust expressions, with closures, `match`, `matches!`, `if let`, ranges, casts and
+  `format!`: `debug eval 'jobs.iter().filter(|j| j.state == State::Idle && j.price() > 2.0).count()'`. Functions of the
+  program are called in it. The common methods of numbers, text, options, results, collections and iterators work also
+  where the program has no code for them, and a result that is too large for its type is an error. `debug attach PID --at src/lib.rs:12` joins a program that runs already, and `debug stop`
   lets it run on. On Linux that may need `kernel.yama.ptrace_scope=0` or root.
 - Code for other platforms or features is covered by naming those builds in `Cargo.toml`. Then `check` compiles all of
   them, usages and definitions come from all of them, and a rename changes them together:

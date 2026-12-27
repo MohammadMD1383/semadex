@@ -93,8 +93,8 @@ pub struct Builds {
 #[derive(Default)]
 struct Known {
     left_out: HashSet<PathBuf>,
-    /// Crates that never compiled, by package and target.
-    unbuilt: Vec<(String, String)>,
+    /// Crates that never compiled, by package and target, and whether they only lack a feature.
+    unbuilt: Vec<(String, String, bool)>,
     features: HashSet<String>,
 }
 
@@ -147,7 +147,9 @@ impl Builds {
                 .flatten()
                 // The tests in a crate are one more way to compile it.
                 .filter(|n| n["tests"] != json!(true) || matches!(n["kind"].as_str(), Some("test" | "bench" | "example")))
-                .filter_map(|n| Some((n["package"].as_str()?.to_owned(), n["target"].as_str()?.to_owned())))
+                .filter_map(|n| {
+                    Some((n["package"].as_str()?.to_owned(), n["target"].as_str()?.to_owned(), n["reason"] == json!("leftOut")))
+                })
                 .collect(),
             features: features
                 .flat_map(|(c, l)| l.as_array().into_iter().flatten().filter_map(move |f| Some(format!("{c}/{}", f.as_str()?))))
@@ -421,21 +423,55 @@ impl Engine {
         !compiles("ridx", None) && !self.builds().iter().any(|b| compiles(&b.name, b.settings.target.as_deref()))
     }
 
-    /// Crates whose code is in no answer, because they never compiled.
-    pub fn never_built(&self) -> Vec<String> {
-        let mut all: Vec<String> = self.builds.known(self.root(), "ridx").unbuilt.iter().map(|(_, t)| format!("`{t}`")).collect();
+    /// Whether `rustc` opened a file for the index, also one that a macro such as `automod::dir!` includes.
+    pub fn is_opened(&self, file: &Path) -> bool {
+        let made = self.root().join("target/ridx/ridx_manifest.json").metadata().and_then(|m| m.modified());
+        let written = file.metadata().and_then(|m| m.modified());
+        matches!((made, written), (Ok(m), Ok(w)) if w < m) && !self.builds.known(self.root(), "ridx").left_out.contains(file)
+    }
+
+    /// Whether a file was opened but not compiled: `rustc` also reads modules that a `cfg` behind a macro then leaves out.
+    /// Many names are answered from the text alone, but what a method call leads to needs types.
+    pub fn is_only_text(self: &Arc<Self>, ridx: &Server, file: &Path, p: &Value) -> bool {
+        #[derive(Default)]
+        struct Calls(Vec<usize>);
+        impl<'a> Visit<'a> for Calls {
+            fn visit_expr_method_call(&mut self, m: &'a syn::ExprMethodCall) {
+                self.0.push(m.method.span().byte_range().start);
+                syn::visit::visit_expr_method_call(self, m);
+            }
+        }
+        let Ok(t) = self.content(file) else { return false };
+        let Ok(tree) = syn::parse_file(&t) else { return false };
+        let mut calls = Calls::default();
+        calls.visit_file(&tree);
+        let some: Vec<usize> = calls.0.iter().copied().step_by(calls.0.len() / 12 + 1).collect();
+        let is_known = |at: &&usize| {
+            let ask = json!({"textDocument": p["textDocument"], "position": text::position(&t, **at)});
+            let to = self.ask_builds(ridx, "textDocument/definition", &ask);
+            to.is_ok_and(|a| a.is_object() || a.as_array().is_some_and(|l| !l.is_empty()))
+        };
+        // Some have the only method of that name.
+        some.len() > 2 && some.iter().filter(is_known).count() * 2 < some.len()
+    }
+
+    /// Crates whose code is in no answer, because they never compiled: either features they need are off, or they are broken.
+    pub fn never_built(&self, off: bool) -> Vec<String> {
+        let known = self.builds.known(self.root(), "ridx");
+        let mut all: Vec<String> = known.unbuilt.iter().filter(|(.., o)| *o == off).map(|(_, t, _)| format!("`{t}`")).collect();
         all.sort();
         all.dedup();
         all
     }
 
-    /// Says where a name stands in crates that never compiled, because they or what they need are broken.
-    fn note_unbuilt(&self, name: &str, unbuilt: &[(String, String)], told: &BTreeSet<(String, u64, u64)>) {
-        if unbuilt.is_empty() {
+    /// Says where a name stands in crates that never compiled: because features they need are `off`, or because they or what
+    /// they need are broken.
+    fn note_unbuilt(&self, name: &str, unbuilt: &[(String, String, bool)], off: bool, told: &BTreeSet<(String, u64, u64)>) {
+        if !unbuilt.iter().any(|(.., o)| *o == off) {
             return;
         }
         let targets = crate::cargo::targets(self.root());
-        let is_broken = |t: &crate::cargo::Target| unbuilt.iter().any(|(p, n)| *p == t.package_name && *n == t.written);
+        let is_broken = |t: &crate::cargo::Target| unbuilt.iter().any(|(p, n, o)| *o == off && *p == t.package_name && *n == t.written);
         let mut found = Vec::new();
         for f in text::files_below(self.root()).filter(|f| f.extension().is_some_and(|e| e == "rs")) {
             let Some(package) = targets.iter().filter(|t| f.starts_with(&t.package)).max_by_key(|t| t.package.as_os_str().len()) else {
@@ -457,9 +493,12 @@ impl Engine {
         if !found.is_empty() {
             let more = if found.len() > SHOWN { format!(" and {} more", found.len() - SHOWN) } else { String::new() };
             let places = found[..found.len().min(SHOWN)].join(", ");
-            self.left_out(&format!(
-                "`{name}` also stands in crates that were never compiled, because of errors in them or in what they need: {places}{more}. `check --all` tells the errors"
-            ));
+            let (why, how) = if off {
+                ("features they need are off", COVER)
+            } else {
+                ("of errors in them or in what they need", " `check --all` tells the errors")
+            };
+            self.left_out(&format!("`{name}` also stands in crates that were never compiled, because {why}: {places}{more}.{how}"));
         }
     }
 
@@ -483,7 +522,9 @@ impl Engine {
         let builds = self.builds();
         let mut known = vec![(None, self.builds.known(self.root(), "ridx"))];
         known.extend(builds.iter().map(|b| (b.settings.target.clone(), self.builds.known(self.root(), &b.name))));
-        self.note_unbuilt(name, &known[0].1.unbuilt, &told);
+        for off in [false, true] {
+            self.note_unbuilt(name, &known[0].1.unbuilt, off, &told);
+        }
         if calls {
             return;
         }

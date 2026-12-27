@@ -564,6 +564,9 @@ impl Engine {
             self.load_declaring(ridx, |n| n.to_lowercase() == name);
         }
         let mut a = self.ask_builds(ridx, method, &p)?;
+        if method == "textDocument/definition" {
+            self.without_methods(ridx, &p, &mut a);
+        }
         if method == "workspace/symbol" && !name.is_empty() && a.as_array().is_none_or(Vec::is_empty) {
             self.load_declaring(ridx, |n| n.to_lowercase().contains(&name));
             a = self.ask_builds(ridx, method, &p)?;
@@ -604,7 +607,7 @@ impl Engine {
                     "nothing is known of this file, because Cargo does not compile it: it is no target, and no `mod` includes it",
                 ));
             }
-            if self.is_switched_off(&f, &p) {
+            if self.is_switched_off(&f, &p) || self.is_only_text(ridx, &f, &p) {
                 return Err(failure(format!("nothing is known of this place, because `cfg` switches it off.{}", builds::COVER)));
             }
         }
@@ -757,10 +760,66 @@ impl Engine {
                     && builds::names(t, &module).iter().any(|at| t[..*at].trim_end_matches("r#").trim_end().ends_with("mod"))
         };
         file.extension().is_some_and(|e| e == "rs")
+            && !self.is_opened(file)
             && !text::files_below(self.root())
                 .filter(|f| f != file && f.extension().is_some_and(|e| e == "rs"))
                 .any(|f| self.content(&f).is_ok_and(|t| includes(&t)))
             && !cargo::targets(&w.root).iter().any(|t| t.root == file)
+    }
+
+    /// ridx takes the method `usize` for the type in `start: usize`, and for a field of its name in code it has not
+    /// compiled yet. But a method is only reached behind `.` or a path.
+    fn without_methods(self: &Arc<Self>, ridx: &Server, p: &Value, a: &mut Value) {
+        let Ok(file) = Self::file_of(p) else { return };
+        let Ok(content) = self.content(&file) else { return };
+        let at = name_start(&content, &p["position"]);
+        let name = text::word_at(&content, at).to_owned();
+        let before = content[..at].trim_end_matches("r#").trim_end();
+        if name.is_empty()
+            || before.ends_with("::")
+            || before.ends_with('.') && !before.ends_with("..")
+            || before.ends_with("fn")
+            || a.as_array().is_some_and(Vec::is_empty)
+        {
+            return;
+        }
+        let is_method = |l: &Value| {
+            let Some(there) = nested::uri_of(l).as_str().and_then(text::path_of) else { return false };
+            self.content(&there).is_ok_and(|t| signature::is_method(&t, text::offset(&t, nested::start_of(l))))
+        };
+        let gone = match a {
+            Value::Array(l) => {
+                let all = l.len();
+                l.retain(|l| !is_method(l));
+                l.len() < all && l.is_empty()
+            }
+            Value::Object(_) if is_method(a) => true,
+            _ => false,
+        };
+        if !gone || !builds::names(&content, &name).contains(&at) {
+            return;
+        }
+        let place = |file: &Path, t: &str, at: usize| {
+            let (from, to) = (text::position(t, at), text::position(t, at + name.len()));
+            json!([{"uri": text::uri(file), "range": {"start": from, "end": to}}])
+        };
+        *a = json!([]);
+        if let Some(of) = signature::struct_with_field(&content, at) {
+            let ask = json!({"textDocument": p["textDocument"], "position": text::position(&content, of)});
+            let d = self.ask_builds(ridx, "textDocument/definition", &ask).unwrap_or_default();
+            let d = if d.is_array() { d[0].clone() } else { d };
+            if let Some(there) = nested::uri_of(&d).as_str().and_then(text::path_of)
+                && let Ok(t) = self.content(&there)
+                && let Some(field) = signature::field_of(&t, text::offset(&t, nested::start_of(&d)), &name)
+            {
+                *a = place(&there, &t, field);
+            }
+        } else if let Some(docs) = analyzer::library().map(|l| l.join("core/src/primitive_docs.rs"))
+            && let Ok(t) = std::fs::read_to_string(&docs)
+            && let Some(i) = t.find(&format!("rustc_doc_primitive = \"{name}\""))
+        {
+            *a = place(&docs, &t, i + "rustc_doc_primitive = \"".len());
+        }
     }
 
     /// The usages of what a place uses, where ridx knows none of that place: in code that `cfg` leaves out, or inside
@@ -780,6 +839,9 @@ impl Engine {
         let uri = d["uri"].as_str().or(d["targetUri"].as_str()).unwrap_or("").to_owned();
         let to = [&d["targetSelectionRange"], &d["range"]].into_iter().find(|r| r.is_object()).cloned().unwrap_or_default();
         let Some(other) = text::path_of(&uri) else {
+            if self.is_switched_off(&file, p) || self.is_only_text(ridx, &file, p) {
+                return Err(failure(format!("what `{name}` is here isn't known, because `cfg` switches it off.{}", builds::COVER)));
+            }
             return Err(failure(format!("what `{name}` is here isn't known, so its usages aren't either")));
         };
         if other == file && to["start"]["line"] == p["position"]["line"] {
@@ -1380,7 +1442,10 @@ impl Engine {
         let mut action = action;
         if action["data"]["id"] == json!(analyzer::OVERRIDE) {
             let asked = &action["data"]["analyzer"]["data"]["codeActionParams"];
-            let ask = json!({"textDocument": asked["textDocument"], "position": asked["range"]["start"]});
+            let at = text::offset(&content, &asked["range"]["start"]);
+            // The action is offered anywhere in the `impl`.
+            let name = analyzer::trait_around(&content, at).unwrap_or(at);
+            let ask = json!({"textDocument": asked["textDocument"], "position": text::position(&content, name)});
             action["data"]["library"] = json!(!self.is_ours_at(self.ridx()?, ask));
         }
         let a = self.analyzer.lock().unwrap_or_else(|e| e.into_inner()).resolve(&w.root, || w.settings(), &file, &content, &action)?;
