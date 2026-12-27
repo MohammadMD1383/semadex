@@ -11006,3 +11006,49 @@ fn refactorings_with_a_name_reach_the_client_that_asks() {
     assert_eq!(operation["kind"], "delete", "{deleted}");
     client.shutdown();
 }
+
+/// semadex: from the tests to the main code the package follows the folder, and main code
+/// can't lose a class to the tests.
+#[test]
+fn a_file_moves_between_tests_and_main_code() {
+    let project = TempProject::new(&[
+        (
+            "java-analyzer.toml",
+            "[[module]]\nname = \"app\"\nsources = [\"src\"]\ntest_sources = [\"test\"]\n",
+        ),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        (
+            "test/app/deep/Helper.java",
+            "package app.deep;\n\npublic class Helper {}\n",
+        ),
+    ]);
+    let capabilities = json!({
+        "workspace": {
+            "symbol": { "resolveSupport": { "properties": ["location.range"] } },
+        },
+    });
+    let mut client = Client::start(&project.root, capabilities);
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    let files = |old: &str, new: &str| json!({ "files": [{ "oldUri": project.url(old), "newUri": project.url(new) }] });
+
+    let edit = client.request_raw(
+        "workspace/willRenameFiles",
+        files("test/app/deep/Helper.java", "src/app/Helper.java"),
+    );
+    let edits = &edit["changes"][project.url("test/app/deep/Helper.java").as_str()];
+    assert_eq!(edits[0]["newText"], "app", "{edit}");
+
+    let id = client.send_request(
+        "workspace/willRenameFiles",
+        files("src/app/Greeter.java", "test/app/Greeter.java"),
+    );
+    let error = client.wait_response(&id).error.expect("a refusal");
+    assert!(
+        error.message.contains("Main.java:5 uses `Greeter`"),
+        "{}",
+        error.message
+    );
+    client.shutdown();
+}

@@ -40,6 +40,7 @@ mod syntax;
 mod tasks;
 mod testing;
 mod text;
+mod keyed;
 mod through;
 mod to_typescript;
 mod tsd;
@@ -408,6 +409,8 @@ impl Engine {
             outline::without_closing_tags(self, all);
             untyped::usages(self, p, all)?;
             components::usages(self, p, all)?;
+            let more = keyed::missing(self, p, all)?;
+            all.extend(more);
         }
         Ok(found)
     }

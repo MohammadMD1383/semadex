@@ -117,6 +117,28 @@ fn related(answer: &mut Value) -> Reports {
     all.into_iter().filter_map(|(uri, mut r)| Some((text::path_of(&uri)?, serde_json::from_value(r["items"].take()).ok()?))).collect()
 }
 
+thread_local! {
+    /// The engines that were told about the disk since a `OneLook` began.
+    static LOOKED: std::cell::RefCell<Option<std::collections::HashSet<usize>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While it lives, this thread looks for changes on disk once. A large project takes a while to
+/// look through, and one answer can take hundreds of questions.
+pub struct OneLook(());
+
+impl OneLook {
+    pub fn begin() -> OneLook {
+        LOOKED.set(Some(std::collections::HashSet::new()));
+        OneLook(())
+    }
+}
+
+impl Drop for OneLook {
+    fn drop(&mut self) {
+        LOOKED.set(None);
+    }
+}
+
 impl Session {
     pub fn start(spec: &EngineSpec, root: &Path, log: std::process::Stdio) -> Result<Session> {
         // Stamped first: a change made while the engine loads is then reported to it.
@@ -182,6 +204,10 @@ impl Session {
 
     /// Tells the engine what changed on disk, then waits until it has caught up.
     pub fn sync(&self) -> Result<()> {
+        let looked = LOOKED.with_borrow_mut(|l| l.as_mut().is_some_and(|l| !l.insert(std::ptr::from_ref(self) as usize)));
+        if looked {
+            return Ok(());
+        }
         *self.used.lock().unwrap() = Instant::now();
         let mut f = self.files.lock().unwrap();
         let now: HashMap<PathBuf, Stamp> =

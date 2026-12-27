@@ -660,6 +660,37 @@ fn a_variable_is_inlined_with_the_parentheses_it_needs() {
     assert!(refused("const a = 1;\nconst b«» = a + 1;\nexport function f(a: string) { return a + b; }\n").contains("means something else"));
 }
 
+/// Issue 272.
+#[test]
+fn an_inlined_variable_keeps_the_order_of_what_is_done() {
+    let head = "declare function tick(n: number): number;\ndeclare const obj: { p: number; readonly fixed: number };\nclass G {\n  n = 0;\n  get w() { return ++this.n; }\n}\ndeclare const g: G;\n";
+    let inline = |body: &str| refactor("a.ts", &format!("{head}export async function f(c: boolean) {{\n{body}\n}}\n"), "Inline variable");
+    let ok = |body: &str, expected: &str| {
+        let out = inline(body).unwrap_or_else(|e| panic!("{body}: {e}"));
+        assert!(out.contains(expected), "{out}");
+    };
+    let refused = |body: &str, why: &str| {
+        let r = inline(body);
+        assert!(r.as_ref().is_err_and(|e| e.contains(why)), "{body}: {r:?}");
+    };
+    ok("  const a = tick(1);\n  const b«» = tick(2);\n  return b - a;", "return tick(2) - a;");
+    refused("  const a«» = tick(1);\n  const b = tick(2);\n  return b - a;", "after what line 10 does");
+    refused("  const a«» = await tick(1);\n  const b = tick(5);\n  return a - b;", "after what line 10 does");
+    refused("  const w«» = g.w;\n  return w + w;", "used 2 times");
+    ok("  const w«» = g.w;\n  return w;", "return g.w;");
+    ok("  const p«» = obj.p;\n  return p + p;", "return obj.p + obj.p;");
+    refused("  const p«» = obj.p;\n  obj.p = 1;\n  return p;", "line 10 may change");
+    ok("  const p«» = obj.p;\n  obj.p = p + 1;", "obj.p = obj.p + 1;");
+    refused("  const p«» = obj.p;\n  tick(1);\n  return p;", "line 10 may change");
+    ok("  const p«» = obj.fixed;\n  tick(1);\n  return p;", "return obj.fixed;");
+    refused("  const a«» = tick(1);\n  return obj.p + a;", "line 10 looks at");
+    ok("  const a«» = tick(1);\n  console.log(\"a\", a);", "console.log(\"a\", tick(1));");
+    refused("  const a«» = tick(1);\n  if (c) return a;", "may not run");
+    refused("  const a«» = tick(1);\n  return c && a;", "may not run");
+    refused("  const a«» = tick(1);\n  if (c) return 0;\n  return a;", "may leave");
+    ok("  const a«» = [1, 2].map((x) => x * 2).join();\n  const s = \"x\".trim();\n  return c ? a : s;", "return c ? [1, 2].map((x) => x * 2).join() : s;");
+}
+
 #[test]
 fn a_type_is_extracted_with_the_type_parameters_it_needs() {
     let alias = "Extract to type alias";
@@ -1246,6 +1277,39 @@ fn the_old_file_keeps_exporting_what_cannot_follow() {
     assert!(refused("n = 0", "n.ts").contains("assigns `n`"));
     let cycle = [("a.ts", "const a = () => 1;\nexport const b = a();\nexport const c = () => b;\n")];
     assert!(move_to(&cycle, "a.ts", "b =", "b.ts").unwrap_err().contains("while they load"));
+}
+
+/// Issue 265.
+#[test]
+fn strings_that_name_a_property_are_usages_of_it() {
+    let a = "export interface T { four: number; five?: string }\nexport interface U { four: number }\nexport type P = Pick<T, \"four\" | \"five\">;\nexport type O = Omit<T, 'four'>;\nexport type Not = Omit<U, 'four'>;\nexport const k: keyof T = \"four\";\nexport const s: string = \"four\";\ntype Mine<A, K extends keyof A> = A[K];\nexport type M = Mine<T, \"four\">;\nexport type X = Exclude<keyof T, \"four\">;\n";
+    let b = "import type { T, U } from \"./a.js\";\ndeclare const t: T;\ndeclare const u: U;\nfunction get<A, K extends keyof A>(from: A, key: K): A[K] { return from[key]; }\nget(t, \"four\");\nget(u, \"four\");\nexport function f(k: keyof T) {\n  if (k === \"four\") return 1;\n  switch (k) { case \"four\": return 2; }\n  return \"four\" in t ? [\"four\"] : (\"four\" as keyof T);\n}\nexport const all: (keyof T)[] = [\"five\", \"four\"];\n";
+    let mut e = Engine::on(&[("tsconfig.json", "{}"), ("package.json", r#"{"type": "module"}"#), ("a.ts", a), ("b.ts", b)]);
+    e.open("a.ts");
+    let at = json!({"textDocument": {"uri": e.uri("a.ts")}, "position": {"line": 0, "character": 22}, "context": {"includeDeclaration": true}});
+    let found = e.ask("textDocument/references", at.clone());
+    let mut lines: Vec<String> = found.as_array().unwrap().iter().map(|l| format!("{}:{}", l["uri"].as_str().unwrap().rsplit('/').next().unwrap(), l["range"]["start"]["line"].as_u64().unwrap() + 1)).collect();
+    lines.sort_by_key(|l| (l.as_bytes()[0], l[5..].parse::<u32>().unwrap()));
+    assert_eq!(lines, ["a.ts:1", "a.ts:3", "a.ts:4", "a.ts:6", "a.ts:9", "a.ts:10", "b.ts:5", "b.ts:8", "b.ts:9", "b.ts:10", "b.ts:10", "b.ts:12"]);
+    let edit = e.ask("textDocument/rename", json!({"textDocument": at["textDocument"], "position": at["position"], "newName": "six"}));
+    let count = edit.to_string().matches("\"newText\":\"six\"").count();
+    assert_eq!(count, lines.len(), "{edit}");
+}
+
+/// Issue 268.
+#[test]
+fn a_changed_signature_is_one_that_is_allowed() {
+    let code = "interface I {\n  run(a: number, b?: string, ...rest: number[]): void;\n}\nclass C implements I {\n  run(a: number, b?: string, ...rest: number[]) {}\n}\nexport const o: I = { run(a: number, b = \"x\", ...rest: number[]) {} };\nexport function f(i: I) {\n  i.run(1);\n  i.run(1, \"s\", 2, 3);\n  new C().run(4);\n}\n";
+    let change = |list: &str| across(&[("a.ts", code)], "a.ts", "run", "Change signature", list).map(|mut o| o.remove("a.ts").unwrap());
+    let has = |out: &str, all: &[&str]| all.iter().for_each(|a| assert!(out.contains(a), "{a} in {out}"));
+    let out = change("b, a, ...rest").unwrap();
+    has(&out, &["I {\n  run(b: string | undefined, a: number, ...rest: number[]): void;", "I {\n  run(b: string | undefined, a: number, ...rest: number[]) {}", "{ run(b = \"x\", a: number, ...rest: number[]) {} }", "i.run(undefined, 1);", "i.run(\"s\", 1, 2, 3);"]);
+    let out = change("b: string = \"d\", a, ...rest").unwrap();
+    has(&out, &["I {\n  run(b: string | undefined, a: number, ...rest: number[]): void;", "I {\n  run(b: string = \"d\", a: number, ...rest: number[]) {}"]);
+    let out = change("a, b = \"d\"").unwrap();
+    has(&out, &["run(a: number, b?: string): void;", "I {\n  run(a: number, b = \"d\") {}", "i.run(1, \"s\");"]);
+    let out = change("a?, b, ...rest").unwrap();
+    has(&out, &["run(a?: number, b?: string, ...rest: number[]): void;"]);
 }
 
 #[test]

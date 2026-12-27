@@ -181,6 +181,8 @@ func Used() int { return 1 }
 
 func Gone() {}
 
+type Store interface{ Get() int }
+
 type T struct{}
 
 func (T) Do(n int) {}
@@ -194,6 +196,11 @@ package lib
 func Used() string { return "" }
 
 func New() {}
+
+type Store interface {
+	Get() int
+	Put(int)
+}
 
 type T struct{}
 
@@ -219,14 +226,29 @@ package main
 import "example.com/lib"
 
 func main() { println(lib.Used()); lib.T{}.Do(1) }
+
+type own struct{}
+
+func (*own) Get() int { return 1 }
+
+type wrapped struct{ lib.Store }
+
+func use(s lib.Store) int { return s.Get() }
 `
 	WithOptions(options(), ProxyFiles(library), WriteGoSum(".")).Run(t, files, func(t *testing.T, env *Env) {
-		const want = `example.com/lib v1.0.0 to v1.1.0: 2 changes break callers, 1 of them used here; 1 addition.
-Breaks callers, used here (1):
+		const want = `example.com/lib v1.0.0 to v1.1.0: 3 changes break callers, 2 of them used here; 1 addition.
+Breaks callers, used here (2):
+  lib.Store.Put: added to the interface, so types that implement it need it
+    main.go:7
   lib.Used: changed from func() int to func() string
     main.go:5`
 		if got := shapeText(t, env, "api-diff", "example.com/lib", "v1.1.0", "--used"); got != want {
 			t.Errorf("got\n%s\nwant\n%s", got, want)
+		}
+		for what, want := range map[string]string{"io.ReadCloser": "Read(p []byte) (n int, err error)  from Reader", "example.com/lib.T": "func (T) Do(n int)", "example.com/lib": "type T struct{}"} {
+			if got := shapeText(t, env, "package-api", what); !strings.Contains(got, want) {
+				t.Errorf("no %q in\n%s", want, got)
+			}
 		}
 		if got := shapeText(t, env, "api-diff", "example.com/lib"); got != want+`
 Breaks callers, not used here (1):
@@ -301,8 +323,8 @@ func main() {
 			{"./cmd/run exit", []string{"shop.Busy  shop/shop.go:5", "shop/shop.go:7  in shop.Busy", "main.main  cmd/run/main.go:11", "It ended with code 3", "make new objects"}},
 			{"cmd/run/main.go exit", []string{"shop.Busy  shop/shop.go:5"}},
 			{"--seconds 1 run ./cmd/run serve", []string{"shop.Busy  shop/shop.go:5"}},
-			{"test ./shop -bench Busy -benchtime 50ms", []string{"BenchmarkBusy", "shop.Busy  shop/shop.go:5"}},
-			{"./shop -bench=Busy -benchtime 50ms", []string{"shop.BenchmarkBusy  shop/shop_test.go:5"}},
+			{"test ./shop -bench Busy -benchtime 500ms", []string{"BenchmarkBusy", "shop.Busy  shop/shop.go:5"}},
+			{"./shop -bench=Busy -benchtime 500ms", []string{"shop.BenchmarkBusy  shop/shop_test.go:5"}},
 			{"./cmd/run panic", []string{"ended before it could write", "panic: no"}},
 			{"./shop", []string{"./shop is no program"}},
 			{"4711", []string{"serves net/http/pprof"}},

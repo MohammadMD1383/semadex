@@ -214,7 +214,13 @@ pub fn offers(db: &ProjectDatabase, file: File, range: TextRange) -> Vec<Offer> 
         // The search for a name that is everywhere takes seconds.
         let is_rare = db.project_files().filter(|f| text::has_word(source_text(db, *f).as_str(), &name)).nth(100).is_none();
         let refused = if is_rare { delete(db, &s, range).err() } else { None };
-        let which = if is_rare { "which nothing uses" } else { "if nothing uses it" };
+        // A library that gets the object may call its methods.
+        let is_open = !name.starts_with('_') && members(&s, range).is_some();
+        let which = match (is_rare, is_open) {
+            (true, true) => "which nothing in the project uses",
+            (true, false) => "which nothing uses",
+            (false, _) => "if nothing uses it",
+        };
         offer(DELETE, format!("Delete `{name}`, {which}"), "refactor.delete", None, refused);
     }
     out

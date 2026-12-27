@@ -84,6 +84,8 @@ fn what_is_offered_shows_how_the_name_is_written() {
         [
             ("signature", Some(signature)),
             ("parameter_object", Some("TotalParameters".to_owned())),
+            ("change_type", Some("int".to_owned())),
+            ("wrap_result", Some("TotalResult".to_owned())),
             ("push_down", None),
             ("delete", None),
         ]
@@ -96,7 +98,7 @@ fn what_is_offered_shows_how_the_name_is_written() {
     // An element of an annotation takes no parameters.
     assert_eq!(
         offers("@interface A { int va$0lue(); }"),
-        [("delete", None)]
+        [("change_type", Some("int".to_owned())), ("delete", None)]
     );
 }
 
@@ -120,6 +122,7 @@ fn a_signature_changes_with_its_overrides_and_calls() {
         &[
             "public long sum(int from, int to) throws java.io.IOException {",
             "return sum(1, 2);",
+            "@Override public long sum(int from, int to)",
         ],
     );
     check(
@@ -793,4 +796,325 @@ fn moves_with_generic_classes() {
     refused(&uses, "move", "main", "泛型");
     let named = code("void s$0et(T value, Main main) { }");
     refused(&named, "move", "main", "`T`");
+}
+
+const PRICES: &str = r#"
+//- /shop/Item.java
+package shop;
+public class Item {
+    private int pri$0ce = 0;
+    private int count;
+    public int getPrice() { return price; }
+    public void setPrice(int price) { this.price = price; }
+    int all() { int sum = price * count; return sum; }
+}
+//- /shop/Cart.java
+package shop;
+class Cart {
+    int first(Item item) { return item == null ? 0 : item.getPrice(); }
+    void copy(Item from, Item to) { to.setPrice(from.getPrice()); }
+    long wide(Item item) { long price = item.getPrice(); return price; }
+}
+"#;
+
+#[test]
+fn a_changed_type_is_followed() {
+    check(
+        PRICES,
+        "change_type",
+        "long",
+        &[
+            "private long price = 0;",
+            "private int count;",
+            "public long getPrice()",
+            "long all() { long sum",
+            "long first(Item item)",
+            "void setPrice(long price)",
+            "copy(Item from, Item to) { to.setPrice(from.getPrice()); }",
+        ],
+    );
+}
+
+#[test]
+fn a_changed_type_is_followed_through_overrides_and_generics() {
+    let source = r#"
+//- /shop/Source.java
+package shop;
+public interface Source { Integer ne$0xt(); }
+//- /shop/One.java
+package shop;
+import java.util.ArrayList;
+import java.util.List;
+class One implements Source {
+    private Integer value = 1;
+    @Override public Integer next() { return value; }
+    List<Integer> all() {
+        List<Integer> all = new ArrayList<>();
+        all.add(next());
+        for (Integer it : all) { use(it); }
+        return all;
+    }
+    void use(Object it) {}
+}
+"#;
+    check(
+        source,
+        "change_type",
+        "Long",
+        &[
+            "interface Source { Long next(); }",
+            "private Long value = 1L;",
+            "public Long next()",
+            "List<Long> all() {",
+            "List<Long> all = new ArrayList<>();",
+            "for (Long it : all)",
+        ],
+    );
+}
+
+#[test]
+fn a_type_of_another_package_is_imported_where_it_is_written() {
+    let source = r#"
+//- /money/Amount.java
+package money;
+public class Amount {}
+//- /shop/Item.java
+package shop;
+public class Item {
+    Object pri$0ce;
+    Object price() { return price; }
+}
+"#;
+    let parts = [
+        "import money.Amount;",
+        "    Amount price;",
+        "Object price()",
+    ];
+    check(source, "change_type", "money.Amount", &parts);
+    check(source, "change_type", "Amount", &parts);
+}
+
+#[test]
+fn a_type_that_doesnt_fit_is_refused() {
+    refused(PRICES, "change_type", "String", "it doesn't fit everywhere");
+    refused(PRICES, "change_type", "int", "it is a `int` already");
+    refused(PRICES, "change_type", "int x; int", "is no type");
+}
+
+const ITEM: &str = r#"
+//- /shop/Item.java
+package shop;
+public class Item<T> {
+    private final T id;
+    /** One item. */
+    public It$0em(T id, int count) throws IllegalStateException { this.id = id; }
+    public Item(T id) { this(id, 1); }
+}
+//- /shop/Cart.java
+package shop;
+import java.util.function.BiFunction;
+class Cart {
+    Item<String> one = new Item<>("a", 2);
+    Item<String> two = new Item<String>("a", 2);
+    Item<String> three = new Item<>("a");
+    BiFunction<String, Integer, Item<String>> four = Item::new;
+}
+"#;
+
+#[test]
+fn a_constructor_becomes_a_factory_method() {
+    check(
+        ITEM,
+        "factory_method",
+        "of",
+        &[
+            "private Item(T id, int count) throws IllegalStateException { this.id = id; }\n\n    \
+             public static <T> Item<T> of(T id, int count) throws IllegalStateException {\n        \
+             return new Item<>(id, count);\n    }\n",
+            "one = Item.of(\"a\", 2);",
+            "two = Item.<String>of(\"a\", 2);",
+            "three = new Item<>(\"a\");",
+            "four = Item::of;",
+        ],
+    );
+    let extended = r#"
+class A$0 { int size; }
+class B extends A { Object it = new A(); }
+"#;
+    check(
+        extended,
+        "factory_method",
+        "create",
+        &[
+            "static A create() {",
+            "it = A.create();",
+            "class A { int size;",
+        ],
+    );
+    refused(
+        "abstract class A { A$0() {} }",
+        "factory_method",
+        "create",
+        "can't be created",
+    );
+}
+
+#[test]
+fn a_result_is_put_into_an_object() {
+    let source = r#"
+//- /shop/Cart.java
+package shop;
+import java.util.List;
+class Cart {
+    List<String> na$0mes(boolean all) {
+        if (all) return names(false);
+        Runnable r = () -> { return; };
+        return all ? null : List.of();
+    }
+    void show() { names(true); String first = names(true).get(0); }
+}
+class Special extends Cart {
+    @Override List<String> names(boolean all) { return super.names(all); }
+}
+"#;
+    check(
+        source,
+        "wrap_result",
+        "Names(list)",
+        &[
+            "    Names names(boolean all) {\n        if (all) return names(false);",
+            "return new Names(all ? null : List.of());",
+            "{ names(true); String first = names(true).list().get(0); }",
+            "record Names(List<String> list) {}",
+            "@Override Names names(boolean all) { return super.names(all); }",
+        ],
+    );
+    let generic = "class A<T> { T it; T g$0et() { return it; } T other() { return get(); } }";
+    check(
+        generic,
+        "wrap_result",
+        "Got",
+        &[
+            "Got<T> get() { return new Got<>(it); }",
+            "T other() { return get().value(); }",
+            "record Got<T>(T value) {}",
+        ],
+    );
+}
+
+#[test]
+fn an_anonymous_class_gets_a_name() {
+    let source = r#"
+class A {
+    int size;
+    Runnable run(final String name, int count) {
+        return new Run$0nable() {
+            int done = 0;
+
+            @Override
+            public void run() {
+                done += count;
+                System.out.println(name);
+            }
+        };
+    }
+}
+"#;
+    check(
+        source,
+        "name_anonymous",
+        "Printer",
+        &[
+            "return new Printer(count, name);",
+            "    private static class Printer implements Runnable {
+        private final int count;
+        private final String name;
+
+        Printer(int count, String name) {
+            this.count = count;
+            this.name = name;
+        }
+
+        int done = 0;
+
+        @Override
+        public void run() {",
+        ],
+    );
+    let with_field = source.replace("name);", "size);");
+    check(
+        &with_field,
+        "name_anonymous",
+        "Printer",
+        &["    private class Printer implements Runnable {"],
+    );
+}
+
+#[test]
+fn a_superclass_becomes_a_field() {
+    let source = r#"
+//- /shop/Base.java
+package shop;
+class Base {
+    protected int size;
+    Base(int size) { this.size = size; }
+    int total(int more) { return size + more; }
+    void other() {}
+}
+//- /shop/Cart.java
+package shop;
+class Ca$0rt extends Base {
+    Cart() { super(3); }
+    int twice() { return 2 * total(1) + size + super.total(2); }
+}
+//- /shop/Use.java
+package shop;
+class Use {
+    int use() { return new Cart().total(4); }
+}
+"#;
+    check(
+        source,
+        "delegate",
+        "base",
+        &[
+            "class Cart {\n    private final Base base;",
+            "Cart() { this.base = new Base(3); }",
+            "return 2 * total(1) + base.size + this.base.total(2);",
+            "    int total(int more) {\n        return base.total(more);\n    }\n}",
+        ],
+    );
+    let needed = source.replace(
+        "int use()",
+        "Base base() { return new Cart(); }\n    int use()",
+    );
+    refused(&needed, "delegate", "base", "code needs it to be a `Base`");
+    let overriding = source.replace(
+        "int twice()",
+        "int total(int more) { return 1; }\n    int twice()",
+    );
+    refused(&overriding, "delegate", "base", "it overrides `total`");
+}
+
+#[test]
+fn a_raw_type_gets_what_it_holds() {
+    let source = r#"
+import java.util.ArrayList;
+import java.util.List;
+class A {
+    void run() {
+        List na$0mes = new ArrayList();
+        names.add("a");
+        String first = (String) names.get(0);
+    }
+}
+"#;
+    let offered = offers(source);
+    assert!(offered.contains(&("type_arguments", Some("List<String>".to_owned()))));
+    check(
+        source,
+        "type_arguments",
+        "List<String>",
+        &["List<String> names = new ArrayList<>();"],
+    );
 }

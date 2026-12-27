@@ -136,9 +136,15 @@ pub fn resolve(e: &Engine, action: &Value) -> Answer {
         Some(text::position(f.text, start))
     })?
     .ok_or_else(gone)?;
-    let usages = usages(e, uri, &start)?;
+    let mut usages = usages(e, uri, &start)?;
     let edits = match id {
-        DELETE => delete(e, uri, &start, &usages)?,
+        DELETE => {
+            let known: Vec<Value> = usages.files.iter().flat_map(|(u, all)| all.iter().map(move |r| json!({"uri": u, "range": r}))).collect();
+            for l in crate::keyed::missing(e, &json!({"textDocument": {"uri": uri}, "position": start}), &known)? {
+                usages.files.push((l["uri"].as_str().unwrap_or("").to_owned(), vec![l["range"].clone()]));
+            }
+            delete(e, uri, &start, &usages)?
+        }
         INLINE => inline_function::inline(e, uri, &start, &usages)?,
         CLASS => prototype::convert(e, uri, &start, &usages)?,
         invert::ID => invert::invert(e, uri, &start, &usages, data["newName"].as_str().unwrap_or(""))?,
@@ -320,7 +326,14 @@ fn wanted(list: &str, now: &[(String, String)]) -> Result<Vec<Wanted>, Refusal> 
         let known = now.iter().find(|(n, _)| *n == name);
         out.push(match known {
             // The name alone keeps the parameter as it is.
-            Some((_, text)) => Wanted { text: if part == name { text.clone() } else { part.clone() }, name, value: None },
+            Some((_, text)) => {
+                let text = match part.strip_prefix("...").unwrap_or(&part).strip_prefix(&*name) {
+                    Some("") => text.clone(),
+                    Some("?") if !text.starts_with("...") => optional(text),
+                    _ => part.clone(),
+                };
+                Wanted { text, name, value: None }
+            }
             None => {
                 if !super::is_identifier(&name) {
                     return Err(format!("`{part}` is no parameter; write them as in `a, b: string = \"x\"`"));
@@ -336,6 +349,48 @@ fn wanted(list: &str, now: &[(String, String)]) -> Result<Vec<Wanted>, Refusal> 
         });
     }
     Ok(out)
+}
+
+/// `a: T = value` or `a: T` as `a?: T`.
+fn optional(text: &str) -> String {
+    let head = cut(text, '=')[0].trim();
+    let name = cut(head, ':')[0];
+    if name.trim_end().ends_with('?') { head.to_owned() } else { format!("{}?{}", name.trim_end(), &head[name.len()..]) }
+}
+
+/// Makes a list one that TypeScript takes: only a function with a body gives values to its
+/// parameters, and none that can be left out comes before one that can't.
+fn allowed(list: &mut [String], has_body: bool) -> Result<(), Refusal> {
+    for p in list.iter_mut().filter(|_| !has_body) {
+        let halves = cut(p, '=');
+        if halves.len() < 2 {
+            continue;
+        }
+        let (head, value) = (halves[0].trim(), halves[1..].join("="));
+        let value = value.trim();
+        let said = match value {
+            _ if cut(head, ':').len() > 1 => "",
+            "true" | "false" => ": boolean",
+            v if v.starts_with(['"', '\'', '`']) => ": string",
+            v if v.parse::<f64>().is_ok() => ": number",
+            _ => return Err(format!("say the type of `{head}`, for the declarations that can't have a value")),
+        };
+        *p = optional(&format!("{head}{said}"));
+    }
+    let required = |p: &String| cut(p, '=').len() == 1 && !p.starts_with("...") && !cut(p, ':')[0].trim_end().ends_with('?');
+    let Some(last) = list.iter().rposition(required) else { return Ok(()) };
+    for p in &mut list[..last] {
+        let name = cut(p, ':')[0].to_owned();
+        let Some(bare) = name.trim_end().strip_suffix('?').filter(|_| cut(p, '=').len() == 1) else { continue };
+        let ty = p[name.len()..].trim_start_matches(':').trim().to_owned();
+        *p = match &*ty {
+            "" | "any" | "unknown" => format!("{bare}: {}", if ty.is_empty() { "any" } else { &ty }),
+            _ if cut(&ty, '|').iter().any(|t| t.trim() == "undefined") => format!("{bare}: {ty}"),
+            _ if ty.contains("=>") || ty.starts_with("new ") || cut(&ty, '?').len() > 1 => format!("{bare}: ({ty}) | undefined"),
+            _ => format!("{bare}: {ty} | undefined"),
+        };
+    }
+    Ok(())
 }
 
 /// Plain JavaScript takes no `a: number` and no `a?`.
@@ -488,7 +543,10 @@ fn declaration(f: &mut File, function: P<Node>, now: &[(String, String)], wanted
     while list.last().is_some_and(Option::is_none) {
         list.pop();
     }
-    let list: Vec<String> = list.into_iter().zip(wanted).map(|(own, w)| own.unwrap_or_else(|| w.text.clone())).collect();
+    let mut list: Vec<String> = list.into_iter().zip(wanted).map(|(own, w)| own.unwrap_or_else(|| w.text.clone())).collect();
+    if !f.js {
+        allowed(&mut list, function.body().is_some())?;
+    }
     for (i, p) in own.iter().enumerate() {
         if wanted.iter().any(|w| w.name == now[i].0) {
             continue;

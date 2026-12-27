@@ -2,7 +2,7 @@
 //! TypeScript 6 (`services/refactors/inlineVariable.ts`), with more refusals.
 
 use super::scope::{self, Facts, Picked, Selection, visible};
-use super::{Edit, File, Refactoring, Refusal};
+use super::{order, Edit, File, Refactoring, Refusal};
 use std::ops::Range;
 use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, SymbolFlags};
 use tsrs_core::P;
@@ -118,7 +118,7 @@ fn same_value(f: &mut File, d: P<Node>, value: P<Node>, uses: &[P<Node>]) -> Res
             return Err(format!("`{name}` means something else on line {}", f.line(f.start(at))));
         }
     }
-    let plain = scope::is_plain(value) || reads(value);
+    let plain = scope::is_plain(value) || reads(value) && !order::has_getter(f, value);
     if !plain && uses.len() > 1 {
         return Err(format!("it is used {} times, and its value would be made anew each time", uses.len()));
     }
@@ -135,6 +135,7 @@ fn same_value(f: &mut File, d: P<Node>, value: P<Node>, uses: &[P<Node>]) -> Res
         if !scope::is_plain(value) && (elsewhere || looped) {
             return Err(format!("line {line} runs at another time, or more than once"));
         }
+        order::later(f, d, value, u)?;
     }
     Ok(())
 }

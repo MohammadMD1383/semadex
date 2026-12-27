@@ -66,6 +66,8 @@ pub struct Graph {
     pub files: Vec<File>,
     root: PathBuf,
     index: HashMap<PathBuf, usize>,
+    /// The files that a glob can mean, in order, so that a folder is one range.
+    sorted: Vec<(PathBuf, usize)>,
     packages: roots::Packages,
 }
 
@@ -213,6 +215,12 @@ pub fn units_of(path: &Path, text: &str) -> Vec<parse::Unit> {
     parse::parse(path, text).units
 }
 
+/// Whether a file on disk exports what is declared at a line of it.
+pub fn exports(path: &Path, line: usize, name: &str) -> bool {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    parse::parse(path, &text).exports.iter().any(|x| x.is_at(line, name))
+}
+
 impl Graph {
     /// `projects` has the source files by the config that each belongs to.
     pub fn new(root: &Path, projects: &BTreeMap<PathBuf, Vec<PathBuf>>) -> Graph {
@@ -242,7 +250,9 @@ impl Graph {
             outside: Vec::new(),
         };
         let files = paths.iter().zip(&parsed).map(|(f, p)| file(f, p)).collect();
-        let mut g = Graph { files, root: root.to_owned(), index, packages };
+        let mut sorted: Vec<(PathBuf, usize)> = paths.iter().cloned().enumerate().map(|(i, p)| (p, i)).collect();
+        sorted.sort();
+        let mut g = Graph { files, root: root.to_owned(), index, sorted, packages };
         let mut parsed = parsed.into_iter().enumerate();
         for (config, files) in &groups {
             g.link(config, parsed.by_ref().take(files.len()));
@@ -353,9 +363,11 @@ impl Graph {
     fn named(&self, dir: &Path, s: &str, config: bool) -> Vec<usize> {
         let relative = s.strip_prefix('/').unwrap_or(s);
         if !s.contains(['*', '{']) {
-            let exact = s.starts_with("./") || s.starts_with("../") || stem(Path::new(s)).is_some();
+            if !(s.starts_with("./") || s.starts_with("../") || stem(Path::new(s)).is_some()) {
+                return Vec::new();
+            }
             let bases = [Some(dir), self.packages.dir_of(dir), Some(self.root.as_path())];
-            let mut all = bases.into_iter().flatten().filter(|_| exact).filter_map(|b| probe(&self.index, &b.join(relative)));
+            let mut all = bases.into_iter().flatten().filter_map(|b| probe(&self.index, &b.join(relative)));
             return all.next().filter(|i| self.files[*i].code).into_iter().collect();
         }
         // Tools name whole folders for many reasons. Code does it to load them.
@@ -369,7 +381,8 @@ impl Graph {
             let Ok(p) = p.strip_prefix(&folder) else { return false };
             glob.is_match(p) || stem(p).is_some_and(|s| glob.is_match(format!("{}.js", s.display())))
         };
-        self.index.iter().filter(|(p, i)| self.files[**i].code && matches(p)).map(|(_, i)| *i).collect()
+        let first = self.sorted.partition_point(|(p, _)| *p < folder);
+        self.sorted[first..].iter().take_while(|(p, _)| p.starts_with(&folder)).filter(|(p, _)| matches(p)).map(|(_, i)| *i).collect()
     }
 
     pub fn root(&self) -> &Path {

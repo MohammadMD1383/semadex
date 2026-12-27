@@ -257,6 +257,22 @@ pub(super) fn create_class(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     {
         return;
     }
+    // semadex: a method without its type (`public Foo(int a) {}`) or another half of the code.
+    let next = token.next_token().into_iter();
+    let end = next
+        .chain(token.next_token().and_then(|it| it.next_token()))
+        .take_while(|it| !it.text().contains('\n'))
+        .last()
+        .map_or(token.text_range().end(), |it| it.text_range().end());
+    let around = TextRange::new(token.text_range().start(), end);
+    let errors = base_db::parse(ctx.db, ctx.file);
+    if errors
+        .errors()
+        .iter()
+        .any(|it| around.contains_inclusive(it.range.start()))
+    {
+        return;
+    }
     let mut type_args = 0;
     let kinds: Vec<NewKind> = match parent.kind() {
         SyntaxKind::CLASS_TYPE => {

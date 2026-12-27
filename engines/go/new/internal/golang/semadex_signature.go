@@ -11,6 +11,7 @@ import (
 	"go/scanner"
 	"go/token"
 	"go/types"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"golang.org/x/tools/go/ast/edge"
 	"golang.org/x/tools/go/ast/inspector"
 	"golang.org/x/tools/gopls/internal/cache"
+	"golang.org/x/tools/gopls/internal/cache/parsego"
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/internal/astutil"
 )
@@ -512,10 +514,56 @@ func (c *changeSet) uses(ds []*funcDecl) ([]protocol.Location, error) {
 
 // SemadexChangeSignature gives the function at loc the signature in text.
 func SemadexChangeSignature(ctx context.Context, snapshot *cache.Snapshot, loc protocol.Location, text string) ([]protocol.DocumentChange, error) {
-	return newChangeSet(ctx, snapshot).changeSignature(loc, text)
+	return newChangeSet(ctx, snapshot).changeSignature(loc, text, nil)
 }
 
-func (c *changeSet) changeSignature(loc protocol.Location, text string) ([]protocol.DocumentChange, error) {
+// calledByGoTest matches the names of functions that go test looks for.
+var calledByGoTest = regexp.MustCompile(`^(Test|Benchmark|Fuzz|Example)($|\P{Ll})`)
+
+// SemadexReorder changes the function around rng to have only those of its parameters, in that order.
+func SemadexReorder(ctx context.Context, snapshot *cache.Snapshot, pgf *parsego.File, rng protocol.Range, order []int) ([]protocol.DocumentChange, error) {
+	info := findParam(pgf, rng)
+	if info == nil || info.decl == nil {
+		return nil, fmt.Errorf("there is no function declared here")
+	}
+	decl := info.decl
+	loc, err := pgf.NodeLocation(decl.Name)
+	if err != nil {
+		return nil, err
+	}
+	c := newChangeSet(ctx, snapshot)
+	f, err := c.file(loc.URI)
+	if err != nil {
+		return nil, err
+	}
+	d, ok := funcDeclAt(f, loc.Range)
+	if !ok {
+		return nil, fmt.Errorf("there is no function declared here")
+	}
+	old := oldSlots(f, d.typ.Params)
+	var params strings.Builder
+	for n, i := range order {
+		if i < 0 || i >= len(old) {
+			return nil, fmt.Errorf("`%s` has no parameter %d", decl.Name.Name, i+1)
+		}
+		params.WriteString(old[i].name)
+		if n+1 == len(order) || old[i].name == "" || old[i].text != old[order[n+1]].text { // else as in `a, b int`
+			params.WriteString(" " + old[i].text)
+		}
+		if n+1 < len(order) {
+			params.WriteString(", ")
+		}
+	}
+	text := "(" + params.String() + ")"
+	if r := d.typ.Results; r != nil {
+		text += " " + f.source(r.Pos(), r.End())
+	}
+	return c.changeSignature(loc, text, order)
+}
+
+// changeSignature gives the function the signature. If order is given, it says which old parameter each
+// new one is.
+func (c *changeSet) changeSignature(loc protocol.Location, text string, order []int) ([]protocol.DocumentChange, error) {
 	f, err := c.file(loc.URI)
 	if err != nil {
 		return nil, err
@@ -529,7 +577,11 @@ func (c *changeSet) changeSignature(loc protocol.Location, text string) ([]proto
 		return nil, err
 	}
 	oldParams, oldResults := oldSlots(f, d.typ.Params), oldSlots(f, d.typ.Results)
-	if err := match(params, oldParams, "parameter"); err != nil {
+	if order != nil {
+		for i, old := range order {
+			params[i].old = old
+		}
+	} else if err := match(params, oldParams, "parameter"); err != nil {
 		return nil, err
 	}
 	if err := match(results, oldResults, "result"); err != nil {
@@ -545,6 +597,9 @@ func (c *changeSet) changeSignature(loc protocol.Location, text string) ([]proto
 	}
 	if d.obj.Signature().Recv() == nil && (d.name.Name == "main" && f.pkg.Metadata().Name == "main" || d.name.Name == "init") {
 		return nil, fmt.Errorf("the signature of `%s` is given by Go", d.name.Name)
+	}
+	if d.obj.Signature().Recv() == nil && isTest(f.pgf.URI) && calledByGoTest.MatchString(d.name.Name) {
+		return nil, fmt.Errorf("the signature of `%s` is given by go test", d.name.Name)
 	}
 	ds, err := c.family(d)
 	if err != nil {

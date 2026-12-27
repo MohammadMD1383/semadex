@@ -48,6 +48,14 @@ pub(crate) fn file_uses(db: &RootDatabase, file: FileId) -> FileUses {
             }
         }
     }
+    let inference = hir::infer_file(db, source);
+    for call in inference.implicit_calls() {
+        for target in call.functions {
+            found
+                .uses
+                .extend(declared(db, *target).map(|at| (call.range, at)));
+        }
+    }
     found.uses.sort_by_key(|(range, _)| range.start);
     let tree = hir::file_item_tree(db, source);
     let source_map = hir::file_item_source_map(db, source);
@@ -59,7 +67,6 @@ pub(crate) fn file_uses(db: &RootDatabase, file: FileId) -> FileUses {
             let overridden = hir::overridden_directly(db, ItemLocation::in_file(source, index));
             overridden.into_iter().map(move |target| (range, target))
         });
-    let inference = hir::infer_file(db, source);
     let of_locals = inference
         .local_overrides()
         .iter()
@@ -131,6 +138,7 @@ interface Priced { fun price(): Int }
                 "Shop@11 Shop@3",
                 "Shop@11 Shop@3",
                 "price@11 price@4",
+                "+@11 plus@18",
                 "fee@11 fee@3",
             ]
         );

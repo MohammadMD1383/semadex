@@ -148,6 +148,11 @@ pub fn add_edit(edit: &mut Value, uri: &str, change: Value) {
 pub fn rename(e: &Engine, p: &Value) -> Answer {
     let mut edit = renamed(e, p).map_err(|why| crate::untyped::no_rename(e, p).unwrap_or(why))?;
     crate::components::rename(e, p, &mut edit)?;
+    if !edit.is_null() {
+        for l in crate::keyed::missing(e, p, &edited(&edit))? {
+            add_edit(&mut edit, l["uri"].as_str().unwrap_or(""), json!({"range": l["range"], "newText": p["newName"]}));
+        }
+    }
     crate::untyped::left_alone(e, p, &edited(&edit))?;
     Ok(edit)
 }

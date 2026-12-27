@@ -2104,6 +2104,7 @@ impl GlobalState {
                     old_stem: stem(path),
                     new_stem: stem(&new_path),
                     new_directory_package: self.model.directory_package(&new_path),
+                    new_source_set: self.model.source_set_of(&new_path),
                 });
             }
         }

@@ -35,6 +35,11 @@ at build time. No copy of gopls is kept here:
 | `golang/semadex_c_rename.go` | Renames and uses of C names, word by word in C code and through the types that cgo writes in Go |
 | `golang/semadex_convert.go` | Function to method and back, parameters into a struct, a value to a parameter, getter and setter |
 | `golang/semadex_fixes.go` | More quick fixes for compile errors |
+| `golang/semadex_names.go` | Whether a name fits the place of a misspelled one |
+| `golang/semadex_examples.go` | Renames testable examples along with what they show |
+| `golang/semadex_infer.go` | Writes out type arguments that Go infers, which gopls's inliner needs |
+| `golang/semadex_outside.go` | Says what leaves a file out of every build |
+| `server/semadex_memory.go` | The memory limit, from what the machine or container has and the project needs |
 | `golang/semadex_addtest.go` | A test for a function: picks types for type parameters, and the file |
 | `golang/semadex_logic.go` | A yes or no turned around, if to switch and back, one if and two |
 | `analysis/sqlargs` | Counts the placeholders and columns of SQL against the Go values |
@@ -44,6 +49,7 @@ at build time. No copy of gopls is kept here:
 | `server/semadex_bazel.go`, `cache/semadex_bazel.go` | Finds projects that only Bazel can list, and asks rules_go's driver for programs too, which `./...` leaves out |
 | `analysis/unclosed` | Finds what is opened and not closed on every path |
 | `analysis/failed` | Finds uses of results that are nil because the call failed. It knows of other functions only what they return with an error and which arguments they can't do without |
+| `golang/semadex_flow.go` | What changes where: whether a new function would lose a change, and whether an expression or an argument has the same value in its new place |
 | `golang/semadex_inline.go` | Inlining a variable takes the variable away with its only use, and refuses where that changes what happens |
 | `cache/semadex_index.go` | Deletes old lists of the module cache, which gopls leaves behind with every new library |
 | `cache/semadex_library.go` | Library sources are read again instead of kept in memory |

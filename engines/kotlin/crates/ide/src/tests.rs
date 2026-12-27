@@ -538,6 +538,7 @@ fn files_after_rename(fixture: &str, moves: &[(&str, &str, &str)]) -> String {
                 old_stem,
                 new_stem: (*new_stem).to_owned(),
                 new_directory_package: Some(intern::Path::parse(new_package)),
+                new_source_set: None,
             }
         })
         .collect();
@@ -700,6 +701,46 @@ import a.*
 fun star(order: Order) = order
 "#,
         &[("/app/a/Order.kt", "Order", "b")],
+    ));
+}
+
+#[test]
+fn a_moved_file_imports_extensions_and_classes_it_makes_and_names_itself_anew() {
+    let fixture = r#"
+//- /app/a/Main.kt root=/app
+package a
+class Reader { constructor(text: String) }
+fun Reader.first(): Int = 1
+//- /app/a/Tree.kt root=/app
+package a
+import a.Tree.Node
+class Tree { class Node }
+fun Tree.size(): Int = Reader("").first()
+val node = Node()
+//- /app/a/Use.kt root=/app
+package a
+fun use(tree: Tree) = tree.size()
+"#;
+    expect![[r#"
+        /app/a/Tree.kt:
+        package b
+        import b.Tree.Node
+        import a.Reader
+        import a.first
+        class Tree { class Node }
+        fun Tree.size(): Int = Reader("").first()
+        val node = Node()
+
+        /app/a/Use.kt:
+        package a
+
+        import b.Tree
+        import b.size
+        fun use(tree: Tree) = tree.size()
+    "#]]
+    .assert_eq(&files_after_rename(
+        fixture,
+        &[("/app/a/Tree.kt", "Tree", "b")],
     ));
 }
 
@@ -3573,6 +3614,40 @@ fun empty(): Int {
 }
 
 #[test]
+fn a_written_type_counts_and_not_the_first_value() {
+    // As `kotlinc` has it, from 1.9 to 2.4: only an assignment says more than the type.
+    check_diagnostics(
+        r#"
+//- /app/b/Use.kt lang=2.3
+package b
+fun first(): String = "a"
+fun value() {
+    val x: String? = first()
+    x.length
+}
+fun variable() {
+    var x: String? = "a"
+    x.length
+    x = "b"
+    x.length
+}
+fun later() {
+    val x: String?
+    x = first()
+    x.length
+}
+"#,
+        crate::DiagnosticsConfig {
+            only: vec![crate::Check::UnsafeCall],
+            ..crate::DiagnosticsConfig::default()
+        },
+        expect![[r#"
+            [unsafe-call] 5: Only safe (`?.`) or non-null asserted (`!!.`) calls are allowed on a receiver of type `String?`
+            [unsafe-call] 9: Only safe (`?.`) or non-null asserted (`!!.`) calls are allowed on a receiver of type `String?`"#]],
+    );
+}
+
+#[test]
 fn the_flow_merges_ways_as_the_compiler_does() {
     // Each way of a branch runs on its own copy of the flow; past it, what
     // every way that goes on knows — their common supertype — and ways
@@ -3647,7 +3722,8 @@ fun javaValue(lines: Reader) {
     if (line == null) return
 }
 fun initialized() {
-    var x: String? = "a"
+    var x: String? = null
+    x = "a"
     x.length
     x = null
 }
@@ -3695,7 +3771,7 @@ fun plainDot(h: Holder?) {
             ],
             ..crate::DiagnosticsConfig::default()
         },
-        expect!["[unresolved-reference] 69: Unresolved reference `missing`"],
+        expect!["[unresolved-reference] 70: Unresolved reference `missing`"],
     );
 }
 
@@ -4316,6 +4392,204 @@ fn the_call_hierarchy_groups_calls_by_caller_and_by_callee() {
     };
     expect!["report x2, total x1"].assert_eq(&render(analysis.incoming_calls(&key).unwrap()));
     expect!["side x1"].assert_eq(&render(analysis.outgoing_calls(&key).unwrap()));
+}
+
+const SIGNS: &str = r#"
+//- /app/Signs.kt
+class C(val n: Int) : Comparable<C> {
+    operator fun plus(o: C) = o
+    operator fun get(i: Int) = i
+    operator fun set(i: Int, v: Int) {}
+    operator fun component1() = 1
+    operator fun contains(i: Int) = true
+    operator fun iterator() = It()
+    override operator fun compareTo(other: C) = 0
+    operator fun rangeTo(o: C) = 1
+    operator fun invoke(i: Int) = i
+    operator fun unaryMinus() = this
+    operator fun not() = this
+    operator fun inc() = this
+    operator fun getValue(a: Any?, b: Any?) = 1
+    operator fun setValue(a: Any?, b: Any?, c: Int) {}
+    operator fun minusAssign(i: Int) {}
+    override fun equals(other: Any?) = true
+}
+class It { operator fun next() = 1; operator fun hasNext() = false }
+data class P(val left: Int, val right: Int)
+fun use(c: C) {
+    println("${c + c} ${c[1]}")
+    val (a) = c
+    c[2] = 3
+    c[4] += 5
+    if (1 in c || 1 !in c) for (x in c) println(x)
+    println(c < c); println(c..c); println(c(1)); println(-c); println(!c)
+    var d = c
+    d++
+    ++d
+    d += c
+    c -= 1
+    var z by c
+    println(c == d)
+    when (1) { in c -> {} }
+    val (left, right) = P(1, 2)
+    println(c + c + c)
+}
+"#;
+
+#[test]
+fn uses_by_a_sign_are_references_and_keep_the_name() {
+    let mut lines = Vec::new();
+    let fixture = Fixture::with_mini_stdlib(SIGNS);
+    let analysis = analysis(&fixture);
+    let file = fixture.file("/app/Signs.kt");
+    let text = fixture.vfs.contents(file).unwrap().to_owned();
+    for (at, _) in text.match_indices("operator fun ") {
+        let start = at + "operator fun ".len();
+        let end = start + text[start..].find('(').unwrap();
+        let name = &text[start..end];
+        let uses = analysis.references(file, start, false).unwrap();
+        let uses: Vec<String> = uses
+            .iter()
+            .map(|used| {
+                let start = used.range.start as usize;
+                let line = text[..start].matches('\n').count() + 1;
+                format!("{line} `{}`", &text[start..used.range.end as usize])
+            })
+            .collect();
+        lines.push(format!("{name}: {}", uses.join(", ")));
+        assert!(
+            matches!(
+                analysis.rename(file, start, "other").unwrap(),
+                Err(crate::RenameError::CalledBySign { .. } | crate::RenameError::ReadOnly)
+            ),
+            "{name}"
+        );
+    }
+    expect![[r#"
+        plus: 22 `+`, 31 `+=`, 37 `+`, 37 `+`
+        get: 22 `[`, 25 `[`
+        set: 24 `[`, 25 `[`
+        component1: 23 `a`
+        contains: 26 `in`, 26 `in`, 35 `in`
+        iterator: 26 `in`
+        compareTo: 27 `<`
+        rangeTo: 27 `..`
+        invoke: 27 `(`
+        unaryMinus: 27 `-`
+        not: 27 `!`
+        inc: 29 `++`, 30 `++`
+        getValue: 33 `by`
+        setValue: 33 `by`
+        minusAssign: 32 `-=`
+        next: 26 `in`
+        hasNext: 26 `in`"#]].assert_eq(&lines.join("\n"));
+    // What a data class is given is taken apart, and may have another name.
+    let left = text.find("left").unwrap();
+    assert_eq!(analysis.references(file, left, false).unwrap().len(), 1);
+    assert!(analysis.rename(file, left, "first").unwrap().is_ok());
+    let plus = text.find("c + c").unwrap() + 2;
+    let found = analysis.goto_definition(file, plus).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].name, "plus");
+}
+
+#[test]
+fn callers_go_through_bases_and_constructors() {
+    let fixture = Fixture::with_mini_stdlib(
+        r#"
+//- /app/Family.kt
+interface I { fun run(): Int }
+open class J : I { override fun run(): Int = 1 }
+class K : J() { override fun run(): Int = 1 }
+class O : I { override fun run(): Int = 1 }
+fun through(i: I) = i.run()
+fun direct(j: J) = j.run()
+fun k(j: K) = j.run()
+fun o(j: O) = j.run()
+open class Q(val n: Int) {
+    constructor() : this(0)
+    var size: Int = 1
+        get() = field
+    init { println(R()) }
+}
+class R : Q(1)
+class S : Q { constructor() : super() }
+fun make() = Q(2)
+fun ref() = ::Q
+fun type(q: Q) = q.size
+enum class E(val q: Int) { A(1), B(2) }
+"#,
+    );
+    let analysis = analysis(&fixture);
+    let file = fixture.file("/app/Family.kt");
+    let text = fixture.vfs.contents(file).unwrap().to_owned();
+    let mut lines = Vec::new();
+    for (place, word) in [
+        ("interface I", "run"),
+        ("class J", "run"),
+        ("class K", "run"),
+        ("class O", "run"),
+        ("class Q", "Q"),
+        ("constructor()", "constructor"),
+        ("var size", "size"),
+        ("class R", "R"),
+        ("class E", "E"),
+    ] {
+        let line = text.find(place).unwrap();
+        let offset = line + text[line..].find(word).unwrap();
+        let prepared = analysis.prepare_call_hierarchy(file, offset).unwrap();
+        let [item] = &prepared[..] else {
+            panic!("{place}: {prepared:?}");
+        };
+        let calls = analysis.incoming_calls(item.key.as_ref().unwrap());
+        let calls: Vec<String> = calls
+            .unwrap()
+            .iter()
+            .map(|call| format!("{} x{}", call.item.target.name, call.ranges.len()))
+            .collect();
+        lines.push(format!("{place}, {word}: {}", calls.join(", ")));
+    }
+    expect![[r#"
+        interface I, run: through x1, direct x1, k x1, o x1
+        class J, run: through x1, direct x1, k x1
+        class K, run: through x1, direct x1, k x1
+        class O, run: through x1, o x1
+        class Q, Q: Q x1, R x1, S x1, make x1, ref x1
+        constructor(), constructor: S x1, ref x1
+        var size, size: type x1
+        class R, R: Q x1
+        class E, E: E x2"#]].assert_eq(&lines.join("\n"));
+    let j = text.find("run(): Int = 1").unwrap();
+    assert_eq!(analysis.references(file, j, false).unwrap().len(), 3);
+}
+
+#[test]
+fn a_moved_operator_is_imported_where_only_its_sign_is() {
+    let fixture = r#"
+//- /app/a/Ops.kt root=/app
+package a
+class V
+operator fun V.plus(o: V) = o
+//- /app/a/Use.kt root=/app
+package a
+fun use(v: V) = v + v
+"#;
+    expect![[r#"
+        /app/a/Ops.kt:
+        package b
+        class V
+        operator fun V.plus(o: V) = o
+
+        /app/a/Use.kt:
+        package a
+
+        import b.V
+        import b.plus
+        fun use(v: V) = v + v
+    "#]].assert_eq(&files_after_rename(
+        fixture,
+        &[("/app/a/Ops.kt", "Ops", "b")],
+    ));
 }
 
 #[test]
