@@ -602,6 +602,7 @@ fn a_program_is_debugged() {
     let next = p.ok(&["debug", "next"]);
     assert_eq!(next, format!("c.toy:3  line = three\n| ran two\n{}", stopped(3, "step", &code(3), "three")));
     assert_eq!(p.ok(&["debug", "clear", "c.toy:3"]), "breakpoint c.toy:2: reached\n");
+    assert_eq!(p.ok(&["debug", "clear"]), "no breakpoints are left\n");
     assert_eq!(p.ok(&["debug", "continue"]), "| ran three\n| ran four\nended with exit code 0\n");
     let (code, _, err) = p.run(&["debug", "next"]);
     assert_eq!((code, err.contains("debug start")), (1, true), "{err}");

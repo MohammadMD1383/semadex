@@ -319,7 +319,7 @@ enum Debug {
     },
     /// Add breakpoints
     Break { at: Vec<String> },
-    /// Remove breakpoints
+    /// Remove these breakpoints, or all when none is named
     Clear { at: Vec<String> },
     /// End the program, or let it go if it was attached to
     Stop,
