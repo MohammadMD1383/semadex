@@ -38,6 +38,9 @@ const FRAMEWORKS: &[(&str, &[&str])] = &[
     ("@angular/core", &["src/{main,polyfills,test}*.*", "src/environments/*"]),
     ("expo-router", &["{,src/}app/**/*"]),
     ("storybook", &["**/*.stories.*", ".storybook/*"]),
+    // Plugins of these sites register components by their place.
+    ("vitepress", &["**/.vitepress/**/*", "**/*.data.*"]),
+    ("vuepress", &["**/.vuepress/**/*"]),
     ("react-scripts", &["src/{index,setupTests,setupProxy,react-app-env}.*"]),
     ("typeorm", &["**/{migration,migrations}/**/*"]),
     ("@docusaurus/core", &["src/{pages,theme}/**/*"]),

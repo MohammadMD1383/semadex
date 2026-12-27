@@ -537,6 +537,7 @@ impl Engine {
                 && let Ok(info) = self.ask("custom/projectInfo", json!({"textDocument": {"uri": uri}}))
             {
                 projects.loaded(Path::new(info["configFilePath"].as_str().unwrap_or("")));
+                projects.opened(&file);
             }
         }
     }
