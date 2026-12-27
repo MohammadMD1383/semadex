@@ -1720,11 +1720,8 @@ fn needs_cast(actual: &Ty, declared: &Ty, as_argument: bool) -> bool {
     }
 }
 
-/// 把只有一条语句的方法内联到所有调用处，并删除方法。
-///
-/// 只处理能确定安全的情形：方法不可被覆写（`private` / `static` / `final`）、不递归，
-/// 方法体是单条 `return 表达式;` 或单条表达式语句；所有调用都在同一个类里、
-/// 不带限定（或以 `this` 限定），实参没有副作用。
+/// Inline all uses of a non-overridable method and remove its declaration,
+/// or report why its uses cannot be rewritten safely.
 pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let db = ctx.db;
     let Some(token) = syntax::algo::pick_ident_token(&ctx.root, ctx.range.start()) else {
@@ -1751,7 +1748,7 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         || method_data.flags.visibility() == hir::Visibility::Private
         || method_data.flags.contains(hir::Modifiers::FINAL)
         || data.flags.contains(hir::Modifiers::FINAL);
-    if method_data.is_constructor || !fixed {
+    if method_data.is_constructor {
         return;
     }
 
@@ -1771,20 +1768,45 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         return;
     };
     let Some(body) = decl.body() else { return };
+    // semadex: one expression goes where the calls are; otherwise the statements go before them,
+    // or it is said why they can't.
+    let label = base_db::tr!("内联方法 {}", "Inline method {}", method_data.name);
+    let edits = if fixed {
+        if body.statements().count() > 1 {
+            super::inline_statements::inline_statements(ctx, method, &decl)
+        } else {
+            // Keep the existing safety checks for single-expression methods.
+            inline_expression(ctx, method, &decl, &body)
+                .ok_or_else(|| "its expression can't be inlined safely".to_owned())
+        }
+    } else {
+        Err("other classes can override it".to_owned())
+    };
+    match edits {
+        Ok(edits) => {
+            out.push(ctx.assist("inline_method", label, AssistKind::RefactorInline, edits))
+        }
+        Err(why) => ctx.refuse(label, AssistKind::RefactorInline, why),
+    }
+}
+
+/// The changes that put the only expression of a method where it is called.
+fn inline_expression(
+    ctx: &AssistCtx<'_>,
+    method: hir::MethodId,
+    decl: &ast::MethodDecl,
+    body: &ast::Block,
+) -> Option<Vec<TextEdit>> {
+    let db = ctx.db;
+    let data = class_data(db, method.class)?;
     let mut statements = body.statements();
     let (Some(only), None) = (statements.next(), statements.next()) else {
-        return;
+        return None;
     };
     let (result, is_void) = match &only {
-        ast::Stmt::ReturnStmt(ret) => match ret.expr() {
-            Some(expr) => (expr, false),
-            None => return,
-        },
-        ast::Stmt::ExprStmt(stmt) => match stmt.syntax().children().find_map(ast::Expr::cast) {
-            Some(expr) => (expr, true),
-            None => return,
-        },
-        _ => return,
+        ast::Stmt::ReturnStmt(ret) => (ret.expr()?, false),
+        ast::Stmt::ExprStmt(stmt) => (stmt.syntax().children().find_map(ast::Expr::cast)?, true),
+        _ => return None,
     };
     let body_range = result.syntax().text_range();
     let body_text = result.syntax().text().to_string();
@@ -1795,7 +1817,7 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         .map(|l| l.params().collect())
         .unwrap_or_default();
     if params.iter().any(|p| p.is_varargs()) {
-        return;
+        return None;
     }
     // 方法自己的类型形参在调用处不可见，用到它们的形参类型没法写成强制转换
     let method_type_params: Vec<String> = decl
@@ -1815,7 +1837,7 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         .filter_map(|ty| ty.name_ref())
         .any(|name| method_type_params.iter().any(|p| *p == name.text()));
     if names_type_param {
-        return;
+        return None;
     }
     // 声明的类型，以及在调用处写强制转换时用的文本（用到方法的类型形参时写不出来）
     let declared_type = |ty_node: &ast::Type, dims: usize| -> (Ty, Option<String>) {
@@ -1836,14 +1858,14 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let mut param_uses: Vec<Vec<(TextRange, bool)>> = Vec::new();
     let mut param_types: Vec<(Ty, Option<String>)> = Vec::new();
     for param in &params {
-        let Some(name) = param.name() else { return };
+        let name = param.name()?;
         let Some(Definition::Local(local)) = ctx.sema.classify_name(ctx.file, &name) else {
-            return;
+            return None;
         };
-        let Some(ty_node) = param.ty() else { return };
+        let ty_node = param.ty()?;
         let refs = references_in_file(db, ctx.file, &Definition::Local(local), &name.text());
         if refs.iter().any(|r| r.kind.is_write()) {
-            return;
+            return None;
         }
         param_uses.push(
             refs.into_iter()
@@ -1869,9 +1891,7 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let return_type = if is_void {
         None
     } else {
-        let Some(ret) = decl.return_type() else {
-            return;
-        };
+        let ret = decl.return_type()?;
         let body_ty = ctx
             .sema
             .type_of_expr(ctx.file, &result)
@@ -1916,7 +1936,7 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 
     let references = find_references(db, &Definition::Method(method));
     if references.is_empty() {
-        return;
+        return None;
     }
     let mut edits = vec![TextEdit::replace(
         statement_removal_range(ctx.text, decl.syntax().text_range()),
@@ -1927,30 +1947,27 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         if reference.file_id != ctx.file_id
             || decl.syntax().text_range().contains_range(reference.range)
         {
-            return;
+            return None;
         }
-        let Some(call) = ctx
+        let call = ctx
             .root
             .covering_element(reference.range)
             .ancestors()
             .take(3)
-            .find_map(ast::MethodCall::cast)
-        else {
-            return;
-        };
+            .find_map(ast::MethodCall::cast)?;
         if !matches!(call.receiver(), None | Some(ast::Expr::ThisExpr(_))) {
-            return;
+            return None;
         }
         // 调用必须位于声明方法的那个类里，方法体里的名字才指向同样的东西
         if ctx.sema.enclosing_class(ctx.file, call.syntax()) != Some(method.class) {
-            return;
+            return None;
         }
         let args: Vec<ast::Expr> = call
             .arg_list()
             .map(|l| l.args().collect())
             .unwrap_or_default();
         if args.len() != params.len() || !args.iter().all(is_pure_argument) {
-            return;
+            return None;
         }
         // 实参里的名字不能被方法体里的 lambda 形参之类的声明捕获：
         // 方法体只有一条表达式，出现 lambda 时保守放弃带名字的实参
@@ -1961,7 +1978,7 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             )
         });
         if body_declares_names && args.iter().any(|a| !matches!(a, ast::Expr::Literal(_))) {
-            return;
+            return None;
         }
 
         // 把形参替换成实参：从后往前改，偏移才不会错位
@@ -1983,7 +2000,9 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 substitutions.extend(uses.iter().map(|(range, _)| (*range, text.clone())));
                 continue;
             }
-            let Some(cast_text) = cast_text else { return };
+            let Some(cast_text) = cast_text else {
+                return None;
+            };
             let cast = format!("({cast_text}) {text}");
             for (range, as_argument) in uses {
                 // 整个方法体就是这个形参时，括号留给下面按调用处决定
@@ -2007,7 +2026,7 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                     Some(q) if q == "this" || !locals.contains(q) => {
                         substitutions.push((*range, format!("{q}.{name}")));
                     }
-                    _ => return,
+                    _ => return None,
                 }
             }
         }
@@ -2019,7 +2038,7 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 
         let call_parent = call.syntax().parent().map(|p| p.kind());
         if is_void && call_parent != Some(SyntaxKind::EXPR_STMT) {
-            return;
+            return None;
         }
         let safe_context = matches!(
             call_parent,
@@ -2041,7 +2060,7 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                     | ast::Expr::PostfixExpr(_)
             )
         {
-            return;
+            return None;
         }
         // 调用的值按声明的返回类型参与外面的重载选择和运算：方法体表达式的类型不同时转换回去。
         // 值被丢弃的语句位置不用管
@@ -2050,12 +2069,14 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 if call_parent != Some(SyntaxKind::EXPR_STMT)
                     && needs_cast(body_ty, declared, call_parent == Some(SyntaxKind::ARG_LIST)) =>
             {
-                let Some(cast_text) = cast_text else { return };
+                let Some(cast_text) = cast_text else {
+                    return None;
+                };
                 // `new ArrayList<>()`、泛型方法调用的类型实参靠目标类型推断，放进强制转换里会推断成别的
                 if cast_text.contains('<')
                     && matches!(result, ast::Expr::NewExpr(_) | ast::Expr::MethodCall(_))
                 {
-                    return;
+                    return None;
                 }
                 Some(cast_text)
             }
@@ -2081,12 +2102,7 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         edits.push(TextEdit::replace(call.syntax().text_range(), replacement));
     }
     edits.sort_by_key(|e| e.range.start());
-    out.push(ctx.assist(
-        "inline_method",
-        base_db::tr!("内联方法 {}", "Inline method {}", method_data.name),
-        AssistKind::RefactorInline,
-        edits,
-    ));
+    Some(edits)
 }
 
 // ---------------------------------------------------------------------------

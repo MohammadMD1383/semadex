@@ -7369,3 +7369,366 @@ fn a_method_that_names_its_type_parameter_is_not_inlined() {
     );
     assert!(assist(&fx, "inline_method").is_none());
 }
+
+/// semadex: `file` after "Inline method", or why it isn't possible.
+fn inlined_statements(file: &str) -> Result<String, String> {
+    let fx = fixture(file);
+    let (_, file_id, offset) = fx.position();
+    let range = crate::FileRange {
+        file_id,
+        range: TextRange::empty(offset),
+    };
+    let refused = crate::assists::assists_and_refused(&fx.db, range).1;
+    assist(&fx, "inline_method").ok_or_else(|| {
+        refused
+            .into_iter()
+            .find(|it| it.label.contains("nline") || it.label.contains("内联"))
+            .map_or_else(|| "nothing said".to_owned(), |it| it.reason)
+    })
+}
+
+#[test]
+fn the_statements_of_a_method_go_before_its_calls() {
+    let text = inlined_statements(
+        r#"
+import java.util.List;
+
+class Main {
+    private int total;
+    private static int calls;
+
+    private int $0sum(List<Integer> values, int start) {
+        // Adds them up.
+        int total = start; // from here
+        for (int value : values) {
+            total += value;
+        }
+        calls++;
+
+        return total + this.total;
+    }
+
+    int one(List<Integer> list) {
+        int found = sum(list, 0);
+        return found;
+    }
+
+    int two(List<Integer> list, int total) {
+        if (total > 0)
+            return sum(list, total * 2) * 3;
+        for (int value : list) {
+            int found = sum(list, value);
+            System.out.println(found);
+        }
+        sum(list, 1);
+        return 0;
+    }
+}
+"#,
+    );
+    assert_eq!(text.as_deref(), Ok(r#"import java.util.List;
+
+class Main {
+    private int total;
+    private static int calls;
+
+
+    int one(List<Integer> list) {
+        List<Integer> values = list;
+        int start = 0;
+        // Adds them up.
+        int total = start; // from here
+        for (int value : values) {
+            total += value;
+        }
+        calls++;
+        int result = total + this.total;
+        int found = result;
+        return found;
+    }
+
+    int two(List<Integer> list, int total) {
+        if (total > 0)
+            {
+                List<Integer> values = list;
+                int start = total * 2;
+                // Adds them up.
+                int total1 = start; // from here
+                for (int value1 : values) {
+                    total1 += value1;
+                }
+                calls++;
+                int result = total1 + this.total;
+                return result * 3;
+            }
+        for (int value : list) {
+            List<Integer> values1 = list;
+            int start1 = value;
+            // Adds them up.
+            int total2 = start1; // from here
+            for (int value2 : values1) {
+                total2 += value2;
+            }
+            calls++;
+            int result1 = total2 + this.total;
+            int found = result1;
+            System.out.println(found);
+        }
+        List<Integer> values2 = list;
+        int start2 = 1;
+        // Adds them up.
+        int total3 = start2; // from here
+        for (int value3 : values2) {
+            total3 += value3;
+        }
+        calls++;
+        int ignoredResult = total3 + this.total;
+        return 0;
+    }
+}
+"#));
+    let text = inlined_statements(
+        r#"
+class Main {
+    int size;
+
+    static void $0show(String text, long count) {
+        String shown = text.trim();
+        Runnable later = () -> System.out.println(shown + count);
+        later.run();
+    }
+
+    void f(String s, int size) {
+        String shown = "";
+        show(s, size);
+        while (size-- > 0) show(s + shown, 1);
+    }
+
+    static { show("a", 2L); }
+}
+"#,
+    );
+    assert_eq!(text.as_deref(), Ok(r#"class Main {
+    int size;
+
+
+    void f(String s, int size) {
+        String shown = "";
+        String text = s;
+        long count = size;
+        String shown1 = text.trim();
+        Runnable later = () -> System.out.println(shown1 + count);
+        later.run();
+        while (size-- > 0) {
+            String text1 = s + shown;
+            long count1 = 1;
+            String shown2 = text1.trim();
+            Runnable later1 = () -> System.out.println(shown2 + count1);
+            later1.run();
+        }
+    }
+
+    static { String text = "a";
+    long count = 2L;
+    String shown = text.trim();
+    Runnable later = () -> System.out.println(shown + count);
+    later.run(); }
+}
+"#));
+}
+
+#[test]
+fn why_a_method_cannot_be_inlined_is_said() {
+    let reason = |method: &str, user: &str| {
+        inlined_statements(&format!(
+            "class Main {{
+    int size;
+    {method}
+    {user}
+}}
+"
+        ))
+        .unwrap_or_else(|why| why)
+    };
+    let two = "private int $0m(int a) { int b = a + 1; size = b; return b; }";
+    let all = [
+        reason("private int $0m(int a) { if (a > 1) return 1; return 2; }", "int f() { return m(1); }"),
+        reason("int $0m(int a) { int b = a; return b; }", "int f() { return m(1); }"),
+        reason("private int $0m(int a) { int b = a; return b > 1 ? m(b) : 1; }", "int f() { return m(1); }"),
+        reason("private int $0m(int... a) { int b = a.length; return b; }", "int f() { return m(1); }"),
+        reason(two, "int f() { return size + m(1); }"),
+        reason(two, "boolean f(boolean c) { return c && m(1) > 0; }"),
+        reason(two, "void f() { while (m(1) > 0) { } }"),
+        reason(two, "java.util.function.IntSupplier f() { return () -> m(1); }"),
+        reason(two, "java.util.function.IntUnaryOperator f() { return this::m; }"),
+        reason(two, "int f(Main other) { return other.m(1); }"),
+        reason(two, "int g = m(1);"),
+        reason(two, "int f() { return m(1) + m(2); }"),
+        reason(two, ""),
+        reason("private <T> T $0m(T a) { T b = a; return b; }", "String f() { return m(null); }"),
+        reason("private void $0m() { size++; throw new IllegalStateException(); }", "int f() { m(); return 1; }"),
+        reason("private int $0m(int a) throws java.io.IOException { int b = a; return b; }", "int f() throws java.io.IOException { return m(1); }"),
+        reason(two, "int f(Integer boxed) { return boxed + m(1); }"),
+        reason(two, "<T> int f() { return m(1); }"),
+        reason(two, "Object f() { return new StringBuilder(m(1)); }"),
+    ];
+    assert_eq!(all, [
+        "it has a `return` before its end",
+        "other classes can override it",
+        "it calls itself",
+        "it takes any number of arguments",
+        "the use in line 4 comes after other code of its statement",
+        "the use in line 4 only runs under a condition of its statement",
+        "the use in line 4 isn't in a statement that others can come before",
+        "the use in line 4 is in a lambda without `{}`",
+        "the use in line 4 isn't a call",
+        "the use in line 4 is outside of its object or class",
+        "the use in line 4 isn't in a statement of its own",
+        "the use in line 4 comes after other code of its statement",
+        "nothing calls it here",
+        "its body names its own type parameter",
+        "code after its end may never run",
+        "it declares exceptions that a caller may catch",
+        "the use in line 4 comes after other code of its statement",
+        "the use in line 4 has local type names that may shadow the method's types",
+        "the use in line 4 is in a constructor argument",
+    ]);
+}
+
+#[test]
+fn inlining_statements_preserves_argument_order_and_return_conversion() {
+    let code = r#"
+class Main {
+    private int $0sum(int a, int b) {
+        int added = a + b;
+        return added;
+    }
+    int f(int n) {
+        return sum(n, n++);
+    }
+}
+"#;
+    let text = inlined_statements(code).unwrap();
+    assert!(text.contains("int a = n;\n        int b = n++;"), "{text}");
+    assert!(text.contains("int added = a + b;\n        int result = added;\n        return result;"), "{text}");
+
+    let code = r#"
+class Main {
+    private int $0value(Integer boxed) {
+        int unused = 1;
+        return boxed;
+    }
+    void f() {
+        value(null);
+    }
+}
+"#;
+    let text = inlined_statements(code).unwrap();
+    assert!(text.contains("Integer boxed = null;"), "{text}");
+    assert!(text.contains("int ignoredResult = boxed;"), "{text}");
+
+    let code = r#"
+class Main {
+    private int $0value(int unused) {
+        int x = 1;
+        return x;
+    }
+    void f(int divisor) {
+        value(10 / divisor);
+    }
+}
+"#;
+    let text = inlined_statements(code).unwrap();
+    assert!(text.contains("int unused = 10 / divisor;"), "{text}");
+}
+
+#[test]
+fn inlining_statements_matches_java_runtime_when_available() {
+    use std::{fs, process::Command};
+    if !Command::new("java").arg("--version").output().is_ok_and(|out| out.status.success()) {
+        return;
+    }
+    let source = r#"
+class Main {
+    private static int $0value(Integer a, int b) {
+        Integer boxed = a;
+        System.out.println(b);
+        return boxed;
+    }
+    public static void main(String[] args) {
+        int n = 2;
+        int found = value(n, n++);
+        System.out.println(found + ":" + n);
+        try {
+            value(null, 0);
+        } catch (NullPointerException expected) {
+            System.out.println("unboxed");
+        }
+    }
+}
+"#;
+    let after = inlined_statements(source).unwrap();
+    let dir = std::env::temp_dir().join(format!("semadex-inline-java-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Main.java");
+    let run = |text: &str| {
+        fs::write(&file, text).unwrap();
+        Command::new("java").arg(&file).output().unwrap()
+    };
+    let before = run(&source.replace("$0", ""));
+    let after = run(&after);
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(before.status.success(), "{}", String::from_utf8_lossy(&before.stderr));
+    assert!(after.status.success(), "{}", String::from_utf8_lossy(&after.stderr));
+    assert_eq!(before.stdout, after.stdout);
+}
+
+#[test]
+fn inlining_statements_does_not_shadow_body_fields_with_generated_names() {
+    let source = r#"
+class Main {
+    private int result = 40;
+    private int a1 = 100;
+
+    private int $0compute() {
+        int a = 1;
+        return result + a + a1;
+    }
+
+    int caller(int a) {
+        return compute();
+    }
+}
+"#;
+    let after = inlined_statements(source).unwrap();
+    assert!(after.contains("int a2 = 1;"), "{after}");
+    assert!(after.contains("int result1 = result + a2 + a1;"), "{after}");
+    assert!(after.contains("return result1;"), "{after}");
+
+    use std::{fs, process::Command};
+    if !Command::new("java").arg("--version").output().is_ok_and(|out| out.status.success()) {
+        return;
+    }
+    let runnable = format!(
+        "{source}\nclass Runner {{ public static void main(String[] args) {{ System.out.println(new Main().caller(5)); }} }}\n"
+    );
+    let after_runnable = format!(
+        "{after}\nclass Runner {{ public static void main(String[] args) {{ System.out.println(new Main().caller(5)); }} }}\n"
+    );
+    let dir = std::env::temp_dir().join(format!("semadex-inline-fields-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let run = |text: &str| {
+        let file = dir.join("Runner.java");
+        fs::write(&file, text).unwrap();
+        let compile = Command::new("javac").arg(&file).output().unwrap();
+        assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+        Command::new("java").arg("-cp").arg(&dir).arg("Runner").output().unwrap()
+    };
+    let before_out = run(&runnable.replace("$0", ""));
+    let after_out = run(&after_runnable);
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(before_out.status.success(), "{}", String::from_utf8_lossy(&before_out.stderr));
+    assert!(after_out.status.success(), "{}", String::from_utf8_lossy(&after_out.stderr));
+    assert_eq!(String::from_utf8_lossy(&before_out.stdout).trim(), "141");
+    assert_eq!(before_out.stdout, after_out.stdout);
+}
