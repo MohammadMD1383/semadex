@@ -3,6 +3,7 @@
 //! It holds its analysis of the project in memory, one to three gigabytes of it, so it is
 //! stopped soon after the last question.
 
+use crate::builds;
 use crate::cargo::{self, Settings};
 use crate::child::{Answer, Server, failure};
 use crate::text;
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use syn::spanned::Spanned;
+use syn::visit::Visit;
 
 pub const IDLE: Duration = Duration::from_secs(90);
 const LOAD: Duration = Duration::from_secs(50);
@@ -259,7 +261,17 @@ impl Analyzer {
                     chosen(t.as_str().unwrap_or(""), wanted.unwrap_or(""), action["data"]["library"] == json!(true)).map_err(failure)?
                 );
             }
-        } else if let (Some(old), Some(new)) = (old, wanted)
+        }
+        if action["data"]["id"] == json!(OVERRIDE) || action["data"]["id"] == json!("add_impl_missing_members") {
+            for e in edit["documentChanges"].as_array_mut().into_iter().flatten().flat_map(|c| c["edits"].as_array_mut()).flatten() {
+                let taken = generics_around(content, text::offset(content, &e["range"]["start"]));
+                if let Value::String(t) = &mut e["newText"] {
+                    *t = with_own_generics(t, &taken);
+                }
+            }
+        }
+        if action["data"]["id"] != json!(OVERRIDE)
+            && let (Some(old), Some(new)) = (old, wanted)
             && old != new
         {
             if !is_name(new) {
@@ -324,6 +336,56 @@ fn chosen(edit: &str, names: &str, library: bool) -> Result<String, String> {
     let start = &edit[..edit.len() - edit.trim_start().len()];
     let end = &edit[edit.trim_end().len()..];
     Ok(format!("{start}{before}{}{}{after}{end}", if before.is_empty() { "" } else { "\n    " }, taken.join("\n\n    ")))
+}
+
+/// Where the trait of the `impl` around a place is named.
+pub fn trait_around(content: &str, at: usize) -> Option<usize> {
+    impl_around(content, at)?.trait_?.0.segments.last().map(|s| s.ident.span().byte_range().start)
+}
+
+fn generics_around(content: &str, at: usize) -> Vec<String> {
+    let i = impl_around(content, at);
+    i.iter().flat_map(|i| i.generics.type_params()).map(|p| p.ident.to_string()).collect()
+}
+
+fn impl_around(content: &str, at: usize) -> Option<syn::ItemImpl> {
+    struct Around(usize, Option<syn::ItemImpl>);
+    impl<'a> Visit<'a> for Around {
+        fn visit_item_impl(&mut self, i: &'a syn::ItemImpl) {
+            if (i.span().byte_range().start..=i.span().byte_range().end).contains(&self.0) {
+                self.1 = Some(i.clone());
+            }
+            syn::visit::visit_item_impl(self, i);
+        }
+    }
+    let file = syn::parse_file(content).ok()?;
+    let mut around = Around(at, None);
+    around.visit_file(&file);
+    around.1
+}
+
+/// Functions of a trait whose type parameters are called like those of the `impl` they are written into, as in
+/// `impl<F> Iterator for Own<F> { fn map<B, F>(…) }`, get others.
+fn with_own_generics(edit: &str, taken: &[String]) -> String {
+    const HEAD: &str = "impl T {";
+    let trimmed = edit.trim();
+    let inner = trimmed.strip_prefix('{').map_or(trimmed, |i| i.strip_suffix('}').unwrap_or(i));
+    let shift = inner.as_ptr() as usize - edit.as_ptr() as usize;
+    let code = format!("{HEAD}{inner}\n}}");
+    let Ok(parsed) = syn::parse_str::<syn::ItemImpl>(&code) else { return edit.to_owned() };
+    let mut out = edit.to_owned();
+    for f in parsed.items.iter().rev().filter_map(|i| if let syn::ImplItem::Fn(f) = i { Some(f) } else { None }) {
+        let at = f.span().byte_range();
+        let mut new = code[at.clone()].to_owned();
+        for name in f.sig.generics.type_params().map(|p| p.ident.to_string()).filter(|n| taken.contains(n)) {
+            let other = (2..).map(|n| format!("{name}{n}")).find(|o| !taken.contains(o) && builds::names(&new, o).is_empty());
+            for i in builds::names(&new, &name).into_iter().rev() {
+                new.replace_range(i..i + name.len(), other.as_deref().unwrap_or(&name));
+            }
+        }
+        out.replace_range(at.start - HEAD.len() + shift..at.end - HEAD.len() + shift, &new);
+    }
+    out
 }
 
 pub fn is_name(s: &str) -> bool {
@@ -602,6 +664,19 @@ fn plain(snippet: &str) -> (String, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn members_get_type_parameters_of_their_own() {
+        let taken = generics_around("struct A<F>(F);\nimpl<I, F> T for A<F> {\n}", 38);
+        assert_eq!(taken, ["I", "F"]);
+        let edit = "\n\n    fn a<B, F>(self, f: F) -> M<Self, F> where F: FnMut(B) {\n        todo!()\n    }\n\n    fn b(&self) {}";
+        assert_eq!(
+            with_own_generics(edit, &taken),
+            "\n\n    fn a<B, F2>(self, f: F2) -> M<Self, F2> where F2: FnMut(B) {\n        todo!()\n    }\n\n    fn b(&self) {}"
+        );
+        assert_eq!(with_own_generics("{\n    fn b<F>(f: F);\n}", &taken), "{\n    fn b<F>(f: F);\n}");
+        assert_eq!(with_own_generics("{\n    fn b<F>(f: F) {}\n}", &taken), "{\n    fn b<F2>(f: F2) {}\n}");
+    }
 
     #[test]
     fn members_are_chosen_by_name() {

@@ -1384,7 +1384,10 @@ impl Engine {
         let mut action = action;
         if action["data"]["id"] == json!(analyzer::OVERRIDE) {
             let asked = &action["data"]["analyzer"]["data"]["codeActionParams"];
-            let ask = json!({"textDocument": asked["textDocument"], "position": asked["range"]["start"]});
+            let at = text::offset(&content, &asked["range"]["start"]);
+            // The action is offered anywhere in the `impl`.
+            let name = analyzer::trait_around(&content, at).unwrap_or(at);
+            let ask = json!({"textDocument": asked["textDocument"], "position": text::position(&content, name)});
             action["data"]["library"] = json!(!self.is_ours_at(self.ridx()?, ask));
         }
         let a = self.analyzer.lock().unwrap_or_else(|e| e.into_inner()).resolve(&w.root, || w.settings(), &file, &content, &action)?;
