@@ -474,6 +474,13 @@ PHP 7.4 to 8.6, with or without a `composer.json`. Below a `composer.json`, file
   when `$a` and `$b` change places.
 - A class named in a string, such as `'App\Mail\Mailer'` or `'App\Mail\Mailer::send'`, is a usage
   of it, and `rename` changes it. A name without a namespace is any word, so it is left alone.
+  Members named in `method_exists($a, 'send')`, `new ReflectionMethod(A::class, 'send')` and the like are usages too.
+  A variable keeps its name, with the reason, where `$$x`, `get_defined_vars()`, `extract()` or `global` needs it.
+- `rename` of a method, property or constant that overrides another one starts at the top and changes all of them.
+  Notes tell what it leaves alone and may mean the same: a call on a value of unknown type, a function named
+  in a string, a key that `compact()` makes. What PHP or a package declares is refused.
+- `rename src/Cart.php:3:11 Shop`, on a word of the `namespace` line, renames that part of the namespace everywhere,
+  moves the folder and changes `composer.json`.
 - `rename OLD_PATH NEW_PATH` moves a file or folder with its namespace, its class and every use, and
   changes the paths in `require`, after `__DIR__` and in `composer.json`.
   Names that a program puts together at run time are not found.
