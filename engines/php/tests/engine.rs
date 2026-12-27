@@ -3705,7 +3705,7 @@ class C extends A { const K = 3; public $p = 3; public static $s = 3; function m
 function f(A $a, B $b, C $c) { return $a->m() . $b->m() . $c->m() . $a->p . $b->p . B::K . C::K . B::$s; }
 class E extends Exception { protected $message = 'x'; }
 function tag($x) { return compact('x'); }
-echo array_map('tag', [1]), tag(2);
+echo array_map('tag', [1]), tag(2), 'tag';
 function g($l) { extract($l); return $found; }
 "#;
     let mut e = Engine::new("toprename", &[COMPOSER, ("src/a.php", code)]);
@@ -3723,7 +3723,9 @@ function g($l) { extract($l); return $found; }
     assert!(rename(5, "$message", "$zz").unwrap_err().contains("overrides `Exception::$message`"));
     assert!(rename(8, "$found", "$zz").unwrap_err().contains("`extract()` on line 9"));
     assert_eq!(rename(6, "$x", "$zz"), Ok(2));
-    assert_eq!(rename(6, "function tag", "zz"), Ok(2));
+    assert_eq!(rename(6, "function tag", "zz"), Ok(3));
+    // Notes are independent LSP messages. Read another response before checking them.
+    e.ask("textDocument/hover", json!({"textDocument": {"uri": uri}, "position": {"line": 6, "character": 9}}));
     let notes = e.notes.join("\n");
     for told in ["it overrides `A::K`", "`compact()` on line 7 now makes an array with another key", "`tag` also stands in strings, which were not changed and may mean it: src/a.php:8"] {
         assert!(notes.contains(told), "{told}: {notes}");
@@ -3758,7 +3760,13 @@ class Note extends Book { public function a(): int { return $this->price() + sel
     assert!(declared.to_string().contains("Priced.php"), "{declared}");
     let mut rename = |place: Value, to: &str| {
         let edit = e.ask("textDocument/rename", json!({"textDocument": {"uri": file}, "position": place, "newName": to}));
-        edit["documentChanges"].as_array().cloned().unwrap_or_default()
+        if let Some(steps) = edit["documentChanges"].as_array() {
+            steps.clone()
+        } else {
+            edit["changes"].as_object().into_iter().flatten().map(|(uri, edits)| {
+                json!({"textDocument": {"uri": uri}, "edits": edits})
+            }).collect()
+        }
     };
     let steps = rename(at(1, "Model"), "Item");
     assert_eq!(steps.last().unwrap()["kind"], "rename", "{steps:?}");
@@ -3767,6 +3775,7 @@ class Note extends Book { public function a(): int { return $this->price() + sel
     let composer = steps.iter().find(|s| s.to_string().contains("composer.json")).expect("composer.json changes");
     assert_eq!(composer["edits"].as_array().unwrap().len(), 2, "{composer}");
     rename(at(8, "Paper"), "Print");
+    e.ask("textDocument/hover", json!({"textDocument": {"uri": file}, "position": at(8, "Paper")}));
     let notes = e.notes.join("\n");
     assert!(notes.contains("run `composer dump-autoload`") && notes.contains("read here: src/Model/Book.php:6"), "{notes}");
     // A function takes this one by `global`, so its value can't stand in its place.
@@ -3774,4 +3783,45 @@ class Note extends Book { public function a(): int { return $this->price() + sel
     let (at, uri) = (json!({"line": 2, "character": 0}), e.uri("main.php"));
     let offered = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": {"start": at, "end": at}, "context": {"diagnostics": []}}));
     assert!(!offered.to_string().contains("Inline variable"), "{offered}");
+}
+
+#[test]
+fn refactorings_respect_private_properties_readonly_classes_and_function_imports() {
+    let source = r#"<?php
+namespace Shop;
+class Book { private int $price = 1; public function price(): int { return $this->price; } }
+readonly class Item { public function count(): int { $total = 1; return $total; } }
+function a() { return 1; }
+function b() { return 2; }
+class Visible { public function run(): int { return 1; } }
+"#;
+    let calls = r#"<?php
+namespace App;
+use function Shop\{a, b};
+function total(\Shop\Book $book, $unknown) { return $book->price() + $unknown->run(); }
+a();
+\Shop\a();
+\Shop\b();
+"#;
+    let mut e = Engine::new("safe_refactors", &[COMPOSER, ("src/Shop.php", source), ("src/Calls.php", calls)]);
+    e.open("src/Shop.php");
+    e.open("src/Calls.php");
+    let place = |text: &str, line: u32, name: &str| (line, text.lines().nth(line as usize).unwrap().find(name).unwrap() as u32);
+    let at = place(calls, 3, "price()");
+    assert!(!offers(&mut e, "src/Calls.php", at, at, "Inline call"));
+    let at = place(source, 3, "$total");
+    assert!(!offers(&mut e, "src/Shop.php", at, at, "Convert $total"));
+    let at = place(calls, 4, "a()");
+    assert!(!offers(&mut e, "src/Calls.php", at, at, "Create function"));
+    let at = place(calls, 5, "a()");
+    let single = refactor(&mut e, "src/Calls.php", at, "Import function", None).unwrap();
+    assert_eq!(single, ["Calls.php:6: a"]);
+    let all = refactor(&mut e, "src/Calls.php", at, "Import all qualified", None).unwrap();
+    assert!(all.iter().any(|e| e == "Calls.php:6: a") && all.iter().any(|e| e == "Calls.php:7: b")
+        && all.iter().all(|e| !e.contains("use function")), "{all:?}");
+    let at = place(source, 6, "run()");
+    for title in ["Make protected", "Make private"] {
+        let told = refactor(&mut e, "src/Shop.php", at, title, None).unwrap_err();
+        assert!(told.contains("src/Calls.php:4"), "{told}");
+    }
 }

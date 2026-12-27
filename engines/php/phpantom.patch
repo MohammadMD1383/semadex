@@ -355,7 +355,7 @@ index 9d2bd61..e691f6a 100644
          // Find the minimum visibility required by the parent hierarchy.
          let min_level = member_kind
 diff --git a/src/code_actions/convert_to_instance_variable.rs b/src/code_actions/convert_to_instance_variable.rs
-index b9ceb8c..afa8d39 100644
+index b9ceb8c..a26530c 100644
 --- a/src/code_actions/convert_to_instance_variable.rs
 +++ b/src/code_actions/convert_to_instance_variable.rs
 @@ -28,6 +28,7 @@ use mago_syntax::cst::class_like::member::ClassLikeMember;
@@ -459,7 +459,27 @@ index b9ceb8c..afa8d39 100644
              }
              // A nested closure's or arrow function's own parameter, or
              // either side of a `use` capture, which the closure handles.
-@@ -450,12 +503,12 @@ impl Backend {
+@@ -384,7 +437,8 @@ impl Backend {
+             return;
+         };
+ 
+-        if self.inherits_property(uri, cursor_offset, &info.var_name) {
++        if self.class_at_offset(uri, cursor_offset).is_some_and(|c| c.is_readonly)
++            || self.inherits_property(uri, cursor_offset, &info.var_name) {
+             return;
+         }
+ 
+@@ -425,7 +479,8 @@ impl Backend {
+         let cursor_offset = position_to_byte_offset(content, data.range.start) as u32;
+ 
+         let conversion = plan_conversion(content, cursor_offset)?;
+-        if self.inherits_property(&data.uri, cursor_offset, &conversion.var_name) {
++        if self.class_at_offset(&data.uri, cursor_offset).is_some_and(|c| c.is_readonly)
++            || self.inherits_property(&data.uri, cursor_offset, &conversion.var_name) {
+             return None;
+         }
+ 
+@@ -450,12 +505,12 @@ impl Backend {
          };
          for rewrite in &conversion.rewrites {
              match *rewrite {
@@ -476,10 +496,10 @@ index b9ceb8c..afa8d39 100644
                      }
 diff --git a/src/code_actions/create_from_use.rs b/src/code_actions/create_from_use.rs
 new file mode 100644
-index 0000000..1748a57
+index 0000000..05592bd
 --- /dev/null
 +++ b/src/code_actions/create_from_use.rs
-@@ -0,0 +1,767 @@
+@@ -0,0 +1,768 @@
 +//! Create the class, method, property, constant or function that the code at the cursor uses and
 +//! nothing declares.
 +//!
@@ -912,7 +932,8 @@ index 0000000..1748a57
 +        };
 +        // A name of another namespace belongs to another file.
 +        if written.contains('\\') && resolve_to_fqn(written, &ctx.use_map, &ctx.namespace) != own
-+            || self.backend.find_or_load_function(&[&own, short_name]).is_some()
++            || (self.backend.function_loader(&ctx))(written, id.span().start.offset).is_some()
++            || ctx.symbol_imports.functions.keys().any(|alias| alias.eq_ignore_ascii_case(written))
 +            || !self.backend.is_editable_uri(self.uri)
 +        {
 +            return None;
@@ -6178,7 +6199,7 @@ index b9535fa..1da5e40 100644
              })
              .collect();
 diff --git a/src/code_actions/inline_method/callee.rs b/src/code_actions/inline_method/callee.rs
-index 083bde6..cc21eba 100644
+index 083bde6..87308da 100644
 --- a/src/code_actions/inline_method/callee.rs
 +++ b/src/code_actions/inline_method/callee.rs
 @@ -105,6 +105,8 @@ impl Callee {
@@ -6190,6 +6211,49 @@ index 083bde6..cc21eba 100644
              })
              .collect();
  
+@@ -117,7 +119,7 @@ impl Callee {
+         };
+         let mut returns: Vec<Span> = Vec::new();
+         let mut this_uses: Vec<(usize, bool)> = Vec::new();
+-        let mut this_members: Vec<String> = Vec::new();
++        let mut this_members: Vec<(String, bool)> = Vec::new();
+         let mut this_dynamic = false;
+         let mut uses_class = false;
+         let mut file_bound = false;
+@@ -190,7 +192,7 @@ impl Callee {
+             Node::MethodCall(call) => {
+                 recursive_member(is_method, &lower_name, &call.method, &mut refuse);
+                 match this_member(call.object, &call.method) {
+-                    Some(Some(member)) => this_members.push(member),
++                    Some(Some(member)) => this_members.push((member, true)),
+                     Some(None) => this_dynamic = true,
+                     None => {}
+                 }
+@@ -198,7 +200,7 @@ impl Callee {
+             Node::NullSafeMethodCall(call) => {
+                 recursive_member(is_method, &lower_name, &call.method, &mut refuse);
+                 match this_member(call.object, &call.method) {
+-                    Some(Some(member)) => this_members.push(member),
++                    Some(Some(member)) => this_members.push((member, true)),
+                     Some(None) => this_dynamic = true,
+                     None => {}
+                 }
+@@ -210,13 +212,13 @@ impl Callee {
+                 }
+             }
+             Node::PropertyAccess(access) => match this_member(access.object, &access.property) {
+-                Some(Some(member)) => this_members.push(member),
++                Some(Some(member)) => this_members.push((member, false)),
+                 Some(None) => this_dynamic = true,
+                 None => {}
+             },
+             Node::NullSafePropertyAccess(access) => {
+                 match this_member(access.object, &access.property) {
+-                    Some(Some(member)) => this_members.push(member),
++                    Some(Some(member)) => this_members.push((member, false)),
+                     Some(None) => this_dynamic = true,
+                     None => {}
+                 }
 @@ -267,6 +269,19 @@ impl Callee {
              return Err(reason);
          }
@@ -6222,7 +6286,7 @@ index 083bde6..cc21eba 100644
                  seen_names.push(&access.name);
              }
 diff --git a/src/code_actions/inline_method/mod.rs b/src/code_actions/inline_method/mod.rs
-index e026ddf..578c49d 100644
+index e026ddf..f4e4d71 100644
 --- a/src/code_actions/inline_method/mod.rs
 +++ b/src/code_actions/inline_method/mod.rs
 @@ -219,7 +219,7 @@ impl Backend {
@@ -6234,7 +6298,7 @@ index e026ddf..578c49d 100644
          let Some(class) = self.class_at_offset(uri, offset as u32) else {
              return true;
          };
-@@ -238,6 +238,23 @@ impl Backend {
+@@ -238,9 +238,26 @@ impl Backend {
              })
      }
  
@@ -6257,8 +6321,35 @@ index e026ddf..578c49d 100644
 +
      /// Whether every member `members` names is public on the class declared
      /// around `offset` in `uri`.
-     fn members_are_public(&self, uri: &str, offset: usize, members: &[String]) -> bool {
-@@ -304,6 +321,22 @@ impl Backend {
+-    fn members_are_public(&self, uri: &str, offset: usize, members: &[String]) -> bool {
++    fn members_are_public(&self, uri: &str, offset: usize, members: &[(String, bool)]) -> bool {
+         let Some(class) = self.class_at_offset(uri, offset as u32) else {
+             return false;
+         };
+@@ -249,16 +266,12 @@ impl Backend {
+             &|name: Fqn<'_>| self.find_or_load_class(&name),
+             Some(&self.resolved_class_cache),
+         );
+-        members.iter().all(|member| {
+-            merged
+-                .get_method_ci(member)
+-                .map(|m| m.visibility == Visibility::Public)
+-                .or_else(|| {
+-                    merged
+-                        .get_property(member)
+-                        .map(|p| p.visibility == Visibility::Public)
+-                })
+-                .unwrap_or(false)
++        members.iter().all(|(member, method)| {
++            if *method {
++                merged.get_method_ci(member).is_some_and(|m| m.visibility == Visibility::Public)
++            } else {
++                merged.get_property(member).is_some_and(|p| p.visibility == Visibility::Public)
++            }
+         })
+     }
+ 
+@@ -304,6 +317,22 @@ impl Backend {
                  (Some(decl), Some(caller)) => decl.fqn() == caller.fqn(),
                  _ => false,
              };
@@ -6281,7 +6372,7 @@ index e026ddf..578c49d 100644
          let this_members_public = !matches!(call.receiver, Receiver::Variable(_))
              || same_class
              || self.members_are_public(&target.uri, callee.name_start, &callee.this_members);
-@@ -443,31 +476,36 @@ impl Backend {
+@@ -443,31 +472,36 @@ impl Backend {
          data: &CodeActionData,
          content: &str,
      ) -> Option<WorkspaceEdit> {
@@ -6343,7 +6434,7 @@ index e026ddf..578c49d 100644
      }
  
      /// Resolve an "Inline all calls" action into its edit.
-@@ -486,7 +524,7 @@ impl Backend {
+@@ -486,7 +520,7 @@ impl Backend {
          }
      }
  
@@ -6352,7 +6443,7 @@ index e026ddf..578c49d 100644
          const STALE: &str = "the declaration changed since the action was offered";
          let decl_uri = data.extra["declUri"].as_str().ok_or(STALE)?;
          let decl_offset = data.extra["declOffset"].as_u64().ok_or(STALE)? as usize;
-@@ -498,6 +536,24 @@ impl Backend {
+@@ -498,6 +532,24 @@ impl Backend {
          let locations = self
              .find_references_for_rename(decl_uri, &target.content, at, false)
              .unwrap_or_default();
@@ -6378,7 +6469,7 @@ index e026ddf..578c49d 100644
          for location in locations {
              offsets
 diff --git a/src/code_actions/inline_method/plan.rs b/src/code_actions/inline_method/plan.rs
-index 1d0722c..e3736b4 100644
+index 1d0722c..e0e9b6c 100644
 --- a/src/code_actions/inline_method/plan.rs
 +++ b/src/code_actions/inline_method/plan.rs
 @@ -49,6 +49,60 @@ pub(super) struct Param {
@@ -6442,6 +6533,15 @@ index 1d0722c..e3736b4 100644
  }
  
  /// What the body evaluates to.
+@@ -126,7 +180,7 @@ pub(super) struct Callee {
+     /// Each `$this`, and whether it is in a closure.
+     pub(super) this_uses: Vec<(usize, bool)>,
+     /// The members the body reaches through `$this->`.
+-    pub(super) this_members: Vec<String>,
++    pub(super) this_members: Vec<(String, bool)>,
+     /// `$this` used other than as a receiver of a named member.
+     pub(super) this_dynamic: bool,
+     /// `self::`, `parent::` or `__CLASS__`: only means the same in the
 @@ -197,6 +251,8 @@ pub(super) struct CallArg {
      pub(super) low: bool,
      pub(super) plain_variable: bool,
@@ -9366,10 +9466,49 @@ index 0000000..5cfbda6
 +    }
 +}
 diff --git a/src/code_actions/replace_fqcn.rs b/src/code_actions/replace_fqcn.rs
-index 67625ea..524678f 100644
+index 67625ea..76cfe5d 100644
 --- a/src/code_actions/replace_fqcn.rs
 +++ b/src/code_actions/replace_fqcn.rs
-@@ -92,7 +92,7 @@ impl ImportBatch {
+@@ -12,7 +12,7 @@ use crate::completion::use_edit::{
+ use crate::symbol_map::{ClassRefContext, SymbolKind, SymbolMap, SymbolSpan};
+ use crate::template::edits::TemplateText;
+ use crate::text_position::position_to_byte_offset;
+-use crate::types::{FileContext, NamespaceSpan};
++use crate::types::{FileContext, NamespaceSpan, SymbolImports};
+ use crate::util::{short_name, strip_fqn_prefix};
+ 
+ use super::span_overlaps_request;
+@@ -68,6 +68,7 @@ struct FileImports<'a> {
+     content: &'a str,
+     use_block: &'a UseBlockInfo,
+     use_map: &'a HashMap<String, String>,
++    symbol_imports: &'a SymbolImports,
+     namespace: &'a Option<String>,
+ }
+ 
+@@ -76,14 +77,18 @@ struct FileImports<'a> {
+ struct ImportBatch {
+     /// Short names bound in this file, by an existing `use` or by an
+     /// earlier import in the same batch, mapped to the FQN they bind.
+-    claimed: HashMap<String, String>,
++    claimed: HashMap<ImportKind, HashMap<String, String>>,
+     planned_any: bool,
+ }
+ 
+ impl ImportBatch {
+-    fn new(use_map: &HashMap<String, String>) -> Self {
++    fn new(imports: &FileImports<'_>) -> Self {
+         Self {
+-            claimed: use_map.clone(),
++            claimed: HashMap::from([
++                (ImportKind::Class, imports.use_map.clone()),
++                (ImportKind::Function, imports.symbol_imports.functions.clone()),
++                (ImportKind::Constant, imports.symbol_imports.constants.clone()),
++            ]),
+             planned_any: false,
+         }
+     }
+@@ -92,7 +97,7 @@ impl ImportBatch {
  fn symbol_name_and_kind(span: &SymbolSpan) -> Option<(&str, ImportKind)> {
      match &span.kind {
          SymbolKind::ClassReference { name, context, .. }
@@ -9378,12 +9517,94 @@ index 67625ea..524678f 100644
          {
              Some((name, ImportKind::Class))
          }
+@@ -202,7 +207,8 @@ impl Backend {
+         let imports = FileImports {
+             content,
+             use_block: &use_block,
+-            use_map: &file.use_map,
++            use_map: file.use_map_at(cursor_span.start),
++            symbol_imports: file.symbol_imports_at(cursor_span.start),
+             namespace: &namespace,
+         };
+ 
+@@ -213,6 +219,7 @@ impl Backend {
+         let symbols = self.qualified_symbols(
+             &symbol_map,
+             &file,
++            content,
+             &namespace_spans,
+             cursor_block.map(|span| span.start),
+             template.as_ref(),
+@@ -225,7 +232,7 @@ impl Backend {
+         else {
+             return;
+         };
+-        let mut batch = ImportBatch::new(&file.use_map);
++        let mut batch = ImportBatch::new(&imports);
+         if let Some((alias, edits)) = plan_import(cursor_symbol, &imports, &mut batch) {
+             let title = match alias {
+                 Some(alias) => format!(
+@@ -246,7 +253,7 @@ impl Backend {
+         // ── Import every qualified symbol in the same namespace ─────────
+         // Only worth offering when it covers more than the cursor symbol
+         // the first action already handles.
+-        let mut batch = ImportBatch::new(&file.use_map);
++        let mut batch = ImportBatch::new(&imports);
+         let mut all_edits = Vec::new();
+         let mut planned = 0;
+         for symbol in &symbols {
+@@ -277,14 +284,19 @@ impl Backend {
+         &self,
+         symbol_map: &'a SymbolMap,
+         file: &FileContext,
++        content: &str,
+         namespace_spans: &[NamespaceSpan],
+         block_start: Option<u32>,
+         template: Option<&TemplateText>,
+     ) -> Vec<QualifiedSymbol<'a>> {
+         let mut symbols: Vec<QualifiedSymbol<'a>> = Vec::new();
+         let mut index: HashMap<(ImportKind, String), usize> = HashMap::new();
++        let use_statements = crate::diagnostics::use_statements::scan_use_statements(content);
+ 
+         for span in &symbol_map.spans {
++            if use_statements.iter().any(|u| u.top_level && (u.keyword_start..u.end).contains(&(span.start as usize))) {
++                continue;
++            }
+             let Some((name, kind)) = symbol_name_and_kind(span) else {
+                 continue;
+             };
+@@ -336,9 +348,12 @@ fn plan_import(
+     batch: &mut ImportBatch,
+ ) -> Option<(Option<String>, Vec<TextEdit>)> {
+     let natural_name = short_name(&symbol.fqn);
+-    let alias = import_alias_for(&symbol.fqn, natural_name, &batch.claimed);
++    let claimed = batch.claimed.entry(symbol.kind).or_default();
++    let alias = claimed.iter().filter(|(_, fqn)| fqn.eq_ignore_ascii_case(&symbol.fqn))
++        .map(|(alias, _)| alias).min().filter(|alias| !alias.eq_ignore_ascii_case(natural_name)).cloned()
++        .or_else(|| import_alias_for(&symbol.fqn, natural_name, claimed));
+     let replacement = alias.as_deref().unwrap_or(natural_name);
+-    let already_imported = imports.use_map.iter().any(|(name, imported)| {
++    let already_imported = claimed.iter().any(|(name, imported)| {
+         name.eq_ignore_ascii_case(replacement) && imported.eq_ignore_ascii_case(&symbol.fqn)
+     });
+ 
+@@ -377,9 +392,7 @@ fn plan_import(
+     if edits.is_empty() {
+         return None;
+     }
+-    batch
+-        .claimed
+-        .insert(replacement.to_string(), symbol.fqn.clone());
++    claimed.insert(replacement.to_string(), symbol.fqn.clone());
+     batch.planned_any = true;
+     Some((alias, edits))
+ }
 diff --git a/src/code_actions/semadex.rs b/src/code_actions/semadex.rs
 new file mode 100644
-index 0000000..c980faf
+index 0000000..11beb29
 --- /dev/null
 +++ b/src/code_actions/semadex.rs
-@@ -0,0 +1,955 @@
+@@ -0,0 +1,985 @@
 +//! Refactorings PHPantom doesn't have: override a method, and delete a declaration only when
 +//! nothing uses it. Changing a signature is in `remove_parameter`, which finds the calls.
 +//!
@@ -9947,10 +10168,7 @@ index 0000000..c980faf
 +            up.chain([c.fqn().to_ascii_lowercase()]).collect()
 +        };
 +        let mine = above(class);
-+        let related = |fqn: &str| {
-+            mine.contains(&fqn.to_ascii_lowercase())
-+                || loader(Fqn::new(fqn)).is_some_and(|c| above(&c).contains(&own.to_ascii_lowercase()))
-+        };
++
 +        // The classes above that have it too: overriding theirs is overriding this one.
 +        let declaring: HashSet<String> = supertypes(class, &loader)
 +            .into_iter()
@@ -9996,6 +10214,11 @@ index 0000000..c980faf
 +                continue;
 +            }
 +            let ctx = self.file_context(&uri);
++            let local_loader = self.resolved_class_loader_with(&ctx.classes);
++            let related = |fqn: &str| {
++                mine.contains(&fqn.to_ascii_lowercase())
++                    || local_loader(Fqn::new(fqn)).is_some_and(|c| above(&c).contains(&own.to_ascii_lowercase()))
++            };
 +            let _scope = self.enter_request_scope_borrowed(&uri, &text);
 +            let mut add = |offset: usize, certain| {
 +                let line = text[..offset].matches('\n').count() as u32 + 1;
@@ -10022,12 +10245,38 @@ index 0000000..c980faf
 +                    if other_case(member_name) {
 +                        let on = self.resolve_subject_to_fqns(subject_text.as_str(source), *is_static, &ctx, span.start, &text);
 +                        if on.is_empty() || on.iter().any(|f| related(f)) {
-+                            add(span.start as usize, !on.is_empty());
++                            add(span.start as usize, !on.is_empty() && on.iter().all(|f| related(f)));
 +                        }
 +                    }
 +                }
 +            }
 +            if anonymous {
++                // The subject text has no representation for an inline anonymous class.
++                // Its declaration, including its implemented interfaces, is already in this file's index.
++                crate::parser::with_parsed_program(&text, "anonymous_method_calls", |program, _| {
++                    walk(Node::Program(program), &mut |node| {
++                        let (mut object, selector) = match node {
++                            Node::MethodCall(c) => (c.object, &c.method),
++                            Node::NullSafeMethodCall(c) => (c.object, &c.method),
++                            _ => return,
++                        };
++                        let ClassLikeMemberSelector::Identifier(member) = selector else { return };
++                        if !bytes_to_str(member.value).eq_ignore_ascii_case(name) {
++                            return;
++                        }
++                        while let Expression::Parenthesized(p) = object {
++                            object = p.expression;
++                        }
++                        if let Expression::AnonymousClass(c) = object {
++                            let class_name = format!("__anonymous@{}", c.left_brace.start.offset);
++                            if ctx.classes.iter().find(|class| class.name == class_name.as_str())
++                                .is_some_and(|class| above(class).iter().any(|a| declaring.contains(a)))
++                            {
++                                add(member.span.start.offset as usize, true);
++                            }
++                        }
++                    });
++                });
 +                for (i, word) in text.match_indices(name) {
 +                    let declares = text[..i].trim_end().trim_end_matches('&').trim_end().ends_with("function")
 +                        && text[i + word.len()..].trim_start().starts_with('(');
@@ -10049,6 +10298,8 @@ index 0000000..c980faf
 +                }
 +            }
 +        }
++        let certain: HashSet<_> = out.iter().filter(|m| m.certain).map(|m| (m.uri.clone(), m.offset)).collect();
++        out.retain(|m| m.certain || !certain.contains(&(m.uri.clone(), m.offset)));
 +        out
 +    }
 +}
@@ -18160,7 +18411,7 @@ index 0000000..8f56f29
 +    }
 +}
 diff --git a/src/rename/prepare.rs b/src/rename/prepare.rs
-index 34a3b70..0f42f00 100644
+index 34a3b70..0c0b705 100644
 --- a/src/rename/prepare.rs
 +++ b/src/rename/prepare.rs
 @@ -11,6 +11,7 @@ use std::collections::HashMap;
@@ -18220,7 +18471,7 @@ index 34a3b70..0f42f00 100644
          let Some((span, response)) = self.prepare_rename_response(uri, content, position) else {
              return Ok(None);
          };
-@@ -217,6 +246,323 @@ impl Backend {
+@@ -217,6 +246,328 @@ impl Backend {
          ))
      }
  
@@ -18340,7 +18591,10 @@ index 34a3b70..0f42f00 100644
 +    /// is renamed.
 +    fn note_case_names(&self, enumeration: &str, case: &str) {
 +        let mut places = Vec::new();
-+        for (uri, map) in self.user_file_symbol_maps_matching(None) {
++        let interested: std::collections::HashSet<std::sync::Arc<str>> = self.indexed_uris().into_iter()
++            .filter(|uri| self.get_file_content_arc(uri).is_some_and(|text| text.contains("name")))
++            .map(std::sync::Arc::from).collect();
++        for (uri, map) in self.user_file_symbol_maps_matching(Some(&interested)) {
 +            let accesses = map.member_access_indices("name");
 +            if accesses.is_empty() {
 +                continue;
@@ -18395,7 +18649,9 @@ index 34a3b70..0f42f00 100644
 +            _ => return,
 +        };
 +        let mut places = Vec::new();
-+        for uri in self.indexed_uris() {
++        let uris: std::collections::HashSet<String> = self.indexed_uris().into_iter()
++            .chain(locations.iter().map(|l| l.uri.to_string())).collect();
++        for uri in uris {
 +            let Some(text) = self.is_editable_uri(&uri).then(|| self.get_file_content_arc(&uri)).flatten() else { continue };
 +            for (i, _) in text.match_indices(name.as_str()) {
 +                let end = i + name.len();
@@ -18544,7 +18800,7 @@ index 34a3b70..0f42f00 100644
      /// Why renaming the method `span` names would break the code, when it
      /// would: a class the rename reaches would no longer implement a method
      /// an interface or abstract declaration outside the rename requires.
-@@ -226,8 +572,21 @@ impl Backend {
+@@ -226,8 +577,21 @@ impl Backend {
          content: &str,
          span: &SymbolSpan,
      ) -> Option<String> {
@@ -18568,7 +18824,7 @@ index 34a3b70..0f42f00 100644
          let (class, contract) = (&conflict.class, &conflict.contract);
          Some(if conflict.contract_renameable {
              format!(
-@@ -277,6 +636,10 @@ impl Backend {
+@@ -277,6 +641,10 @@ impl Backend {
                      self.lookup_var_def_kind_at(uri, name, span.start),
                      Some(crate::symbol_map::VarDefKind::Property)
                  ) || self.is_promoted_property_param(uri, span.start)
@@ -18579,7 +18835,7 @@ index 34a3b70..0f42f00 100644
              }
              SymbolKind::SelfStaticParent(crate::symbol_map::SelfStaticParentKind::This) => false,
              _ => true,
-@@ -343,6 +706,9 @@ impl Backend {
+@@ -343,6 +711,9 @@ impl Backend {
              return Ok(None);
          }
  
@@ -18589,7 +18845,7 @@ index 34a3b70..0f42f00 100644
          if self.is_vendor_symbol(uri, content, position) {
              return Ok(None);
          }
-@@ -422,6 +788,22 @@ impl Backend {
+@@ -422,6 +793,22 @@ impl Backend {
              return Ok(None);
          }
  
@@ -18612,7 +18868,7 @@ index 34a3b70..0f42f00 100644
          if let Some(refusal) = self.contract_rename_refusal(uri, content, &span) {
              return Err(refusal);
          }
-@@ -440,6 +822,11 @@ impl Backend {
+@@ -440,6 +827,11 @@ impl Backend {
          if locations.is_empty() {
              return Ok(None);
          }
@@ -18624,7 +18880,7 @@ index 34a3b70..0f42f00 100644
  
          // A scope or an accessor is also used under a name the model derives
          // from the method's (`active` for `scopeActive`), and those uses
-@@ -544,7 +931,7 @@ impl Backend {
+@@ -544,7 +936,7 @@ impl Backend {
              let refusal = self
                  .variable_name_conflict(&locations, new_name)
                  .or_else(|| {
@@ -18633,7 +18889,7 @@ index 34a3b70..0f42f00 100644
                          .then(|| self.promoted_property_conflict(&locations, new_name))
                          .flatten()
                  });
-@@ -552,6 +939,11 @@ impl Backend {
+@@ -552,6 +944,11 @@ impl Backend {
                  return Err(refusal);
              }
          }
