@@ -13,6 +13,7 @@ mod inline;
 mod inline_function;
 mod invert;
 mod lint;
+mod loading;
 mod lower;
 mod members;
 mod modules;
@@ -390,6 +391,14 @@ pub fn offer(e: &Engine, p: &Value) -> Answer {
 
 /// The edit of a refactoring offered before. `None` when the action is one of tsrs.
 pub fn resolve(e: &Engine, action: &Value) -> Option<Answer> {
+    let answer = resolved(e, action)?;
+    Some(answer.and_then(|a| match loading::new_circle(e, &a["edit"]) {
+        Some(why) => Err(failure(why)),
+        None => Ok(a),
+    }))
+}
+
+fn resolved(e: &Engine, action: &Value) -> Option<Answer> {
     let data = &action["data"];
     let (id, uri) = (data["refactoring"].as_str()?, data["uri"].as_str()?);
     if id == moving::ID {

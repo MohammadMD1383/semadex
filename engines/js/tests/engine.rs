@@ -829,6 +829,28 @@ const nn = null; nn?.y;
     assert_eq!(errors(&mut e, "b.js"), Vec::<String>::new());
 }
 
+#[test]
+fn a_move_makes_no_files_wait_for_each_other() {
+    let files = [
+        ("lib.ts", "export function log(s: string) { return s; }\nexport class Thing {}\nexport function lone() { return 1; }\n"),
+        ("box.ts", "import { Thing, log } from \"./lib\";\n\nexport class Box extends Thing {\n  a = log(\"a\");\n}\n"),
+        ("use.ts", "import { Box } from \"./box\";\nimport { log } from \"./lib\";\nexport const use = () => [new Box(), log(\"u\")];\n"),
+        ("far.ts", "import { log } from \"./lib\";\nexport const far = () => log(\"f\");\n"),
+    ];
+    // `lib.ts` would load `box.ts`, which extends a class of it, or `box.ts` one that is loading it.
+    let lib = [files[0], files[1], files[2], files[3], ("late.ts", "import { log } from \"./lib\";\nimport { Box } from \"./box\";\nexport function make() { return [new Box(), log(\"m\")]; }\n")];
+    let r = move_to(&lib, "late.ts", "make", "lib");
+    assert!(r.as_ref().is_err_and(|e| e.contains("`box.ts` needs `Thing` of `lib.ts`")), "{r:?}");
+    let r = move_to(&files, "lib.ts", "Thing", "use");
+    assert!(r.as_ref().is_err_and(|e| e.contains("`box.ts` needs `Thing` of `use.ts`")), "{r:?}");
+    // A circle in which the right one always comes first does no harm.
+    let two = [("a.ts", "export const one = 1;\nexport function give() { return one; }\nexport const g = () => give();\n"), ("b.ts", "import { g, give } from \"./a\";\nexport const n = [g(), give()];\n")];
+    assert!(move_to(&two, "a.ts", "give", "b").is_ok());
+    let out = move_to(&files, "lib.ts", "Thing", "box").unwrap();
+    assert!(out["box.ts"].find("class Thing").unwrap() < out["box.ts"].find("class Box").unwrap(), "{}", out["box.ts"]);
+    assert!(move_to(&files, "lib.ts", "lone", "far").is_ok());
+}
+
 /// A lone `\r` is no end of a line for the core, so it must be none for the engine.
 #[test]
 fn a_lone_carriage_return_moves_nothing() {
