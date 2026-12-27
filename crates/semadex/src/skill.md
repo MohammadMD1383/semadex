@@ -23,8 +23,8 @@ comments, configuration and plain words.
 5. **Edit** with any tool, or let semadex do it: `semadex rename 'Cart#total' sum`, `semadex rename src/a.ts src/b/a.ts`,
    and `fixes` for the rest. On a declared name, `semadex fixes src/cart.ts:12:total`, it can change
    the signature, move or delete; on lines, `semadex fixes src/cart.ts:12-20`, it extracts. It lists what is possible,
-   and `--pick 2` shows that one as a diff. With `--apply` a command writes its change, all files or none. A rename
-   leaves most comments, documents and names in strings alone, so search for the old name afterwards.
+   and `--pick 2` shows that one as a diff. With `--apply` a command writes its change, all files or none, and tells
+   the new errors that it brings. A rename leaves most comments, documents and names in strings alone, so search for the old name afterwards.
 6. **Check after every edit:** `semadex check --changed`. It takes a moment where a build takes minutes. If other
    files use what you changed, `semadex check --all`, because `--changed` looks only at the files you edited. Fix what
    it finds, or take the fix it offers: `semadex fixes src/cart.ts:12 --pick 1 --apply`.
@@ -53,6 +53,8 @@ comments, configuration and plain words.
 - With several projects in one repository, `run` takes the one of the folder you are in: `cd api && semadex run test`. From
   the root it is `semadex run api:test`, and `semadex tasks` lists them. Questions and `check` cover all of them,
   and `refs` and `rename` go on into the projects that use the one you ask about.
+- Each git worktree is a project of its own: ask from inside of it, or with `-C ITS_FOLDER`. One that lies inside the
+  main folder is left alone from there.
 - If a file's language has no plugin, the message names the command that installs it.
 
 ## Languages
