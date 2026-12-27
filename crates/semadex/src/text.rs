@@ -3,6 +3,7 @@
 
 use crate::error::{Error, Result};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 pub fn line(text: &str, n: usize) -> Option<&str> {
@@ -92,6 +93,64 @@ pub fn find_word(line: &str, name: &str) -> Option<usize> {
         .map(|(i, _)| line[..i].chars().count() + 1)
 }
 
+/// Stands for the byte `0x80`, and those after it for the others that are not part of UTF-8. Reserved for private use.
+const RAW: u32 = 0xF780;
+
+fn is_raw(c: char) -> bool {
+    (RAW..RAW + 0x80).contains(&(c as u32))
+}
+
+/// The text of a file. One in an older encoding, such as Latin-1, is still a file of the project: each byte that is
+/// not UTF-8 becomes one character, as it does for the engines, and [`encode`] brings it back.
+pub fn decode(bytes: Vec<u8>) -> String {
+    let bytes = match String::from_utf8(bytes) {
+        Ok(t) => return t,
+        Err(e) => e.into_bytes(),
+    };
+    let mut out = String::with_capacity(bytes.len());
+    for part in bytes.utf8_chunks() {
+        out.push_str(part.valid());
+        out.extend(part.invalid().iter().filter_map(|b| char::from_u32(RAW - 0x80 + u32::from(*b))));
+    }
+    out
+}
+
+pub fn encode(text: &str) -> Cow<'_, [u8]> {
+    if !text.contains(is_raw) {
+        return Cow::Borrowed(text.as_bytes());
+    }
+    let mut out = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        if is_raw(c) {
+            out.push((c as u32 - RAW + 0x80) as u8);
+        } else {
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// For a reader: what was not UTF-8 is most likely Latin-1.
+pub fn legible(text: String) -> String {
+    if !text.contains(is_raw) {
+        return text;
+    }
+    text.chars().map(|c| if is_raw(c) { char::from_u32(c as u32 - RAW + 0x80).unwrap_or(c) } else { c }).collect()
+}
+
+/// New text from an engine, which sees `\u{FFFD}` for a byte that is not UTF-8. The bytes come from what it replaces.
+fn with_bytes<'a>(new: &'a str, old: &str) -> Result<Cow<'a, str>> {
+    let lost = new.matches('\u{FFFD}').count();
+    let mut bytes = old.chars().filter(|c| is_raw(*c));
+    if lost == 0 {
+        return Ok(Cow::Borrowed(new));
+    }
+    if bytes.clone().count() != lost {
+        return Err(Error::usage("this would lose characters of a file that is not UTF-8; nothing was changed. Convert the file to UTF-8 first"));
+    }
+    Ok(Cow::Owned(new.chars().map(|c| if c == '\u{FFFD}' { bytes.next().unwrap_or(c) } else { c }).collect()))
+}
+
 /// Applies LSP text edits. Overlapping edits are an error, never a guess.
 ///
 /// Engines write `\n`; a file with Windows line ends keeps those.
@@ -112,16 +171,18 @@ pub fn apply_edits(text: &str, edits: &[Value]) -> Result<String> {
         })
         .collect();
     list.sort_by_key(|e| (e.0, e.1, e.2));
+    let whole = !text.contains('\u{FFFD}');
     let (mut out, mut at) = (String::with_capacity(text.len()), 0);
     for (start, end, _, new) in list {
         if start < at || end < start {
             return Err(Error::internal("the engine returned overlapping edits; nothing was changed"));
         }
         out.push_str(&text[at..start]);
+        let new = if whole { with_bytes(new, &text[start..end])? } else { Cow::Borrowed(new) };
         if windows && new.contains('\n') {
             out.push_str(&new.replace("\r\n", "\n").replace('\n', "\r\n"));
         } else {
-            out.push_str(new);
+            out.push_str(&new);
         }
         at = end;
     }
@@ -285,6 +346,21 @@ mod tests {
     fn words_are_whole() {
         assert_eq!(find_word("getName(); name", "name"), Some(12));
         assert_eq!(find_word("rename", "name"), None);
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_come_back() {
+        let bytes = b"caf\xe9 \xc3\xa9\n\xff\xfe one\n".to_vec();
+        let text = decode(bytes.clone());
+        assert_eq!(*encode(&text), bytes);
+        assert_eq!((legible(text.clone()).as_str(), to_utf16(&text, 6)), ("café é\nÿþ one\n", 5));
+        let edit = |from: u64, to: u64, new: &str| json!([{"range": {"start": {"line": 0, "character": from}, "end": {"line": 0, "character": to}}, "newText": new}]);
+        let change = |e: Value| apply_edits(&text, e.as_array().unwrap()).map(|t| encode(&t).into_owned());
+        assert_eq!(change(edit(0, 4, "tea \u{FFFD}")).unwrap(), b"tea \xe9 \xc3\xa9\n\xff\xfe one\n");
+        assert!(change(edit(0, 0, "\u{FFFD}")).unwrap_err().message.contains("not UTF-8"));
+        // Moved to another file.
+        assert!(apply_edits("", edit(0, 0, "\u{FFFD}").as_array().unwrap()).is_err());
+        assert_eq!(decode("é\u{FFFD}".into()), "é\u{FFFD}");
     }
 
     #[test]

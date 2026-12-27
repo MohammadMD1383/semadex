@@ -109,7 +109,7 @@ fn read_at_start(spec: &EngineSpec, root: &Path) -> Vec<Option<Stamp>> {
 }
 
 pub fn read(p: &Path) -> Result<String> {
-    std::fs::read_to_string(p).map_err(|e| Error::io(p.display(), e))
+    std::fs::read(p).map(text::decode).map_err(|e| Error::io(p.display(), e))
 }
 
 /// Problems by file.

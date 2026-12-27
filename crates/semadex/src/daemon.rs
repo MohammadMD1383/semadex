@@ -342,5 +342,5 @@ fn answer(ws: &Workspace, sock: &Path, stream: &UnixStream, waiting: &Waiting) {
         Ok(v) => json!({"ok": true, "result": v}),
         Err(e) => json!({"ok": false, "error": e.to_json()}),
     };
-    waiting.reply(stream, &reply.to_string());
+    waiting.reply(stream, &crate::text::legible(reply.to_string()));
 }
