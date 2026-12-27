@@ -3692,6 +3692,7 @@ $add(3); echo $all, (fn() => $by)();
         assert_eq!(rename(line, word, "$new"), count, "{line} {word}");
     }
     assert_eq!(rename(1, "show", "zz"), "3", "the call in other letters too");
+    e.ask("textDocument/hover", json!({"textDocument": {"uri": uri}, "position": {"line": 1, "character": 42}}));
     let notes = e.notes.join("\n");
     assert!(notes.contains("may be uses of `show` too") && notes.contains("src/a.php:4"), "{notes}");
 }
