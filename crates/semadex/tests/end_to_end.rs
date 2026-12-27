@@ -532,6 +532,22 @@ fn usages_that_the_engine_does_not_know_are_told() {
 }
 
 #[test]
+fn a_rename_to_a_name_that_is_taken_is_refused() {
+    let p = Project::new();
+    p.write("a.toy", "def one\ndef three\n");
+    p.write("b.toy", "def two\nuse one\nuse two\n");
+    let (code, out, err) = p.run(&["rename", "a.toy:1:one", "two", "--apply"]);
+    assert_eq!(code, 3, "{out}{err}");
+    assert!(err.contains("nothing was changed: the name `two` is taken. `"), "{err}");
+    assert_eq!(p.read("b.toy"), "def two\nuse one\nuse two\n");
+    // The engine is back at what the files say, and another file's names are no matter.
+    assert!(p.ok(&["refs", "a.toy:1:one"]).contains("b.toy\n  2:5"));
+    p.ok(&["rename", "a.toy:2:three", "two2", "--apply"]);
+    p.ok(&["rename", "a.toy:1:one", "four", "--apply"]);
+    assert_eq!(p.read("b.toy"), "def two\nuse four\nuse two\n");
+}
+
+#[test]
 fn another_worktree_inside_the_project_is_left_alone() {
     let p = Project::new();
     p.write("a.toy", "def one\n");
