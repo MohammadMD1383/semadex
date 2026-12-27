@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/mod/modfile"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/cache/parsego"
@@ -31,39 +33,6 @@ const checkBatch = 64
 
 // idleAfter is how long the engine must be unused before it returns memory to the system.
 const idleAfter = 3 * time.Second
-
-// Memory is worth more than speed here: the engine shares a small machine with an agent.
-// The limit is not a hard one: above it, the garbage collector works harder.
-const (
-	gcPercent   = 50
-	memoryLimit = 1600 << 20
-)
-
-// roomy reports whether the machine has so much memory that a check may use some more of it, which
-// saves an eighth of the time.
-func roomy() bool {
-	if runtime.GOOS == "darwin" {
-		return true // none has less than 8 GB any more
-	}
-	info, err := os.ReadFile("/proc/meminfo")
-	if err != nil {
-		return false
-	}
-	var kb int64
-	_, err = fmt.Sscanf(string(info), "MemTotal: %d kB", &kb)
-	return err == nil && kb > 7<<20
-}
-
-func init() {
-	if roomy() {
-		debug.SetGCPercent(2 * gcPercent)
-	} else {
-		debug.SetGCPercent(gcPercent)
-	}
-	if os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetMemoryLimit(memoryLimit)
-	}
-}
 
 // ReleaseWhenIdle gives free memory back to the system once no message came for a while.
 func ReleaseWhenIdle(next jsonrpc2.Handler) jsonrpc2.Handler {
@@ -162,18 +131,21 @@ func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot
 	if err != nil {
 		return nil, err
 	}
+	if ownLibrary(snapshot.View().Root().Path(), uri.Path()) {
+		return onlySyntax(types[uri]), nil
+	}
 	if syntaxErrors(mps[0], types) {
 		types[uri] = onlySyntax(types[uri])
 	}
 	if cache.SemadexCFailed(mps[0]) {
 		types[uri] = withoutC(types[uri])
 	}
-	types[uri] = withoutGuesses(snapshot, mps[0], types[uri])
+	types[uri] = missingFolder(ctx, snapshot, withoutGuesses(snapshot, mps[0], types[uri]))
 	templates, err := golang.SemadexTemplatesOf(ctx, snapshot)
 	if err != nil {
 		return nil, err
 	}
-	ds := advice(ctx, snapshot, uri, append(golang.CombineDiagnostics(types[uri], analysis[uri]), templates.Problems[uri]...))
+	ds := advice(ctx, snapshot, uri, append(golang.CombineDiagnostics(types[uri], unlessTorn(types[uri], analysis[uri])), templates.Problems[uri]...))
 	if rel, err := filepath.Rel(snapshot.View().Root().Path(), uri.Path()); err == nil && mps[0].Name == "main" && ignoredByGo(rel) {
 		// A folder of samples, each a program of its own.
 		ds = slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool {
@@ -307,6 +279,11 @@ func moduleDiagnostics(ctx context.Context, snapshot *cache.Snapshot) (diagMap, 
 	if e := snapshot.InitializationError(); e != nil {
 		for uri, ds := range e.Diagnostics {
 			for _, d := range ds {
+				if _, said, ok := strings.Cut(d.Message, ": stderr: "); ok {
+					here := *d
+					here.Message = strings.TrimPrefix(strings.TrimSpace(said), "go: ")
+					d = &here
+				}
 				same := func(o *cache.Diagnostic) bool { return o.Range == d.Range && o.Message == d.Message }
 				if !slices.ContainsFunc(all[uri], same) {
 					all[uri] = append(all[uri], d)
@@ -364,10 +341,8 @@ func (s *server) DiagnosticWorkspace(ctx context.Context, params *protocol.Works
 		if err != nil {
 			return nil, err
 		}
-		for _, m := range modules {
-			if err := s.session.SemadexIn(ctx, m, func(snapshot *cache.Snapshot) error { return s.diagnoseAll(ctx, snapshot, all) }); err != nil {
-				return nil, err
-			}
+		if err := s.diagnoseModules(ctx, modules, all); err != nil {
+			return nil, err
 		}
 	}
 	report := &protocol.WorkspaceDiagnosticReport{Items: []protocol.WorkspaceDocumentDiagnosticReport{}}
@@ -396,14 +371,104 @@ func (s *server) DiagnosticWorkspace(ctx context.Context, params *protocol.Works
 	return report, nil
 }
 
+// diagnoseModules checks some modules at the same time: for a small one, most of the time goes by with
+// waiting for the go command. The memory for a large one would not do twice.
+func (s *server) diagnoseModules(ctx context.Context, modules []*cache.SemadexBuild, all diagMap) error {
+	const small = memoryLimit / 4
+	found := make([]diagMap, len(modules))
+	g, each := errgroup.WithContext(ctx)
+	done := make(chan struct{}, len(modules))
+	running := 0
+	for i, m := range modules {
+		for running > 0 && (running > runtime.GOMAXPROCS(0)/2 || liveHeap() > small) {
+			<-done
+			running--
+		}
+		if each.Err() != nil {
+			break
+		}
+		running++
+		g.Go(func() error {
+			defer func() { done <- struct{}{} }()
+			found[i] = make(diagMap)
+			return s.session.SemadexIn(each, m, func(snapshot *cache.Snapshot) error { return s.diagnoseAll(each, snapshot, found[i]) })
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	for _, part := range found {
+		for uri, ds := range part {
+			have := all[uri]
+			for _, d := range ds {
+				if !slices.ContainsFunc(have, func(o *cache.Diagnostic) bool { return o.Range == d.Range && o.Message == d.Message }) {
+					have = append(have, d)
+				}
+			}
+			all[uri] = have
+		}
+	}
+	return ctx.Err()
+}
+
 func (s *server) diagnoseAll(ctx context.Context, snapshot *cache.Snapshot, all diagMap) error {
 	if err := s.diagnoseWorkspace(ctx, snapshot, all); err != nil {
+		return err
+	}
+	if nothing, err := diagnoseUnloaded(ctx, snapshot, all); nothing || err != nil {
 		return err
 	}
 	if err := diagnoseC(ctx, snapshot, all); err != nil {
 		return err
 	}
 	return s.diagnoseOtherBuilds(ctx, snapshot, all)
+}
+
+// diagnoseUnloaded deals with a project of which the go command loads nothing, such as when go.mod has
+// to be tidied first. One error says so, and the files have their syntax checked. To load them one by
+// one, as for a question about a single file, would take minutes and gigabytes.
+func diagnoseUnloaded(ctx context.Context, snapshot *cache.Snapshot, all diagMap) (bool, error) {
+	mps, err := snapshot.WorkspaceMetadata(ctx)
+	failed := snapshot.InitializationError()
+	mods := slices.DeleteFunc(snapshot.View().SemadexModFiles(), func(uri protocol.DocumentURI) bool {
+		return filepath.Base(uri.Path()) == "go.sum" || !exists(uri.Path())
+	})
+	if err != nil || len(mps) > 0 || failed == nil || len(mods) == 0 {
+		return false, err
+	}
+	if !slices.ContainsFunc(mods, func(uri protocol.DocumentURI) bool {
+		return slices.ContainsFunc(all[uri], func(d *cache.Diagnostic) bool { return d.Severity == protocol.SeverityError })
+	}) {
+		all[mods[0]] = append(all[mods[0]], &cache.Diagnostic{
+			URI: mods[0], Severity: protocol.SeverityError, Source: cache.ListError,
+			Message: "the go command loads nothing of this project: " + strings.TrimSpace(failed.MainError.Error()),
+		})
+	}
+	root := snapshot.View().Root().Path()
+	return true, filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if d.IsDir() {
+			name := d.Name()
+			mod := filepath.Join(path, "go.mod")
+			if path != root && (name == "vendor" || name == "node_modules" || ignoredByGo(name) || exists(mod) && !slices.Contains(mods, protocol.URIFromPath(mod))) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		uri := protocol.URIFromPath(path)
+		if _, done := all[uri]; done || !strings.HasSuffix(path, ".go") {
+			return nil
+		}
+		fh, err := snapshot.ReadFile(ctx, uri)
+		if err != nil {
+			return nil
+		}
+		ds, err := outsideBuild(ctx, snapshot, fh, nil, false)
+		all[uri] = onlySyntax(ds)
+		return err
+	})
 }
 
 // diagnoseC reports on the C files that belong to packages.
@@ -456,6 +521,23 @@ func diagnoseC(ctx context.Context, snapshot *cache.Snapshot, all diagMap) error
 	return nil
 }
 
+// ownLibrary reports whether a file is part of a standard library that comes with the project, such as
+// src/runtime of TinyGo. Only the project's own compiler builds that.
+func ownLibrary(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	dir := root
+	for _, part := range strings.Split(filepath.Dir(rel), string(filepath.Separator)) {
+		dir = filepath.Join(dir, part)
+		if part == "src" && exists(filepath.Join(dir, "runtime")) && exists(filepath.Join(dir, "reflect")) && !exists(filepath.Join(dir, "go.mod")) {
+			return true
+		}
+	}
+	return false
+}
+
 func ignoredByGo(rel string) bool {
 	return slices.ContainsFunc(strings.Split(filepath.ToSlash(rel), "/"), func(part string) bool {
 		return part == "testdata" || part != "" && (part[0] == '_' || part[0] == '.')
@@ -484,7 +566,7 @@ func (s *server) ignoredFiles(ctx context.Context, views []*cache.View) []protoc
 			}
 			rel, err := filepath.Rel(root, path)
 			uri := protocol.URIFromPath(path)
-			if err == nil && ignoredByGo(rel) || cache.SemadexAlone(ctx, s.session, v, uri) {
+			if err == nil && ignoredByGo(rel) || ownLibrary(root, path) || cache.SemadexAlone(ctx, s.session, v, uri) {
 				out = append(out, uri)
 			}
 			return nil
@@ -529,7 +611,7 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 		}
 		return !slices.ContainsFunc(files, func(u protocol.DocumentURI) bool {
 			rel, err := filepath.Rel(snapshot.View().Root().Path(), u.Path())
-			return !snapshot.IgnoredFile(u) && !(err == nil && ignoredByGo(rel)) // open files bring theirs
+			return !snapshot.IgnoredFile(u) && !(err == nil && ignoredByGo(rel)) && !ownLibrary(snapshot.View().Root().Path(), u.Path()) // open files bring theirs
 		})
 	})
 	for _, mp := range mps {
@@ -566,7 +648,7 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 			}
 			files := mp.CompiledGoFiles
 			for _, uri := range files {
-				types[uri] = withoutGuesses(snapshot, mp, types[uri])
+				types[uri] = missingFolder(ctx, snapshot, withoutGuesses(snapshot, mp, types[uri]))
 			}
 			if cache.SemadexCFailed(mp) {
 				files = slices.Clone(files)
@@ -579,7 +661,7 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 			}
 			for _, uri := range files {
 				if _, done := found[uri]; !done && uri.Path() != "" {
-					found[uri] = advice(ctx, snapshot, uri, golang.CombineDiagnostics(types[uri], analysis[uri]))
+					found[uri] = advice(ctx, snapshot, uri, golang.CombineDiagnostics(types[uri], unlessTorn(types[uri], analysis[uri])))
 					if _, ok := all[uri]; !ok {
 						all[uri] = nil // checked, and clean so far
 					}
@@ -621,8 +703,17 @@ func syntaxErrors(mp *metadata.Package, types diagMap) bool {
 // withoutGuesses leaves out what the type checker concludes from constants that it doesn't know, as
 // the C compiler failed on the package that has them: that all of them are the same.
 func withoutGuesses(snapshot *cache.Snapshot, mp *metadata.Package, ds []*cache.Diagnostic) []*cache.Diagnostic {
+	var unknown []string // packages with types that the C compiler was to tell
 	guess := func(d *cache.Diagnostic) bool {
-		return d.Code == "UnusedImport" || (d.Code == "DuplicateLitKey" || d.Code == "DuplicateCase") && strings.Contains(d.Message, " unknown ")
+		switch d.Code {
+		case "UnusedImport":
+			return true
+		case "DuplicateLitKey", "DuplicateCase":
+			return strings.Contains(d.Message, " unknown ")
+		case "IncompatibleAssign", "InvalidConversion", "InvalidIndex":
+			return unknown == nil || slices.ContainsFunc(unknown, func(pkg string) bool { return strings.Contains(d.Message, pkg+".") })
+		}
+		return false
 	}
 	if !slices.ContainsFunc(ds, guess) {
 		return ds
@@ -630,18 +721,101 @@ func withoutGuesses(snapshot *cache.Snapshot, mp *metadata.Package, ds []*cache.
 	failed := cache.SemadexCFailed(mp)
 	for _, id := range mp.DepsByPkgPath {
 		if dep := snapshot.Metadata(id); dep != nil {
-			failed = failed || cache.SemadexCFailed(dep)
+			if cache.SemadexCFailed(dep) {
+				failed = true
+				unknown = append(unknown, string(dep.Name))
+			}
 		}
 	}
-	if !failed {
+	if !failed || !slices.ContainsFunc(ds, guess) {
 		return ds
 	}
-	return slices.DeleteFunc(slices.Clone(ds), guess)
+	if unknown == nil {
+		unknown = []string{}
+	}
+	own := cache.SemadexCFailed(mp)
+	out := slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool {
+		return guess(d) || own && d.Code == "InvalidConversion" // often to a type made of a C one
+	})
+	if len(unknown) > 0 {
+		// Say once what is not known.
+		first := *ds[slices.IndexFunc(ds, guess)]
+		first.Code, first.CodeHref, first.Severity, first.SuggestedFixes, first.BundledFixes, first.Related, first.Tags = "", "", protocol.SeverityWarning, nil, nil, nil, nil
+		first.Message = fmt.Sprintf("the C code of %s doesn't compile here, so what this file does with it was not checked", strings.Join(slices.Sorted(slices.Values(unknown)), ", "))
+		out = append(out, &first)
+	}
+	return out
+}
+
+// missingFolder explains an import that fails because go.mod replaces its module with a folder that
+// is not there, such as a submodule that was not fetched; `go get` would not help.
+func missingFolder(ctx context.Context, snapshot *cache.Snapshot, ds []*cache.Diagnostic) []*cache.Diagnostic {
+	if !slices.ContainsFunc(ds, func(d *cache.Diagnostic) bool { return d.Code == "BrokenImport" }) {
+		return ds
+	}
+	missing := missingReplacements(ctx, snapshot)
+	if len(missing) == 0 {
+		return ds
+	}
+	ds = slices.Clone(ds)
+	for i, d := range ds {
+		if d.Code != "BrokenImport" {
+			continue
+		}
+		rest, _ := strings.CutPrefix(d.Message, "could not import ")
+		path, _, _ := strings.Cut(rest, " ")
+		for _, r := range missing {
+			if path == r.Old.Path || strings.HasPrefix(path, r.Old.Path+"/") {
+				other := *d
+				other.Message = fmt.Sprintf("could not import %s (go.mod replaces its module with %s, which does not exist)", path, r.New.Path)
+				other.SuggestedFixes, other.BundledFixes = nil, nil
+				ds[i] = &other
+				break
+			}
+		}
+	}
+	return ds
+}
+
+// missingReplacements returns what go.mod files replace with folders that have no module.
+func missingReplacements(ctx context.Context, snapshot *cache.Snapshot) (out []*modfile.Replace) {
+	for _, uri := range snapshot.View().ModFiles() {
+		fh, err := snapshot.ReadFile(ctx, uri)
+		if err != nil {
+			continue
+		}
+		pm, err := snapshot.ParseMod(ctx, fh)
+		if err != nil {
+			continue
+		}
+		for _, r := range pm.File.Replace {
+			dir := filepath.FromSlash(r.New.Path)
+			if r.New.Version != "" {
+				continue
+			}
+			if !filepath.IsAbs(dir) {
+				dir = filepath.Join(uri.DirPath(), dir)
+			}
+			if !exists(filepath.Join(dir, "go.mod")) {
+				out = append(out, r)
+			}
+		}
+	}
+	return out
 }
 
 // withoutC leaves out that C names are unknown, because the C code doesn't compile.
 func withoutC(ds []*cache.Diagnostic) []*cache.Diagnostic {
 	return slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool { return strings.HasPrefix(d.Message, "undefined: C.") })
+}
+
+// unlessTorn drops the advice for a file that has a syntax error: its code is not what it looks like.
+// Without the closing brace before it, a function would be unreachable code to remove.
+func unlessTorn(types, advice []*cache.Diagnostic) []*cache.Diagnostic {
+	if slices.ContainsFunc(types, func(d *cache.Diagnostic) bool { return d.Source == cache.ParseError }) {
+		return nil
+	}
+	return advice
 }
 
 func onlySyntax(ds []*cache.Diagnostic) []*cache.Diagnostic {

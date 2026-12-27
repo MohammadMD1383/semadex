@@ -23,7 +23,8 @@ type SemadexPlace struct {
 }
 
 // SemadexLibraryUses returns where the project uses what the packages declare, by package path and
-// by name in it, such as `T`, `T.Method` or `T.Field`.
+// by name in it, such as `T`, `T.Method` or `T.Field`. Under `implements T` are the types that
+// implement an interface with methods of their own.
 func SemadexLibraryUses(ctx context.Context, snapshot *cache.Snapshot, paths map[string]bool) (map[string]map[string][]SemadexPlace, error) {
 	all, err := snapshot.WorkspaceMetadata(ctx)
 	if err != nil {
@@ -65,6 +66,29 @@ func SemadexLibraryUses(ctx context.Context, snapshot *cache.Snapshot, paths map
 				}
 				return ""
 			}
+			add := func(path, name string, at SemadexPlace) {
+				if out[path] == nil {
+					out[path] = make(map[string][]SemadexPlace)
+				}
+				if list := out[path][name]; len(list) == 0 || list[len(list)-1] != at {
+					out[path][name] = append(list, at)
+				}
+			}
+			interfaces := make(map[*types.TypeName]*types.Interface)
+			for _, p := range pkg.Types().Imports() {
+				if !paths[p.Path()] {
+					continue
+				}
+				for _, name := range p.Scope().Names() {
+					if o, ok := p.Scope().Lookup(name).(*types.TypeName); ok && o.Exported() {
+						if n, ok := o.Type().(*types.Named); ok && n.TypeParams() == nil {
+							if i, ok := n.Underlying().(*types.Interface); ok && i.NumMethods() > 0 {
+								interfaces[o] = i
+							}
+						}
+					}
+				}
+			}
 			for _, pgf := range pkg.CompiledGoFiles() {
 				if seen[pgf.URI] {
 					continue
@@ -74,6 +98,13 @@ func SemadexLibraryUses(ctx context.Context, snapshot *cache.Snapshot, paths map
 					id, ok := n.(*ast.Ident)
 					if !ok {
 						continue
+					}
+					if t, ok := pkg.TypesInfo().Defs[id].(*types.TypeName); ok && !types.IsInterface(t.Type()) {
+						for o, i := range interfaces {
+							if implementsItself(t.Type(), i) {
+								add(o.Pkg().Path(), "implements "+o.Name(), SemadexPlace{pgf.URI.Path(), safetoken.Line(pgf.Tok, id.Pos())})
+							}
+						}
 					}
 					obj := pkg.TypesInfo().Uses[id]
 					if obj == nil || obj.Pkg() == nil || !paths[obj.Pkg().Path()] {
@@ -89,14 +120,7 @@ func SemadexLibraryUses(ctx context.Context, snapshot *cache.Snapshot, paths map
 					if name == "" {
 						continue
 					}
-					path := obj.Pkg().Path()
-					if out[path] == nil {
-						out[path] = make(map[string][]SemadexPlace)
-					}
-					at := SemadexPlace{pgf.URI.Path(), safetoken.Line(pgf.Tok, id.Pos())}
-					if list := out[path][name]; len(list) == 0 || list[len(list)-1] != at {
-						out[path][name] = append(list, at)
-					}
+					add(obj.Pkg().Path(), name, SemadexPlace{pgf.URI.Path(), safetoken.Line(pgf.Tok, id.Pos())})
 				}
 			}
 		}
@@ -138,4 +162,19 @@ func membersOf(p *types.Package, owners map[types.Object]string) {
 			}
 		}
 	}
+}
+
+// implementsItself reports whether a type implements the interface other than by embedding something
+// of the library, which would bring the methods that the interface gets later.
+func implementsItself(t types.Type, i *types.Interface) bool {
+	p := types.NewPointer(t)
+	if !types.Implements(p, i) {
+		return false
+	}
+	for m := range i.Methods() {
+		if o, _, _ := types.LookupFieldOrMethod(p, false, m.Pkg(), m.Name()); o != nil && o.Pkg() == m.Pkg() {
+			return false
+		}
+	}
+	return true
 }

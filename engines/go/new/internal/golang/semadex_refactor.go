@@ -154,7 +154,9 @@ func SemadexRefactorings(ctx context.Context, snapshot *cache.Snapshot, fh file.
 		if d, ok := funcDeclAt(f, loc.Range); ok {
 			add(opSignature, loc, d.signatureText(), "Change signature of %s; give new parameters and results a value for existing code, as in `(id int, ctx context.Context = context.TODO()) (string, error = nil)`", id.Name)
 			if cur.ParentEdgeKind() == edge.FuncDecl_Name && d.body != nil {
-				plain(opInlineAll, "Inline every call of %s and delete it")
+				if d.obj.Signature().Recv() == nil || d.obj.Signature().TypeParams().Len() == 0 { // else see refactor/inline
+					plain(opInlineAll, "Inline every call of %s and delete it")
+				}
 				if testable(f, d.obj) {
 					plain(opAddTest, "Write a test for %s, with a table for its cases")
 				}
@@ -171,7 +173,7 @@ func SemadexRefactorings(ctx context.Context, snapshot *cache.Snapshot, fh file.
 				}
 			}
 		}
-		if _, _, ok := encapsulated(f, cur, id); ok && (!id.IsExported() || cur.Parent().Node().(*ast.Field).Tag == nil) {
+		if _, _, ok := encapsulated(f, cur, id); ok && (!id.IsExported() || tagBeside(cur) == "") {
 			get := withFirst(id.Name, unicode.ToUpper)
 			if id.IsExported() {
 				add(opEncapsulate, loc, get+", Set"+get, "Hide the field %s behind a getter and a setter, everywhere", id.Name)
@@ -992,6 +994,22 @@ func (c *changeSet) inlineAll(f *changeFile, cur inspector.Cursor, id *ast.Ident
 	return out, nil
 }
 
+// semadexReceiver is receiverName for a function that is not at hand as syntax.
+func semadexReceiver(fn *types.Func) string {
+	recv := fn.Signature().Recv()
+	if recv == nil {
+		return ""
+	}
+	t := types.Unalias(recv.Type())
+	if p, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(p.Elem())
+	}
+	if named, ok := t.(*types.Named); ok {
+		return named.Obj().Name()
+	}
+	return ""
+}
+
 func receiverName(d *ast.FuncDecl) string {
 	if d.Recv.NumFields() == 0 {
 		return ""
@@ -1560,4 +1578,50 @@ func SemadexIsNil(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle,
 		return false
 	}
 	return strings.Trim(string(pgf.Src[pgf.Tok.Offset(start):pgf.Tok.Offset(end)]), " \t\n:,;") == "nil"
+}
+
+// semadexBound reports what binds statements to the function they are in, so that they would do
+// something else in a function of their own: a deferred call would run at the end of that one, with a
+// lock released too early, and recover only works in the deferred function itself.
+func semadexBound(pgf *parsego.File, info *types.Info, first, last inspector.Cursor) error {
+	var typ *ast.FuncType
+	var body *ast.BlockStmt
+	for c := range first.Enclosing((*ast.FuncDecl)(nil), (*ast.FuncLit)(nil)) {
+		switch n := c.Node().(type) {
+		case *ast.FuncDecl:
+			typ, body = n.Type, n.Body
+		case *ast.FuncLit:
+			typ, body = n.Type, n.Body
+		}
+		break
+	}
+	if body == nil {
+		return nil
+	}
+	// At the end of the function both end at the same time, but a deferred function could still
+	// change a result that has a name.
+	named := typ.Results != nil && len(typ.Results.List) > 0 && len(typ.Results.List[0].Names) > 0
+	atEnd := first.Parent().Node() == body && last.Node() == body.List[len(body.List)-1] && !named
+	var err error
+	for _, s := range body.List {
+		ast.Inspect(s, func(n ast.Node) bool {
+			if n == nil || err != nil || n.End() <= first.Node().Pos() || last.Node().End() <= n.Pos() {
+				return false
+			}
+			switch n := n.(type) {
+			case *ast.FuncLit:
+				return false
+			case *ast.DeferStmt:
+				if n.Pos() >= first.Node().Pos() && !atEnd {
+					err = fmt.Errorf("`defer` at line %d would run at the end of the new function, not of this one; select up to the end of the function, or leave it out", pgf.Tok.Line(n.Pos()))
+				}
+			case *ast.CallExpr:
+				if id, ok := n.Fun.(*ast.Ident); ok && info.Uses[id] == types.Universe.Lookup("recover") && n.Pos() >= first.Node().Pos() {
+					err = fmt.Errorf("`recover` at line %d would do nothing in another function than the deferred one", pgf.Tok.Line(n.Pos()))
+				}
+			}
+			return true
+		})
+	}
+	return err
 }

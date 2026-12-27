@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/golang"
 	"golang.org/x/tools/gopls/internal/protocol"
 )
@@ -150,7 +151,7 @@ func (s *server) coverageTask(ctx context.Context, cwd string, args []string) (*
 			if err != nil {
 				return nil, err
 			}
-			g, err := golang.SemadexUses(ctx, snapshot)
+			g, err := golang.SemadexUses(ctx, []string{v.Root().Path()}, func(add func(*cache.Snapshot) error) error { return add(snapshot) })
 			release()
 			if err != nil {
 				return nil, err
