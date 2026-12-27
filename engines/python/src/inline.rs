@@ -447,6 +447,14 @@ fn function(db: &ProjectDatabase, s: &Source, range: TextRange) -> Result<Change
     {
         return Err(format!("{place}: this may call it, but the type before `.{name}` is unknown"));
     }
+    // `get` may be any word, `make_cart` is this function.
+    let is_seen = f.class.is_some() || s.body().iter().any(|b| b.range() == f.function.range());
+    if is_seen
+        && name.trim_matches('_').contains('_')
+        && let Some(place) = crate::members::quoted(db, name).first()
+    {
+        return Err(format!("{place}: a string names it"));
+    }
     let roots = moving::roots(db, s.file);
     let module = |s: &Source| {
         let path = text::disk_path(db, s.file)?;

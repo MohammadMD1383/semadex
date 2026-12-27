@@ -670,6 +670,16 @@ fn protocol(db: &ProjectDatabase, s: &Source, m: &Members, name: &str) -> Result
     Ok(change)
 }
 
+/// Strings that are a name and nothing else: `getattr(x, "name")`, `__all__`. One for each file.
+pub fn quoted(db: &ProjectDatabase, name: &str) -> Vec<String> {
+    let quoted = [format!("\"{name}\""), format!("'{name}'")];
+    let place = |f: File| {
+        let at = quoted.iter().find_map(|q| source_text(db, f).as_str().find(q.as_str()))?;
+        Some(Source::new(db, f).place(text::size(at)))
+    };
+    db.project_files().filter_map(place).collect()
+}
+
 /// The function, method or class whose definition is selected by its name.
 fn defined_at<'a>(s: &'a Source, range: TextRange) -> Option<(String, &'a Stmt)> {
     let at = signature::chosen(s, range);
@@ -724,14 +734,7 @@ fn delete(db: &ProjectDatabase, s: &Source, range: TextRange) -> Result<Change, 
         places = signature::unknown_receivers(db, &name, &known);
     }
     if places.is_empty() {
-        // `getattr(x, "name")`, `__all__`.
-        let quoted = [format!("\"{name}\""), format!("'{name}'")];
-        for f in db.project_files() {
-            let t = source_text(db, f);
-            if let Some(i) = quoted.iter().find_map(|q| t.as_str().find(q.as_str())) {
-                places.push(Source::new(db, f).place(text::size(i)));
-            }
-        }
+        places = quoted(db, &name);
     }
     if !places.is_empty() {
         let more = if places.len() > 5 { format!(" and {} more", places.len() - 5) } else { String::new() };

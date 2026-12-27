@@ -542,9 +542,11 @@ impl Rename<'_> {
             let s = Source::new(self.db, *f);
             matches!(kind_at(&s, *r), Kind::Name | Kind::Parameter(_)) && scopes_around(&s, *r).iter().find(|a| a.names.iter().any(|(n, _)| *n == self.old)).is_some_and(|a| !a.is_class && !matches!(a.node, AnyNodeRef::ModModule(_)))
         });
-        let mut quoted = Vec::new();
+        let quoted;
         if !is_local && !self.places().iter().any(|(f, r)| matches!(kind_at(&Source::new(self.db, *f), *r), Kind::Parameter(_))) {
             quoted = self.mentions();
+        } else {
+            quoted = self.unpacked();
         }
         let mut change = Change::default();
         let mut told = Vec::new();
@@ -643,6 +645,53 @@ impl Rename<'_> {
             *is_protocol && names.is_subset(&mine) || own.iter().any(|(_, theirs, am_protocol, _)| *am_protocol && (theirs.is_subset(names) || theirs.is_subset(&with_above(p))))
         };
         others.iter().filter(is_told).map(|(.., place)| place.clone()).collect()
+    }
+
+    /// `f(**settings)` with `settings = {"size": 1}` near it, for a parameter `size` of `f`.
+    fn unpacked(&self) -> Vec<String> {
+        let mut functions: FxHashSet<String> = FxHashSet::default();
+        for (f, r) in self.places() {
+            let s = Source::new(self.db, f);
+            let Kind::Parameter(function) = kind_at(&s, r) else { continue };
+            let Some(found) = signature::function_at(s.body(), function.name.range()) else { continue };
+            functions.insert(match (function.name.as_str(), found.class) {
+                ("__init__" | "__new__", Some(c)) => c.name.to_string(),
+                (name, _) => name.to_string(),
+            });
+        }
+        if functions.is_empty() {
+            return vec![];
+        }
+        struct Finder<'a> {
+            old: &'a str,
+            unpacks: bool,
+            keys: Vec<TextRange>,
+        }
+        impl<'n> SourceOrderVisitor<'n> for Finder<'_> {
+            fn enter_node(&mut self, node: AnyNodeRef<'n>) -> TraversalSignal {
+                match node {
+                    AnyNodeRef::ExprCall(c) => self.unpacks |= c.arguments.keywords.iter().any(|k| k.arg.is_none() && !k.value.is_dict_expr()),
+                    AnyNodeRef::ExprDict(d) => self.keys.extend(d.items.iter().filter_map(|i| i.key.as_ref()?.as_string_literal_expr()).filter(|k| k.value.to_str() == self.old).map(|k| k.range())),
+                    _ => {}
+                }
+                TraversalSignal::Traverse
+            }
+        }
+        let quoted = [format!("\"{}\"", self.old), format!("'{}'", self.old)];
+        let files: Vec<File> = self.db.project_files().filter(|f| {
+            let t = source_text(self.db, *f);
+            let t = t.as_str();
+            t.contains("**") && quoted.iter().any(|q| t.contains(q)) && functions.iter().any(|n| text::has_word(t, n))
+        }).collect();
+        let (old, known) = (self.old.as_str(), &self.found);
+        let found = in_each(self.db, files, |db, file| {
+            let s = Source::new(db, file);
+            let mut f = Finder { old, unpacks: false, keys: vec![] };
+            s.body().iter().for_each(|b| f.visit_stmt(b));
+            f.keys.retain(|k| f.unpacks && !known.iter().any(|(x, r)| *x == file && k.contains_range(*r)));
+            f.keys.into_iter().map(|k| s.place(k.start())).collect::<Vec<_>>()
+        });
+        found.into_iter().flatten().collect()
     }
 
     /// `visit_Block` for a class `Block`, which `getattr(self, f"visit_{type(node).__name__}")` finds.

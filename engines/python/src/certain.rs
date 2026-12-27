@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
+use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_db::diagnostic::{Diagnostic, DiagnosticId, Severity};
 use ruff_db::file_revision::FileRevision;
 use ruff_db::files::File;
@@ -54,8 +55,8 @@ pub fn level(db: &ProjectDatabase, policy: &Policy, file: File, d: &Diagnostic) 
     let certain = !is_expected(db, file, range) && !is_skipped(db, file, range) && match name.as_str() {
         // `gettext` installs `_` for all modules.
         "unresolved-reference" => !is_given(db, &source_text(db, file).as_str()[range]) && !names_come_from_elsewhere(db, file, range) && !is_never_evaluated(db, file, range),
-        "import-not-found" => !is_optional(db, file, range) && !is_known_elsewhere(db, file, range) && (!has_nothing_installed(db, file) || is_of_project(db, file, range) || meant::by(db, file, d).is_some()),
-        "missing-module-member" => !is_for_another_system(db, file, d) && !is_optional(db, file, range) && !is_foreign_member(db, file, range),
+        "import-not-found" => !is_written_later(db, file, range) && !is_optional(db, file, range) && !is_known_elsewhere(db, file, range) && (!has_nothing_installed(db, file) || is_of_project(db, file, range) || meant::by(db, file, d).is_some()),
+        "missing-module-member" => !is_written_later(db, file, range) && !is_for_another_system(db, file, d) && !is_optional(db, file, range) && !is_foreign_member(db, file, range),
         "missing-attribute" => !is_for_another_system(db, file, d) && is_missing_everywhere(db, file, range),
         "too-many-positional-arguments" | "missing-argument" | "unknown-argument" | "parameter-already-assigned" | "positional-only-parameter-as-kwarg"
         | "abstract-class-instantiation" => {
@@ -395,8 +396,67 @@ pub const PACKAGES: &[(&str, &str)] = &[
     ("haystack", "haystack"), ("ldap", "python-ldap"), ("memcache", "python-memcached"), ("nacl", "pynacl"), ("pkg_resources", "setuptools"),
 ];
 
+/// Whether the build or a tool writes the module that isn't there, such as `_version.py`: git ignores it, or the settings name it.
+fn is_written_later(db: &ProjectDatabase, file: File, range: TextRange) -> bool {
+    let program = db.program_file(file);
+    let parsed = parsed_module(db, program.python_file(db)).load(db);
+    let above = ancestors(parsed.syntax().into(), range);
+    let model = SemanticModel::new(db, program);
+    let inside = |package: &str| {
+        let module = model.resolve_module(Some(package), 0)?;
+        let path = module.file(db)?.path(db).as_system_path()?;
+        path.file_stem().is_some_and(|n| n == "__init__").then(|| path.parent().map(SystemPath::to_path_buf))?
+    };
+    let whole = |name: &str| {
+        let (package, last) = name.rsplit_once('.')?;
+        Some(inside(package)?.join(last))
+    };
+    let alias = above.iter().find_map(|n| if let AnyNodeRef::Alias(a) = n { Some(a.name.as_str()) } else { None });
+    let path = above.iter().find_map(|n| if let AnyNodeRef::StmtImportFrom(i) = n { Some(*i) } else { None }).map_or_else(
+        || whole(alias?),
+        |i| {
+            let folder = || text::disk_path(db, file)?.ancestors().nth(i.level as usize).map(SystemPath::to_path_buf);
+            match (&i.module, i.level) {
+                // `from . import _version`, `from package import _version`.
+                (None, _) => Some(folder()?.join(alias?)),
+                (Some(m), 0) => match (whole(m), alias) {
+                    (Some(path), _) if !path.as_std_path().is_dir() && !path.with_extension("py").as_std_path().exists() => Some(path),
+                    (_, Some(alias)) => Some(inside(m)?.join(alias)),
+                    _ => None,
+                },
+                (Some(m), _) => Some(folder()?.join(m.replace('.', "/"))),
+            }
+        },
+    );
+    let Some(path) = path.map(|p| SystemPathBuf::from(format!("{p}.py"))) else { return false };
+    if path.as_std_path().exists() || !path.starts_with(db.project().root(db)) {
+        return false;
+    }
+    for folder in path.ancestors().skip(1) {
+        let says = |name: &str| std::fs::read_to_string(folder.join(name).as_std_path()).ok();
+        let own = path.strip_prefix(folder).map(|p| p.as_str().to_string()).unwrap_or_default();
+        if ["pyproject.toml", "setup.cfg", "setup.py"].iter().filter_map(|n| says(n)).any(|t| own.contains('/') && t.contains(&own)) {
+            return true;
+        }
+        let list = folder.join(".gitignore");
+        if list.as_std_path().is_file() {
+            let (list, _) = ignore::gitignore::Gitignore::new(list.as_std_path());
+            if list.matched_path_or_any_parents(path.as_std_path(), false).is_ignore() {
+                return true;
+            }
+        }
+        if folder.join(".git").as_std_path().exists() {
+            break;
+        }
+    }
+    false
+}
+
 /// Why a module isn't found, to stand behind "Cannot resolve imported module".
 pub fn why_missing(db: &ProjectDatabase, file: File, range: TextRange) -> String {
+    if is_written_later(db, file, range) {
+        return ": the build writes this file, and it isn't there yet".to_string();
+    }
     let program = db.program_file(file);
     let parsed = parsed_module(db, program.python_file(db)).load(db);
     let module = ancestors(parsed.syntax().into(), range).iter().find_map(|n| match n {
@@ -1065,14 +1125,31 @@ struct Together {
 fn together(db: &dyn Db) -> Together {
     let mut all = Together::default();
     let mut once: FxHashSet<&Name> = FxHashSet::default();
+    // A file can take the other name from elsewhere: `oracle.NVARCHAR2` for `NVARCHAR2 = NVARCHAR`.
+    let mut aliases: FxHashMap<&Name, Vec<&Name>> = FxHashMap::default();
+    for f in &db.project().files(db) {
+        for (alias, of) in names(db, db.program_file(f)).aliases.iter().filter(|(alias, of)| alias != of) {
+            let all = aliases.entry(alias).or_default();
+            if !all.contains(&of) {
+                all.push(of);
+            }
+        }
+    }
     for f in &db.project().files(db) {
         let names = names(db, db.program_file(f));
         for (n, (class, bases)) in names.classes_with_bases.iter().enumerate() {
             all.classes.insert(class.clone());
             for b in bases {
                 all.by_base.entry(b.clone()).or_default().push((f, n, false));
-                for (_, of) in names.aliases.iter().filter(|(alias, of)| alias == b && of != b) {
-                    all.by_base.entry(of.clone()).or_default().push((f, n, true));
+                let mut open: Vec<&Name> = vec![b];
+                let mut i = 0;
+                while i < open.len() {
+                    let more: Vec<&Name> = aliases.get(open[i]).into_iter().flatten().filter(|n| !open.contains(n)).copied().collect();
+                    open.extend(more);
+                    i += 1;
+                }
+                for of in &open[1..] {
+                    all.by_base.entry((*of).clone()).or_default().push((f, n, true));
                 }
             }
         }
