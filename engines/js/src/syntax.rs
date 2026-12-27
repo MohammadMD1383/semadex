@@ -8,21 +8,38 @@ use tsrs_core::ScriptKind;
 use tsrs_core::arena::Region;
 
 pub fn errors(file: &Path, source: &str) -> Vec<Value> {
-    let kind = match file.extension().and_then(|e| e.to_str()) {
-        Some("tsx") => ScriptKind::TSX,
-        Some("jsx" | "js" | "mjs" | "cjs") => ScriptKind::JSX,
-        _ => ScriptKind::TS,
+    let translated = (!crate::flow::is_translated(source)).then(|| crate::flow::for_syntax(file, source)).flatten();
+    let (parse_text, kind) = match &translated {
+        Some((ts, _)) => (ts.as_str(), ScriptKind::TSX),
+        None if crate::flow::is_translated(source) => (source, ScriptKind::TSX),
+        None => (
+            source,
+            match file.extension().and_then(|e| e.to_str()) {
+                Some("tsx") => ScriptKind::TSX,
+                Some("jsx" | "js" | "mjs" | "cjs") => ScriptKind::JSX,
+                _ => ScriptKind::TS,
+            },
+        ),
     };
     // Everything the parser allocates is freed with the region.
     let region = Region::new(64 << 10);
     let _scope = region.enter();
     let options = SourceFileParseOptions { file_name: file.to_string_lossy().into_owned(), ..Default::default() };
-    let parsed = tsrs_parser::parse_source_file_owned(options, source.to_owned(), kind);
-    let found = parsed.diagnostics().iter().map(|d| {
-        let (start, end) = (d.pos().unwrap_or(0) as usize, d.end().unwrap_or(0) as usize);
-        json!({"range": text::range(source, start, end), "severity": 1, "code": d.code(), "source": "ts", "message": d.localize()})
-    });
-    found.collect()
+    let parsed = tsrs_parser::parse_source_file_owned(options, parse_text.to_owned(), kind);
+    let mut found: Vec<Value> = parsed
+        .diagnostics()
+        .iter()
+        .map(|d| {
+            let (start, end) = (d.pos().unwrap_or(0) as usize, d.end().unwrap_or(0) as usize);
+            json!({"range": text::range(parse_text, start, end), "severity": 1, "code": d.code(), "source": "ts", "message": d.localize()})
+        })
+        .collect();
+    if let Some((ts, map)) = &translated {
+        for d in &mut found {
+            crate::flow::map_syntax_diag(source, ts, map, d);
+        }
+    }
+    found
 }
 
 #[cfg(test)]

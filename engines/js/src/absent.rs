@@ -7,7 +7,6 @@ use crate::manifests::Repository;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -260,21 +259,11 @@ pub fn forgive(e: &Engine, file: &Path, problems: &mut Vec<Value>) {
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).extend(told.into_iter().cloned());
 }
 
-/// Whether there were files with Flow types since the last time.
-static FLOW: AtomicBool = AtomicBool::new(false);
-
-pub fn leave_out_flow() {
-    FLOW.store(true, Ordering::Relaxed);
-}
-
 static GENERATED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 static PENDING: Mutex<Vec<Arc<Absent>>> = Mutex::new(Vec::new());
 
 /// Tells what was left out since the last time, with one note for all that one command installs.
 pub fn tell(e: &Engine) {
-    if FLOW.swap(false, Ordering::Relaxed) {
-        e.note("files with Flow types were not checked: that is another language, with its own `flow check`");
-    }
     let mut all = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
     all.sort_by(|a, b| a.dir.cmp(&b.dir));
     all.dedup_by(|a, b| a.dir == b.dir);

@@ -86,7 +86,15 @@ pub fn run(e: &Engine) -> Answer {
         told.push(format!("tsc checked {}", count(checked, "package")));
     }
 
-    let plain: Vec<&PathBuf> = files.iter().filter(|f| ending(f, &["js", "mjs", "cjs"])).collect();
+    let (flow_problems, flow_notes, flow_checked) = crate::flow::verify_projects(root, &files);
+    problems.extend(flow_problems);
+    notes.extend(flow_notes);
+    if flow_checked > 0 {
+        told.push(format!("flow checked {}", count(flow_checked, "project")));
+    }
+
+    let under_flow = |f: &Path| f.ancestors().skip(1).take_while(|d| d.starts_with(root)).any(|d| d.join(".flowconfig").is_file());
+    let plain: Vec<&PathBuf> = files.iter().filter(|f| ending(f, &["js", "mjs", "cjs"]) && !under_flow(f)).collect();
     if !plain.is_empty() {
         let asked: Vec<_> = plain.iter().map(|f| json!([f, kind(f, root)])).collect();
         let node = Command::new("node").args(["--experimental-vm-modules", "--no-warnings", "-e", READER]).current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();

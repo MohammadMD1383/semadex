@@ -60,7 +60,7 @@ fn configured(file: &Path, root: &Path) -> Option<&'static Tool> {
 pub fn with_project_tool(e: &Engine, uri: &str) -> Option<Result<Value, Value>> {
     let file = text::path_of(uri)?;
     let tool = configured(&file, e.root())?;
-    let content = e.text(uri)?;
+    let content = e.orig_text(uri)?;
     Some(run(tool, e.root(), &file, &content).map_err(failure).map(|new| {
         if new == content { json!([]) } else { json!([{"range": text::range(&content, 0, content.len()), "newText": new}]) }
     }))

@@ -252,34 +252,6 @@ pub fn leave_out_used(e: &crate::Engine, uri: &str, items: &mut Vec<Value>) {
     items.retain(|_| !used.next().unwrap_or(false));
 }
 
-/// Whether the project is made with Flow. Not each file of it says so.
-pub fn has_flow(root: &Path) -> bool {
-    root.join(".flowconfig").is_file() || std::fs::read_to_string(root.join("package.json")).is_ok_and(|t| t.contains("\"flow-bin\"") || t.contains("\"hermes-parser\""))
-}
-
-/// Flow is another language, whose types tsrs reads as mistakes. The mark stands in the first comment.
-pub fn is_flow(text: &str) -> bool {
-    // With `@noflow` it has them, too, only unchecked.
-    let mark = |t: &str| t.replace("@noflow", "@flow").split("@flow").skip(1).any(|r| r.is_empty() || r.starts_with(char::is_whitespace));
-    let mut rest = text.trim_start();
-    if rest.starts_with("#!") {
-        rest = rest.split_once('\n').map_or("", |r| r.1).trim_start();
-    }
-    loop {
-        let (comment, after) = if rest.starts_with("//") {
-            rest.split_once('\n').unwrap_or((rest, ""))
-        } else if rest.starts_with("/*") {
-            rest.split_once("*/").unwrap_or((rest, ""))
-        } else {
-            return false;
-        };
-        if mark(comment) {
-            return true;
-        }
-        rest = after.trim_start();
-    }
-}
-
 pub fn errors(e: &crate::Engine, f: &mut File) -> Vec<Value> {
     let mut out = Vec::new();
     let plain = ast::is_plain_js_file(Some(f.file), f.program.options().check_js);
@@ -290,7 +262,7 @@ pub fn errors(e: &crate::Engine, f: &mut File) -> Vec<Value> {
             out.push(json!({"range": text::range(f.text, at.start, at.end), "severity": if plain { 1 } else { 2 }, "source": lint::SOURCE, "code": "no-invalid-regexp", "message": format!("this pattern throws when it runs: {why}")}));
         }
     }
-    if !ast::is_plain_js_file(Some(f.file), f.program.options().check_js) || is_flow(f.text) || crate::uncovered::is_sample(e.root(), Path::new(f.file.file_name())) {
+    if !ast::is_plain_js_file(Some(f.file), f.program.options().check_js) || crate::flow::is_translated(f.text) || crate::uncovered::is_sample(e.root(), Path::new(f.file.file_name())) {
         return out;
     }
     let mut all = f.checker.get_diagnostics_exported(&Context::background(), f.file);

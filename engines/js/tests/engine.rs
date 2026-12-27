@@ -2303,7 +2303,7 @@ fn what_surely_fails_in_plain_javascript_is_found() {
     assert_eq!(found(&of("/other.js"), "other.js"), ["3 2304 warning"]);
     let one = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": e.uri("a.js")}}));
     assert_eq!(found(&one["items"], "a.js"), wanted);
-    assert_eq!(of("/flow.js"), json!([]));
+    assert_eq!(found(&of("/flow.js"), "flow.js"), ["5 2339 error"]);
     // Like another name, which TypeScript only hints at.
     let near = of("/near.js");
     assert_eq!(found(&near, "near.js"), ["5 2552 error", "6 2304 error", "7 18050 error"]);
@@ -3502,3 +3502,327 @@ fn references_from_an_import_exclude_the_original_declaration() {
     let found = references(&mut e, "b.ts", "look();");
     assert_eq!(found, ["a.ts:2", "b.ts:2"]);
 }
+
+#[test]
+fn flow_types_are_checked_with_suppressions_and_flowconfig_rules() {
+    let mut e = Engine::on(&[
+        (
+            ".flowconfig",
+            "[ignore]\n.*/ignored/.*\n\n[untyped]\n.*/untyped\\.js$\n\n[options]\nall=true\nsuppress_comment=\\\\(.\\\\|\\n\\\\)*\\\\$CustomSuppress\n",
+        ),
+        (
+            "src/valid.js",
+            "// @flow strict\n\
+             export opaque type UserId: string = string;\n\
+             export type User = {| +name: string, age: ?number, role?: mixed |};\n\
+             export type Admin = {| ...User, level: number |};\n\
+             export type Mapper = (string, ?number, ...Array<boolean>) => boolean;\n\
+             export enum Status of string { Ok = 'ok', Err = 'err', ... }\n\
+             export function id<+T: { id: string }>(x: T): T { return (x: any); }\n\
+             export function isStr(x: mixed): %checks { return typeof x === 'string'; }\n\
+             export type RO = $ReadOnly<User>;\n\
+             export type PartialUser = $Shape<User>;\n\
+             export type UserKey = $Keys<User>;\n\
+             export type SureString = $NonMaybeType<?string>;\n\
+             export type Diffed = $Diff<Admin, User>;\n\
+             export class Box { value: number; constructor(v: number) { this.value = v; } }\n\
+             export type BoxCtor = Class<Box>;\n\
+             /*:: type CommentOnly = {| count: number |}; */\n\
+             export function fromComment(c /*: CommentOnly */) /*: number */ { return c.count; }\n\
+             export function useAll(a: Admin, k: UserKey, s: SureString, d: Diffed, C: BoxCtor): number {\n\
+               const ok: Status = Status.Ok;\n\
+               const m: Mapper = (t, n) => t.length > (n ?? 0);\n\
+               const p: PartialUser = { name: a.name };\n\
+               const r: RO = a;\n\
+               return a.name.length + d.level + k.length + s.length + new C(1).value + (ok === Status.Ok && m(p.name ?? '', 1) && isStr(r.name) ? 1 : 0);\n\
+             }\n",
+        ),
+        (
+            "src/errors.js",
+            "// @flow\n\
+             import type { User, UserKey, SureString } from './valid';\n\
+             export function bad(u: User): number {\n\
+               u.name = 'changed';\n\
+               const n = u.age.toFixed(1);\n\
+               const missing = u.nope;\n\
+               // $FlowFixMe[incompatible-type]\n\
+               const ok1: number = 'suppressed';\n\
+               // $FlowExpectedError\n\
+               const ok2: number = 'also suppressed';\n\
+               // $CustomSuppress\n\
+               const ok3: number = 'custom suppressed';\n\
+               const badKey: UserKey = 'not_a_key';\n\
+               const badNull: SureString = null;\n\
+               return n.length + missing + ok1 + ok2 + ok3 + badKey.length + badNull.length;\n\
+             }\n",
+        ),
+        (
+            "src/unmarked.js",
+            "export function add(a: number, b: number): number { return a + b; }\nexport const wrong: number = add('no', 1);\n",
+        ),
+        ("src/noflow.js", "// @noflow\nexport const ignored: number = 'not checked';\n"),
+        ("src/untyped.js", "// @flow\nexport const untyped: number = 'not checked';\n"),
+        ("ignored/skip.js", "// @flow\nexport const skipped: number = 'not checked';\n"),
+    ]);
+    let r = e.ask("workspace/diagnostic", json!({"previousResultIds": []}));
+    let items_of = |suffix: &str| -> Vec<Value> {
+        r["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["uri"].as_str().unwrap().ends_with(suffix))
+            .map(|i| i["items"].as_array().unwrap().clone())
+            .unwrap_or_default()
+    };
+    let errs_of = |suffix: &str| -> Vec<(u64, i64)> {
+        let mut out: Vec<(u64, i64)> = items_of(suffix)
+            .into_iter()
+            .filter(|d| d["severity"] == 1)
+            .map(|d| (d["range"]["start"]["line"].as_u64().unwrap() + 1, d["code"].as_i64().unwrap_or(0)))
+            .collect();
+        out.sort();
+        out
+    };
+    assert_eq!(errs_of("/src/valid.js"), vec![], "valid Flow file had errors: {:?}", items_of("/src/valid.js"));
+    let bad = errs_of("/src/errors.js");
+    // Lines 4 (readonly u.name), 5 (u.age possibly null/undefined), 6 (u.nope missing),
+    // 13 (UserKey mismatch), 14 (SureString null mismatch). Suppressed lines 8, 10, 12 must not appear.
+    let bad_lines: Vec<u64> = bad.iter().map(|(l, _)| *l).collect();
+    assert!(bad_lines.contains(&4), "expected readonly error on line 4: {bad:?}");
+    assert!(bad_lines.contains(&5), "expected nullability error on line 5: {bad:?}");
+    assert!(bad_lines.contains(&6), "expected missing property error on line 6: {bad:?}");
+    assert!(bad_lines.contains(&13), "expected $Keys error on line 13: {bad:?}");
+    assert!(bad_lines.contains(&14), "expected $NonMaybeType error on line 14: {bad:?}");
+    assert!(!bad_lines.contains(&8) && !bad_lines.contains(&10) && !bad_lines.contains(&12), "suppressed lines leaked: {bad:?}");
+    // `all=true` checks unmarked.js without `@flow` pragma.
+    assert!(!errs_of("/src/unmarked.js").is_empty(), "all=true should check unmarked.js");
+    // `@noflow`, `[untyped]`, and `[ignore]` files report no errors.
+    assert_eq!(errs_of("/src/noflow.js"), vec![]);
+    assert_eq!(errs_of("/src/untyped.js"), vec![]);
+    assert_eq!(errs_of("/ignored/skip.js"), vec![]);
+}
+
+#[test]
+fn flow_config_libs_name_mapper_and_js_flow_declarations() {
+    let mut e = Engine::on(&[
+        (
+            ".flowconfig",
+            "[libs]\nflow-typed\n\n[options]\nmodule.name_mapper='^@shared/\\(.*\\)$' -> '<PROJECT_ROOT>/shared/\\1'\n",
+        ),
+        (
+            "flow-typed/globals.js",
+            "declare class RuntimeEnv {\n  static port(): number;\n}\n\
+             declare module 'virtual-pkg' {\n  declare export function compute(n: number): string;\n}\n",
+        ),
+        ("shared/util.js", "// @flow\nexport function double(n: number): number { return n * 2; }\n"),
+        ("lib/calc.js", "export function sum(a, b) { return { total: a + b }; }\n"),
+        (
+            "lib/calc.js.flow",
+            "// @flow\nexport type Sum = {| total: number |};\ndeclare export function sum(a: number, b: number): Sum;\n",
+        ),
+        (
+            "src/app.js",
+            "// @flow\n\
+             import { double } from '@shared/util';\n\
+             import { compute } from 'virtual-pkg';\n\
+             import { sum, type Sum } from '../lib/calc';\n\
+             export const port: number = RuntimeEnv.port();\n\
+             export const doubled: number = double(port);\n\
+             export const label: string = compute(doubled);\n\
+             export const ok: Sum = sum(1, 2);\n\
+             export const bad: number = compute(1);\n\
+             export const badSum = sum('wrong', 2);\n",
+        ),
+    ]);
+    let diag = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": e.uri("src/app.js")}}));
+    let err_lines: Vec<u64> = diag["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["severity"] == 1)
+        .map(|d| d["range"]["start"]["line"].as_u64().unwrap() + 1)
+        .collect();
+    assert!(err_lines.contains(&9), "expected error on compute(1) assigned to number: {diag}");
+    assert!(err_lines.contains(&10), "expected error on sum('wrong', 2): {diag}");
+    assert!(!err_lines.iter().any(|l| *l <= 8), "valid lines 1-8 had errors: {diag}");
+
+    // Go-to-definition on `sum` lands in `lib/calc.js.flow` (never virtual `.d.ts`) at line 3.
+    let def = e.at("textDocument/definition", "src/app.js", "sum(1, 2)", json!({}));
+    assert_eq!(e.places(&def), ["lib/calc.js.flow:3"], "{def}");
+
+    // Go-to-definition on `double` through `module.name_mapper` lands in `shared/util.js`.
+    let def_util = e.at("textDocument/definition", "src/app.js", "double(port)", json!({}));
+    assert_eq!(e.places(&def_util), ["shared/util.js:2"], "{def_util}");
+}
+
+#[test]
+fn flow_navigation_rename_hierarchy_completion_and_live_edits() {
+    let mut e = Engine::on(&[
+        (".flowconfig", "[options]\n"),
+        (
+            "types.js",
+            "// @flow\n\
+             export interface Named { +label: ?string }\n\
+             export class Base implements Named { label: ?string; id: number; constructor(id: number) { this.id = id; } }\n\
+             export class Child extends Base { extra: ?string; }\n\
+             export function format(prefix: ?string, item: Named, count: ?number): ?string { return item.label; }\n",
+        ),
+        (
+            "use.js",
+            "// @flow\n\
+             import { Child, format, type Named } from './types';\n\
+             const c = new Child(1);\n\
+             export const out: ?string = format(null, c, 2);\n\
+             export const check: Named = c;\n",
+        ),
+    ]);
+    // Definition of `format` (appears after `?string` expansion on line 4 of use.js).
+    let def = e.at("textDocument/definition", "use.js", "format(null", json!({}));
+    assert_eq!(e.places(&def), ["types.js:5"], "{def}");
+
+    // References to `format` from `types.js`.
+    assert_eq!(references(&mut e, "types.js", "format("), ["use.js:4"]);
+
+    // Hover on `item` (shifted right by `?string` expansion on line 5 of types.js).
+    let hover = e.at("textDocument/hover", "types.js", "item: Named", json!({}));
+    assert!(hover["contents"]["value"].as_str().unwrap_or("").contains("Named"), "{hover}");
+
+    // Document symbols and workspace symbols must not leak synthetic Flow helpers.
+    e.open("types.js");
+    let dsyms = e.ask("textDocument/documentSymbol", json!({"textDocument": {"uri": e.uri("types.js")}}));
+    let dnames = names(&dsyms, "name");
+    assert!(dnames.contains(&"Named".to_owned()) && dnames.contains(&"format".to_owned()), "{dnames:?}");
+    assert!(!dnames.iter().any(|n| n.starts_with("__flow_")), "{dnames:?}");
+    let wsyms = e.ask("workspace/symbol", json!({"query": "Child"}));
+    assert!(wsyms.as_array().unwrap().iter().any(|s| s["name"] == "Child" && s["location"]["uri"] == e.uri("types.js")), "{wsyms}");
+
+    // Type hierarchy on `Base`: supertype `Named`, subtype `Child`.
+    let item = e.at("textDocument/prepareTypeHierarchy", "types.js", "Base implements", json!({}))[0].clone();
+    let supers = e.ask("typeHierarchy/supertypes", json!({"item": item.clone()}));
+    let subs = e.ask("typeHierarchy/subtypes", json!({"item": item}));
+    assert_eq!(names(&supers, "name"), ["Named"], "{supers}");
+    assert_eq!(names(&subs, "name"), ["Child"], "{subs}");
+
+    // Rename `item` on line 5 (after `?string` expansion): must preserve original Flow syntax exactly.
+    let rename = e.at("textDocument/rename", "types.js", "item: Named", json!({"newName": "entry"}));
+    let after = e.applied("types.js", &rename);
+    assert!(
+        after.contains("export function format(prefix: ?string, entry: Named, count: ?number): ?string { return entry.label; }"),
+        "rename corrupted Flow syntax: {after}"
+    );
+
+    // Completion on `c.` offers fields from `Base` and `Child` without synthetic helpers.
+    let comp_text = "// @flow\nimport { Child } from './types';\nconst c = new Child(1);\nc.\n";
+    let uri = e.uri("use.js");
+    e.send(json!({"method": "textDocument/didChange", "params": {
+        "textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": comp_text}]}}));
+    let comp = e.ask("textDocument/completion", json!({"textDocument": {"uri": uri}, "position": {"line": 3, "character": 2}}));
+    let comp_items = comp.as_array().or_else(|| comp["items"].as_array()).unwrap();
+    let labels: Vec<&str> = comp_items.iter().filter_map(|i| i["label"].as_str()).collect();
+    assert!(labels.contains(&"label") && labels.contains(&"extra") && labels.contains(&"id"), "{labels:?}");
+    assert!(!labels.iter().any(|l| l.starts_with("__flow_")), "{labels:?}");
+
+    // Live edit toggling `@flow` on and off updates diagnostics cleanly.
+    e.send(json!({"method": "textDocument/didChange", "params": {
+        "textDocument": {"uri": uri, "version": 3}, "contentChanges": [{"text": "// @flow\nexport const x: number = 'oops';\n"}]}}));
+    let d1 = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    assert!(d1["items"].as_array().unwrap().iter().any(|d| d["severity"] == 1), "expected Flow error after live edit: {d1}");
+    e.send(json!({"method": "textDocument/didChange", "params": {
+        "textDocument": {"uri": uri, "version": 4}, "contentChanges": [{"text": "// @noflow\nexport const x: number = 'oops';\n"}]}}));
+    let d2 = e.ask("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    assert!(d2["items"].as_array().unwrap().is_empty(), "expected no errors after switching to @noflow: {d2}");
+}
+
+#[test]
+fn flow_graph_tasks_and_typescript_conversion() {
+    let mut e = Engine::on(&[
+        (".flowconfig", "[options]\n"),
+        ("package.json", r#"{"name": "flow-app", "main": "src/index.js"}"#),
+        (
+            "src/model.js",
+            "// @flow strict\n\
+             export opaque type Id: string = string;\n\
+             export type Item = {| +id: Id, title: ?string |};\n\
+             export function make(id: Id, title: ?string): $ReadOnly<Item> { return ({ id, title }: any); }\n\
+             export function unusedHelper(x: ?number): number { return x ?? 0; }\n",
+        ),
+        (
+            "src/view.js",
+            "// @flow\n\
+             import type { Item } from './model';\n\
+             export component Card(item: Item) { return <div>{item.title}</div>; }\n",
+        ),
+        (
+            "src/index.js",
+            "// @flow\n\
+             import { make } from './model';\n\
+             import { Card } from './view';\n\
+             export const el = Card({ item: make('1', 'hi') });\n",
+        ),
+    ]);
+    // Graph task `unused` parses Flow files and finds `unusedHelper`.
+    let unused = task(&mut e, "unused", &[]);
+    assert_eq!(names(&unused["unused"], "name"), ["unusedHelper"], "{unused}");
+
+    // Renaming a Flow `.js` file to `.ts` produces clean TypeScript edits.
+    let edit = e.ask("workspace/willRenameFiles", json!({"files": [{"oldUri": e.uri("src/model.js"), "newUri": e.uri("src/model.ts")}]}));
+    let converted = e.applied("src/model.js", &edit);
+    assert!(!converted.contains("@flow"), "pragma should be removed: {converted}");
+    assert!(converted.contains("export        type Id = string;") || converted.contains("type Id = string;"), "{converted}");
+    assert!(converted.contains("readonly id: Id"), "{converted}");
+    assert!(converted.contains("Readonly<Item>"), "{converted}");
+    assert!(converted.contains("as  any") || converted.contains("as any"), "{converted}");
+
+    // Bulk `typescript` task converts the Flow folder into `.ts` and `.tsx`.
+    let done = task(&mut e, "typescript", &["src", "--apply"]);
+    let mut to = names(&done["files"], "to");
+    to.sort();
+    assert_eq!(to, ["src/index.ts", "src/model.ts", "src/view.tsx"], "{done}");
+    let view_ts = std::fs::read_to_string(e.root.join("src/view.tsx")).unwrap();
+    assert!(view_ts.contains("export function Card({ item }: { item: Item })"), "{view_ts}");
+}
+
+#[test]
+fn flow_verify_runs_flow_binary_or_notes_when_missing() {
+    // Without `flow` binary installed, verify does not run `node --check` on Flow syntax and notes `flow` is missing.
+    let mut e = Engine::on(&[
+        (".flowconfig", "[options]\n"),
+        ("package.json", "{}"),
+        ("a.js", "// @flow\nexport type T = {| x: ?number |};\n"),
+    ]);
+    let cwd = e.root.display().to_string();
+    let v = e.ask("semadex/task", json!({"task": "verify", "args": [], "cwd": cwd}));
+    assert_eq!(v["ok"], json!(false), "{v}");
+    assert_eq!(v["data"]["problems"], json!([]), "{v}");
+    let notes = v["data"]["notes"].as_array().unwrap();
+    assert!(notes.iter().any(|n| n.as_str().unwrap_or("").contains("Flow is not installed")), "expected note about missing flow binary: {v}");
+
+    // With a local `node_modules/.bin/flow` script emitting `flow check --json` output, verify reports the problems.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut e = Engine::on(&[
+            (".flowconfig", "[options]\n"),
+            ("package.json", "{}"),
+            ("src/a.js", "// @flow\nexport const n: number = 'bad';\n"),
+        ]);
+        let bin = e.root.join("node_modules/.bin/flow");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        let target = e.root.join("src/a.js");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' '{{\"passed\":false,\"errors\":[{{\"level\":\"error\",\"message\":[{{\"descr\":\"Cannot assign string to n because string is incompatible with number.\",\"path\":\"{}\",\"line\":2,\"start\":26}}]}}]}}'\nexit 2\n",
+            target.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cwd = e.root.display().to_string();
+        let v = e.ask("semadex/task", json!({"task": "verify", "args": [], "cwd": cwd}));
+        assert_eq!(v["ok"], json!(false), "{v}");
+        assert_eq!(
+            v["data"]["problems"],
+            json!([{"file": "src/a.js", "line": 2, "col": 26, "severity": "error", "message": "Cannot assign string to n because string is incompatible with number."}]),
+            "{v}"
+        );
+    }
+}
+

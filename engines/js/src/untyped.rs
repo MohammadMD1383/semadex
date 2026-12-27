@@ -79,9 +79,17 @@ impl<'a> Visit<'a> for Members<'_> {
     }
 }
 
+fn source_type(uri: &str, source: &str) -> SourceType {
+    if crate::flow::is_translated(source) {
+        SourceType::tsx()
+    } else {
+        SourceType::from_path(uri).unwrap_or_else(|_| SourceType::cjs()).with_jsx(true)
+    }
+}
+
 /// The members called `name` in a file, in order, and whether each gets its value there.
 fn members(uri: &str, source: &str, name: &str) -> Vec<(usize, bool)> {
-    let kind = SourceType::from_path(uri).unwrap_or_else(|_| SourceType::cjs()).with_jsx(true);
+    let kind = source_type(uri, source);
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, kind).parse();
     let mut found = Members { name, found: Vec::new() };
@@ -109,7 +117,7 @@ impl<'a> Visit<'a> for Pairs<'_> {
 /// In `app.use = function use() {}` the two names mean one thing. Where both are, for all such
 /// functions or those called `name`.
 pub fn pairs(uri: &str, source: &str, name: Option<&str>) -> Vec<(usize, usize)> {
-    let kind = SourceType::from_path(uri).unwrap_or_else(|_| SourceType::cjs()).with_jsx(true);
+    let kind = source_type(uri, source);
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, kind).parse();
     let mut pairs = Pairs { name, found: Vec::new() };
@@ -341,7 +349,7 @@ impl<'a> Visit<'a> for Function {
 fn function_at(e: &Engine, l: &Value) -> Option<(String, String, String)> {
     let uri = l["uri"].as_str().filter(|u| is_js(u))?;
     let source = e.text(uri)?;
-    let kind = SourceType::from_path(uri).ok()?.with_jsx(true);
+    let kind = source_type(uri, &source);
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, &source, kind).parse();
     let mut function = Function { member: text::offset(&source, &l["range"]["start"]), found: None };

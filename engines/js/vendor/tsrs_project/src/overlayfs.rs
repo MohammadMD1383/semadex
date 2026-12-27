@@ -147,6 +147,10 @@ impl FileHandle for CachedFile {
 
     // overlayfs.go:108
     fn kind(&self) -> ScriptKind {
+        // semadex: Flow files translated to TypeScript are parsed as TSX.
+        if self.base.content.ends_with("/*__semadex_flow__*/") {
+            return ScriptKind::TSX;
+        }
         get_script_kind_from_file_name(&self.base.file_name)
     }
 }

@@ -151,7 +151,7 @@ fn is_hoisted(text: &str, name: &str) -> bool {
 /// The names of other files that a text uses while it loads, by the module they come from.
 fn used_early(file: &Path, text: &str) -> Vec<(String, String)> {
     let allocator = Allocator::default();
-    let Ok(kind) = SourceType::from_path(file) else { return Vec::new() };
+    let kind = if crate::flow::is_translated(text) { SourceType::tsx() } else { let Ok(k) = SourceType::from_path(file) else { return Vec::new() }; k };
     let parsed = Parser::new(&allocator, text, kind).parse();
     let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
     let (scoping, nodes) = (semantic.scoping(), semantic.nodes());

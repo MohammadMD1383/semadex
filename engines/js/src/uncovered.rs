@@ -128,8 +128,55 @@ fn whole(root: &Path, files: &mut HashMap<PathBuf, Vec<PathBuf>>, added: &mut Ad
     added.texts.insert(config.to_string_lossy().into_owned(), json!({"files": loose, "include": [], "compilerOptions": options}).to_string());
 }
 
+/// Virtual `jsconfig.json` for `.flowconfig` projects that have no `tsconfig.json`/`jsconfig.json`.
+/// Includes `[libs]` declarations, the Flow globals prelude, and `module.name_mapper` paths.
+fn flow_projects(root: &Path, files: &mut HashMap<PathBuf, Vec<PathBuf>>, flow_dirs: &[PathBuf], added: &mut Added) {
+    let mut dirs: Vec<&PathBuf> = flow_dirs.iter().collect();
+    // Deepest `.flowconfig` directories first so nested Flow projects claim their own files.
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    for dir in dirs {
+        if dir.join("tsconfig.json").exists() || dir.join("jsconfig.json").exists() {
+            continue;
+        }
+        let Some(cfg) = crate::flow::config::at_dir(dir) else { continue };
+        let config = dir.join("jsconfig.json");
+        let mut included: BTreeSet<PathBuf> = files
+            .iter()
+            .filter(|(f, owners)| owners.is_empty() && f.starts_with(dir) && !cfg.is_ignored(&crate::flow::ts_to_orig_path(f)))
+            .map(|(f, _)| f.clone())
+            .collect();
+        if included.is_empty() {
+            continue;
+        }
+        let size: u64 = included.iter().filter_map(|f| crate::flow::ts_to_orig_path(f).metadata().ok()).map(|m| m.len()).sum();
+        if size > LARGE {
+            continue;
+        }
+        for f in &included {
+            files.entry(f.clone()).or_default().push(config.clone());
+        }
+        for lib in cfg.lib_files() {
+            included.insert(crate::flow::orig_to_ts_path(&lib));
+        }
+        included.insert(dir.join(crate::flow::VIRTUAL_LIB_NAME));
+        let mut options = json!({
+            "module": "esnext", "moduleResolution": "bundler", "target": "esnext", "jsx": "react-jsx",
+            "allowJs": true, "allowImportingTsExtensions": true, "strict": false, "strictNullChecks": true,
+            "strictFunctionTypes": true, "resolveJsonModule": true, "noEmit": true, "types": ["*"]
+        });
+        let paths = cfg.ts_paths();
+        if !paths.is_empty() {
+            options["paths"] = Value::Object(paths);
+        }
+        if let Some(node) = crate::node_types::folder(root) {
+            options["typeRoots"] = json!([dir.join("node_modules/@types"), root.join("node_modules/@types"), node]);
+        }
+        added.texts.insert(config.to_string_lossy().into_owned(), json!({"files": included, "include": [], "compilerOptions": options}).to_string());
+    }
+}
+
 /// Gives the files without an owner one.
-pub fn add(root: &Path, files: &mut HashMap<PathBuf, Vec<PathBuf>>, configs: &HashMap<PathBuf, Config>, read: impl Fn(&Path) -> Option<Config>) -> Added {
+pub fn add(root: &Path, files: &mut HashMap<PathBuf, Vec<PathBuf>>, configs: &HashMap<PathBuf, Config>, flow_dirs: &[PathBuf], read: impl Fn(&Path) -> Option<Config>) -> Added {
     let mut groups: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
     for (f, _) in files.iter().filter(|(f, owners)| owners.is_empty() && is_typescript(f)) {
         if let Some(c) = f.ancestors().skip(1).map(|d| d.join("tsconfig.json")).find(|c| configs.contains_key(c)) {
@@ -137,6 +184,7 @@ pub fn add(root: &Path, files: &mut HashMap<PathBuf, Vec<PathBuf>>, configs: &Ha
         }
     }
     let mut added = Added::default();
+    flow_projects(root, files, flow_dirs, &mut added);
     whole(root, files, &mut added);
     for (main, mut rest) in groups {
         let mut own = |base: &Path, name: String, included: BTreeSet<PathBuf>, declarations: &[PathBuf], more: Value| {

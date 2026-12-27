@@ -461,6 +461,9 @@ pub fn parse(file: &Path, text: &str) -> Parsed {
         all.units = vec![whole(&all, text)];
         return all;
     }
+    if let Some((ts, _)) = crate::flow::for_syntax(file, text) {
+        return script(&ts, SourceType::tsx(), false);
+    }
     let kind = SourceType::from_path(file).unwrap_or_default();
     // Plain .js files can hold JSX.
     script(text, if kind.is_typescript() { kind } else { kind.with_jsx(true) }, false)

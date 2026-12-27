@@ -46,6 +46,31 @@ pub fn convert(e: &Engine, old: &Path, new: &Path, edit: &mut Value) {
     let own = |d: &Value| d["textDocument"]["uri"] == uri.as_str() && d["edits"].is_array();
     let paths: Vec<Value> = edit["documentChanges"].as_array().into_iter().flatten().filter(|d| own(d)).flat_map(|d| d["edits"].as_array().cloned().unwrap_or_default()).collect();
     let x = new.extension().and_then(|x| x.to_str()).unwrap_or("").to_owned();
+    if let Some(orig) = e.orig_text(&uri)
+        && crate::flow::classify(old, &orig, e.root()) != crate::flow::FlowKind::None
+    {
+        let jsx = with_file(e, &uri, |f| has_jsx(f)).unwrap_or(false);
+        if jsx && x != "tsx" {
+            return e.note("only the name changes, because the file has JSX, which TypeScript allows in `.tsx` files only");
+        }
+        let mut patched = orig.clone();
+        let mut path_edits: Vec<Edit> = paths.iter().map(|p| Edit { at: super::bytes(&orig, &p["range"]), text: p["newText"].as_str().unwrap_or("").to_owned() }).collect();
+        path_edits.sort_by_key(|ed| std::cmp::Reverse(ed.at.start));
+        for ed in path_edits {
+            if ed.at.start <= ed.at.end && ed.at.end <= patched.len() {
+                patched.replace_range(ed.at, &ed.text);
+            }
+        }
+        let converted = crate::flow::translate::translate(&patched, crate::flow::translate::Mode::ToTypeScript);
+        if !converted.remaining_flow_types.is_empty() {
+            e.note(&format!("Flow utility types stayed as written and may need TypeScript equivalents: {}", converted.remaining_flow_types.join(", ")));
+        }
+        let Some(docs) = edit["documentChanges"].as_array_mut() else { return };
+        docs.retain(|d| !own(d));
+        let full = json!({"range": text::range(&orig, 0, orig.len()), "newText": converted.text});
+        docs.push(json!({"textDocument": {"uri": uri, "version": null}, "edits": [full]}));
+        return;
+    }
     let made = with_file(e, &uri, |f| {
         let paths = paths.iter().map(|p| Edit { at: super::bytes(f.text, &p["range"]), text: p["newText"].as_str().unwrap_or("").to_owned() }).collect();
         let text = f.text;

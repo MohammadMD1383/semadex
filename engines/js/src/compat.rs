@@ -163,7 +163,10 @@ fn translated(fs: &Arc<dyn FS>, path: &str, text: &str) -> Option<String> {
     let lost = text.contains("\"extends\"") && errors.iter().chain(&parsed.errors).any(|d| BASE_IS_MISSING.contains(&d.code()));
     let options = parsed.parsed_config.compiler_options?;
     let mut set = if lost { unknown_base(&options) } else { settings(&options, version(dir)) };
-    if let Some(more) = crate::pnp::deno_paths(dir) {
+    let extra_paths = crate::pnp::deno_paths(dir).or_else(|| {
+        crate::flow::config::for_path(dir, &crate::flow::root()).map(|c| c.ts_paths()).filter(|m| !m.is_empty())
+    });
+    if let Some(more) = extra_paths {
         let own = options.paths.iter().flat_map(|p| p.iter());
         let base = options.get_paths_base_path(&dir.to_string_lossy());
         let absolute = |t: &String| if t.starts_with('/') { t.clone() } else { format!("{}/{t}", base.trim_end_matches('/')) };

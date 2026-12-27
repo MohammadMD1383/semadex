@@ -41,6 +41,8 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `js/vendor/tsrs_project/src/overlayfs.rs`, `snapshotfs.rs`: an open file keeps its place in the
   project's list, because what TypeScript makes of merged interfaces depends on the order.
   Only `\n` ends a line in the positions that go in and out, not a lone `\r`.
+  Closed Flow files translated to TypeScript (marked with `/*__semadex_flow__*/` at EOF) are parsed
+  as `ScriptKind::TSX`.
 - `js/vendor/tsrs_project/src/configfileregistrybuilder.rs`: a config that another one extends learns
   of new files, too.
 - `js/vendor/tsrs_project/src/snapshot.rs`, `session.rs`: what is known for auto imports is brought up
