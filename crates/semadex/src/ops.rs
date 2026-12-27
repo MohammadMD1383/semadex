@@ -1468,7 +1468,7 @@ impl Call<'_> {
             if rest.get("edit").is_some() {
                 edit.add(&rest["edit"], |_| true)?;
             }
-            return self.finish_checked(Plan::from_workspace_edit(&edit.into_workspace_edit())?, &[reader, writer], &path);
+            return self.finish_checked(Plan::from_workspace_edit(&edit.into_workspace_edit())?, &[reader, writer], &path, &[]);
         }
         if !declaration.is_null() {
             self.refuse_foreign_uses(&s, &path, &declaration)?;
