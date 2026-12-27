@@ -194,6 +194,9 @@ impl Engine {
     }
 
     pub fn load_workspace(&self, ridx: &Server, w: &Path) -> Result<(), String> {
+        if !self.nested.loaded.lock().unwrap_or_else(|e| e.into_inner()).contains_key(w) && self.needs_loading(ridx, w).unwrap_or(false) {
+            crate::drop_copied_indexes(w);
+        }
         self.grow(ridx, w)?;
         let mut loaded = self.nested.loaded.lock().unwrap_or_else(|e| e.into_inner());
         match loaded.insert(w.to_owned(), false) {

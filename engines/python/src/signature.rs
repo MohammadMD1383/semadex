@@ -464,6 +464,23 @@ pub fn done(db: &ProjectDatabase, file: File, range: TextRange, wanted: &str) ->
             passes_all.push(m.clone());
             continue;
         }
+        // `def f(self, a, *args, **kwargs)` takes the rest as well, as long as `a` stays where it is.
+        let theirs = |kind: Kind| first.old.iter().any(|p| p.kind == kind);
+        let has = |kind: Kind| plan.old.iter().any(|p| p.kind == kind);
+        if !is_first && (has(Kind::Rest) && !theirs(Kind::Rest) || has(Kind::Keywords) && !theirs(Kind::Keywords)) {
+            let named = plan.old.iter().filter(|p| p.is_positional()).count();
+            let stays = first.new.iter().take(named).enumerate().all(|(i, n)| n.was == Some(i)) && first.new.len() >= named;
+            let takes = |n: &New| match n.now.kind {
+                Kind::KeywordOnly | Kind::Keywords => has(Kind::Keywords),
+                _ => has(Kind::Rest) && has(Kind::Keywords),
+            };
+            let others_stay = plan.old.iter().filter(|p| p.kind == Kind::KeywordOnly).all(|p| first.new.iter().any(|n| n.now.name == p.name));
+            if stays && others_stay && plan.has_receiver == first.has_receiver && first.new.iter().skip(named).all(takes) {
+                passes_all.push(m.clone());
+                continue;
+            }
+            return Err(format!("{}: this override takes the rest as `*args` or `**kwargs`, so change it by hand first", s.place(f.function.name.start())));
+        }
         plans.push((m.clone(), plan));
     }
 

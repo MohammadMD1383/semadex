@@ -209,6 +209,7 @@ fn idle_secs(default: u64) -> Duration {
 
 /// The daemon itself. Returns when it has been idle long enough.
 pub fn serve(root: PathBuf, sock: &Path) -> Result<()> {
+    hold_the_end();
     let listener = UnixListener::bind(sock).map_err(|e| Error::io(sock.display(), e))?;
     // Changes when semadex or a plugin is replaced. Nobody calls this daemon any more then.
     let name = socket(&root)?;
@@ -228,6 +229,13 @@ pub fn serve(root: PathBuf, sock: &Path) -> Result<()> {
                     leave(&ws, &sock);
                 }
             }
+        });
+    }
+    {
+        let (ws, sock) = (ws.clone(), sock.to_owned());
+        std::thread::spawn(move || {
+            wait_for_the_end();
+            leave(&ws, &sock);
         });
     }
     let waiting = Arc::new(Waiting::default());
@@ -271,6 +279,31 @@ impl Waiting {
         }
         all
     }
+}
+
+fn signals_to_end() -> libc::sigset_t {
+    // SAFETY: plain system calls on a set that lives here.
+    unsafe {
+        let mut set = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, s);
+        }
+        set
+    }
+}
+
+/// Keeps the signals that end a process for `wait_for_the_end`. Threads and not programs started from here inherit it.
+fn hold_the_end() {
+    // SAFETY: as above.
+    unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &signals_to_end(), std::ptr::null_mut()) };
+}
+
+/// An engine that is at work would go on alone, so it is ended first.
+fn wait_for_the_end() {
+    let mut which = 0;
+    // SAFETY: as above.
+    unsafe { libc::sigwait(&signals_to_end(), &mut which) };
 }
 
 fn leave(ws: &Workspace, sock: &Path) -> ! {

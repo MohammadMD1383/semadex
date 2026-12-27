@@ -5,12 +5,11 @@ use crate::affected;
 use crate::coverage::{Scratch, gradle_tasks, jdk, percent, quoted};
 use crate::error::{Error, Result};
 use crate::session;
+use crate::tasks::{Ran, execute};
 use crate::text;
 use crate::workspace::Workspace;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -122,7 +121,7 @@ pub fn run(ws: &Workspace, cwd: &Path, args: &[String]) -> Result<Value> {
         let words: Vec<String> = if first == "test" { tests(ws, &args[1..]) } else { args.to_vec() };
         let dir = if first == "test" { &ws.root } else { cwd };
         let c = started(&words, dir, &records, &scratch.0)?;
-        execute(c, Duration::from_secs(seconds.unwrap_or(LIMIT)))?
+        execute(c, Some(Duration::from_secs(seconds.unwrap_or(LIMIT))), GRACE)?
     };
     let took = begin.elapsed().as_secs_f64();
 
@@ -179,55 +178,6 @@ fn started(words: &[String], dir: &Path, records: &Path, scratch: &Path) -> Resu
     }
     c.args(&words[1..]).current_dir(dir);
     Ok(c)
-}
-
-struct Ran {
-    /// None if a signal ended it.
-    code: Option<i32>,
-    stopped: bool,
-    output: String,
-}
-
-/// Runs a program to its end, or for so long, when it is asked to stop with all it started.
-fn execute(mut c: Command, limit: Duration) -> Result<Ran> {
-    let name = c.get_program().to_string_lossy().into_owned();
-    let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn().map_err(|e| Error::io(name, e))?;
-    fn read(mut from: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
-        std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = from.read_to_end(&mut b);
-            String::from_utf8_lossy(&b).into_owned()
-        })
-    }
-    let (out, err) = (read(child.stdout.take().expect("piped")), read(child.stderr.take().expect("piped")));
-    let group = -(child.id() as i32);
-    let signal = |s: i32| {
-        // SAFETY: only sends a signal, to the group that was made for this program.
-        unsafe { libc::kill(group, s) }
-    };
-    let mut end = Instant::now() + limit;
-    let mut stopped = false;
-    let status = loop {
-        if let Some(s) = child.try_wait().map_err(|e| Error::io("wait", e))? {
-            break s;
-        }
-        if Instant::now() > end {
-            signal(if stopped { libc::SIGKILL } else { libc::SIGTERM });
-            stopped = true;
-            end = Instant::now() + GRACE;
-        }
-        std::thread::sleep(Duration::from_millis(30));
-    };
-    if stopped {
-        // What it started writes its recording a moment longer.
-        let until = Instant::now() + GRACE;
-        while signal(0) == 0 && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        signal(libc::SIGKILL);
-    }
-    let output = out.join().unwrap_or_default() + &err.join().unwrap_or_default();
-    Ok(Ran { code: status.code(), stopped, output })
 }
 
 /// Records a JVM that runs already, for so long.

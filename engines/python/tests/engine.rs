@@ -1,5 +1,6 @@
 //! Talks to the built engine the way the core does.
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -201,13 +202,68 @@ class Shape(ABC):
     @abstractmethod
     def area(self): ...
 Shape()
+Cart().add(1, \"a\")
 ";
     let mut e = Engine::new("errors", &[("pyproject.toml", PROJECT), ("cart.py", CART), ("a.py", code)]);
     let found = e.found(&["a.py", "cart.py"], 1);
     let lines: Vec<u32> = found.iter().map(|f| f.split(':').nth(1).unwrap().parse().unwrap()).collect();
     let mut sorted = lines.clone();
     sorted.sort_unstable();
-    assert_eq!(sorted, [3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 18], "{found:#?}");
+    assert_eq!(sorted, [3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 18, 19], "{found:#?}");
+}
+
+/// Values that can't be anything else than what stands there, or what the function that is called gives.
+#[test]
+fn what_a_value_cant_do_is_an_error() {
+    let code = "\
+import time
+from collections import Counter
+from enum import Enum
+
+class Cart:
+    def __init__(self, a): ...
+    @property
+    def size(self): return 1
+    async def load(self): return {}
+class Color(Enum):
+    RED = 1
+async def fetch(): return {}
+def table(): return {}
+def nothing(): print(1)
+
+def wrong(cart):
+    fetch()[\"a\"]
+    for x in fetch(): pass
+    with Cart(1): pass
+    Cart(1).size = 2
+    table() + 1
+    nothing().total
+    time()
+    Color.BLUE
+    \"a\" + 1
+    count = len(cart)
+    for i in count: pass
+    a, b = 1, 2, 3
+    \"%s %s\" % (1,)
+    \"{} {}\".format(1)
+    \",\".join([1, 2])
+    \"a\".startswith([\"a\"])
+    fetch.total
+    cart.load()[\"a\"]
+    Cart(1).load()[\"a\"]
+    len(1), max(1)
+    raise Cart(1)
+";
+    let mut e = Engine::new("cant", &[("pyproject.toml", PROJECT), ("a.py", code)]);
+    let found = e.found(&["a.py"], 1);
+    let mut lines: Vec<usize> = found.iter().map(|f| f.split(':').nth(1).unwrap().parse().unwrap()).collect();
+    lines.sort_unstable();
+    lines.dedup();
+    let first = code.lines().position(|l| l.starts_with("def wrong")).unwrap() + 2;
+    let missing: Vec<&str> = code.lines().enumerate().skip(first - 1).filter(|(n, _)| !lines.contains(&(n + 1))).map(|(_, l)| l.trim()).collect();
+    // What `cart` is, nobody knows.
+    assert_eq!(missing, ["count = len(cart)", "cart.load()[\"a\"]"], "{found:#?}");
+    assert!(lines[0] >= first, "{found:#?}");
 }
 
 #[test]
@@ -237,9 +293,40 @@ fn what_well_known_projects_write_is_right() {
         ("written.py", "import sys\n\ndef test_a(tmp_path):\n    (tmp_path / \"made_here.py\").write_text(\"\")\n    sys.path.insert(0, str(tmp_path))\n    import made_here\n"),
         // tornado: the runner sends what was waited for.
         ("runs.py", "def coroutine(f): ...\n"),
+        // matplotlib, dask, scikit-learn, rich, tornado, twisted: what is in it, or what only an annotation says.
+        ("kinds.py", "\
+import itertools
+
+class Old:
+    def __getitem__(self, i): return i
+class Rows:
+    def __iter__(self) -> int: return iter([1])
+class Log:
+    def __exit__(self, a: int, b: int): ...
+    def __enter__(self): ...
+
+list(Old()), zip(Old(), Rows()), list(Rows())
+for (a, b), c in sorted({}.items(), key=str): pass
+for a, b in enumerate([1]): pass
+[Old()].append(1)
+with Log(): pass
+n = input()
+'] ;' % n
+print(1, flush=1), 'a'.splitlines(1)
+def later(): raise NotImplementedError
+later()['a']
+def f(x):
+    x = 1
+    x = x or 'a'
+    return x + 1
+x = None
+def g(): return x['a']
+"),
         ("runner.py", "from typing import Awaitable, Iterator\n\nimport runs\n\n@runs.coroutine\ndef f(read) -> Iterator[Awaitable[bytes]]:\n    line = yield read()\n    line.startswith(b'a')\n"),
         // scikit-learn: a decorator with and without options.
         ("options.py", "import functools\n\ndef old(f=None, *, version='1'):\n    def inner(f):\n        @functools.wraps(f)\n        def g(*args, **kw):\n            return f(*args, **kw)\n        return g\n    if f is not None:\n        return inner(f)\n    return inner\n\nclass A:\n    @old\n    def __init__(self, a, *, c=1): ...\n\nA(1, 2)\n"),
+        // What these decorators make can do more than a function or a property.
+        ("kept.py", "from contextlib import contextmanager\nfrom functools import cache, cached_property, lru_cache\n\n@cache\ndef f(): return 1\n\n@lru_cache(maxsize=1)\ndef g(): return 1\n\nclass A:\n    @cached_property\n    def size(self): return 1\n    @lru_cache\n    def go(self): return 1\n    @contextmanager\n    def open(self): yield self\n\nf.cache_clear(), g.cache_info(), A.go.cache_clear(), f.__wrapped__()\na = A()\na.size = 2\ndel a.size\nwith a.open() as b: b.size\n@a.open()\ndef h(): ...\nh()\ndef two(): yield 1\n@contextmanager\ndef three(): return two()\nwith three(): pass\ndef wraps(f): return lambda: A()\ndef four(): yield 1\nfour = wraps(four)\nfour().adding()\n"),
         // Ansible: a field keeps its value under another name, and names that only a type checker wants.
         ("fields.py", "from typing import TypedDict, Unpack\n\nclass Field:\n    def __set_name__(self, owner, name):\n        self.name = name\n    def __get__(self, obj, of=None):\n        return getattr(obj, f'_{self.name}')\n    def __set__(self, obj, value):\n        setattr(obj, f'_{self.name}', value)\n\nclass Base:\n    size = Field()\n\nb = Base()\nb.size = 1\nprint(b._size)\n\nclass Options(TypedDict):\n    pid: str\n\ndef f(a, **options: Unpack[Options]): ...\n\nf(1)\n"),
         // SymPy: one of two printers, whose `str` is something else.
@@ -355,6 +442,9 @@ fn reads_files_in_older_encodings() {
     let text = "# -*- coding: latin-1 -*-\nname = \"Andr\u{e9}\"\nnmae\n";
     std::fs::write(e.root.join("a.py"), text.chars().map(|c| c as u8).collect::<Vec<_>>()).unwrap();
     std::fs::write(e.root.join("b.py"), b"name = \"Andr\xe9\"\n").unwrap();
+    // The engine may have read the empty ones already.
+    let changes = json!([{"uri": e.uri("a.py"), "type": 2}, {"uri": e.uri("b.py"), "type": 2}]);
+    e.send(json!({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": {"changes": changes}}));
     assert_eq!(e.found(&["a.py"], 1), ["a.py:3: Name `nmae` used when not defined\nDid you mean `name`?"]);
     assert!(e.found(&["b.py"], 1)[0].contains("isn't UTF-8"));
 }
@@ -472,6 +562,210 @@ fn a_rename_knows_how_fields_are_reached() {
     assert_eq!(renamed("n4", &[("a.py", a)], "B").unwrap()["a.py"], a.replace('|', "").replace('A', "B"));
     let a = "class A:\n    __slots__ = __match_args__ = (\"x\",)\n    def __init__(self): self.|x = 1\n";
     assert_eq!(renamed("n5", &[("a.py", a)], "y").unwrap()["a.py"], a.replace('|', "").replace("\"x\"", "\"y\"").replace(".x", ".y"));
+    // Objects that change themselves.
+    let a = "import copy\nfrom dataclasses import dataclass, replace\nfrom typing import Optional\n\n@dataclass\nclass P:\n    xx: int\n    def f(self, o: Optional['P']):\n        o and replace(o, xx=1)\n        return replace(self, |xx=2), copy.replace(self, xx=2)\n\nclass Q(P):\n    def g(self): return replace(self, xx=2)\n";
+    assert_eq!(renamed("n6", &[("a.py", a)], "left").unwrap()["a.py"], a.replace('|', "").replace("xx", "left"));
+    let a = "from typing import NamedTuple\n\nclass N(NamedTuple):\n    xx: int\n    def f(self): return self._replace(|xx=1)\n";
+    assert_eq!(renamed("n7", &[("a.py", a)], "left").unwrap()["a.py"], a.replace('|', "").replace("xx", "left"));
+    // The keys of a dict with known ones, from where one is used.
+    let a = "from typing import TypedDict\n\nclass T(TypedDict):\n    four: int\n\nclass Other(TypedDict):\n    T: T\n    five: int\n\ndef f(t: T) -> T:\n    if 'four' in t: t.get('four')\n    t.update({'four': 1})\n    return {'four': 2}\n\nf({'|four': 1})['four']\nf(T(four=1))\nall: list[T] = [{'four': 1}]\no: Other = {'T': {'four': 1}, 'five': 1}\n";
+    assert_eq!(renamed("n8", &[("a.py", &format!("{a}x = {{'four': 1}}\n"))], "to").unwrap()["a.py"], a.replace('|', "").replace("four", "to") + "x = {'four': 1}\n");
+    let mut e = Engine::new("n9", &[("pyproject.toml", PROJECT), ("a.py", "")]);
+    assert_eq!(e.at("textDocument/references", "a.py", a).as_array().unwrap().len(), a.matches("four").count());
+    let defined = e.at("textDocument/definition", "a.py", a);
+    assert_eq!(defined.as_array().unwrap_or(&vec![defined.clone()])[0]["range"]["start"]["line"], 3, "{defined}");
+}
+
+#[test]
+fn what_can_be_read_as_nothing_is_an_error() {
+    let code = "\
+import asyncio, os, re
+from re import compile as made
+async def main(): ...
+
+re.compile('(')
+re.match('[a', 'b', re.I)
+re.sub('(a)', r'\\2', 'x')
+re.compile(b'\\\\q')
+made('a{2,1}')
+{[1]: 2}
+{(1, [2])}
+hash({})
+int('1.5')
+float('a')
+asyncio.run(main)
+os.environ['PORT'] = 8000
+";
+    let right = "\
+import re, sys
+import regex
+
+re.compile('( # )\\n)', re.X)
+re.compile('(?P<a>b)(?(a)c|d)(?=e)(?<!f)[]a][^]]{2}{a}')
+re.sub('(a)', r'\\1\\g<0>', 'x')
+re.compile('(?P<n>' + sys.argv[1])
+regex.compile('(?|a|b)')
+from datetime import datetime
+datetime(**{'year': 2020, 'month': 1, 'day': 1, 'tzinfo': None})
+int('1_0'), int(' 5 '), int('ff', 16), int('0x1f', 0), float('nan'), float('1e5'), int('٣')
+{(1, 2): 3}, {frozenset([1])}
+try:
+    re.compile('(')
+except re.error: pass
+try:
+    int('a')
+except ValueError: pass
+";
+    let mut e = Engine::new("read", &[("pyproject.toml", PROJECT), ("a.py", code), ("b.py", right)]);
+    let found = e.found(&["a.py"], 1);
+    let lines: BTreeSet<usize> = found.iter().map(|f| f.split(':').nth(1).unwrap().parse().unwrap()).collect();
+    let fine: Vec<&str> = code.lines().enumerate().filter(|(n, l)| *n > 3 && !lines.contains(&(n + 1)) && !l.is_empty()).map(|(_, l)| l).collect();
+    assert_eq!(fine, [""; 0], "{found:#?}");
+    let found: Vec<String> = e.found(&["b.py"], 1).into_iter().filter(|f| !f.contains("`regex`")).collect();
+    assert_eq!(found, [""; 0]);
+}
+
+#[test]
+fn members_are_found_however_they_are_reached() {
+    let code = "\
+from __future__ import annotations
+from contextlib import contextmanager
+from functools import cached_property, lru_cache
+from typing import Generic, TypeVar, final
+
+class A:
+    red: int = 1
+    @cached_property
+    def lazy(self): return A()
+    @lru_cache
+    def kept(self): return A()
+
+class B: ...
+class Sub(A): ...
+
+T = TypeVar('T', A, B)
+
+@final
+class F(Generic[T]):
+    |blue: int = 1
+
+@contextmanager
+def opened():
+    yield A()
+
+def f(one: T, two: F[A], three: F[T]):
+    one.red = 2
+    two.blue = 3
+    two.blue + three.blue
+    A().lazy.red + A().kept().red
+    with opened() as a: a.red
+    if isinstance(one, Sub): one.red
+";
+    let mut e = Engine::new("reached", &[("pyproject.toml", PROJECT), ("a.py", "")]);
+    assert_eq!(e.at("textDocument/references", "a.py", code).as_array().unwrap().len(), code.matches("blue").count());
+    let code = code.replace("|blue", "blue").replacen("red", "|red", 1);
+    assert_eq!(e.at("textDocument/references", "a.py", &code).as_array().unwrap().len(), code.matches("red").count());
+}
+
+#[test]
+fn a_rename_follows_functions_that_are_handed_on() {
+    let code = "import asyncio\nfrom concurrent.futures import ThreadPoolExecutor\n\ndef f(|size): return size\ndef other(g, size): return g(size)\ndef later(g, **kw): return g(**kw)\n\nThreadPoolExecutor().submit(f, size=1)\nlater(f, size=1)\nasyncio.to_thread(f, size=1)\n";
+    let now = renamed("handed", &[("a.py", &format!("{code}other(f, size=1)\n"))], "to").unwrap();
+    assert_eq!(now["a.py"], code.replace('|', "").replace("size", "to").replace("other(g, to): return g(to)", "other(g, size): return g(size)") + "other(f, size=1)\n");
+    let code = "from dataclasses import dataclass\n\n@dataclass\nclass A:\n    |size: int = 1\n    def f(self):\n        \"\"\"Gives `self.size`.\"\"\"\n\ndef later(g, **kw): return g(**kw)\nlater(A, size=1)\n";
+    assert_eq!(renamed("handed2", &[("a.py", code)], "to").unwrap()["a.py"], code.replace('|', "").replace("size", "to"));
+}
+
+#[test]
+fn a_rename_of_a_parameter_sees_through_decorators() {
+    let code = "import functools\n\ndef logged(fn):\n    @functools.wraps(fn)\n    def wrapper(*args, **kwargs): return fn(*args, **kwargs)\n    return wrapper\n\n@logged\ndef total(|price: int, *, count: int = 1): return price * count\n\nclass Cart:\n    @logged\n    def add(self, price: int): return price\n\ntotal(price=2, count=3)\nCart().add(price=1)\n";
+    let now = renamed("wrapped", &[("a.py", code)], "cost").unwrap();
+    assert_eq!(now["a.py"], code.replace("|price: int, *", "cost: int, *").replace("price * count", "cost * count").replace("total(price", "total(cost"));
+    let code = code.replace('|', "").replace("self, price", "self, |price");
+    let now = renamed("wrapped2", &[("a.py", &code)], "cost").unwrap();
+    assert_eq!(now["a.py"], code.replace("|price: int): return price", "cost: int): return cost").replace("add(price", "add(cost"));
+    let mut e = Engine::new("wrapped3", &[("pyproject.toml", PROJECT), ("a.py", "")]);
+    assert_eq!(e.at("textDocument/references", "a.py", &code).as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn code_that_seems_unreachable_counts() {
+    let code = "\
+import sys
+
+class Box:
+    def |put(self): return 1
+    @property
+    def is_open(self) -> bool: return True
+
+def win(b: Box):
+    if sys.platform == 'win32':
+        return b.put()
+    if sys.version_info < (3, 8):
+        return b.put()
+    return b.put()
+
+def later(b: Box):
+    raise NotImplementedError
+    return b.put()
+
+def test():
+    box = Box()
+    assert not box.is_open
+    box.put()
+    assert box.is_open
+    return box.put()
+";
+    let mut e = Engine::new("unreached", &[("pyproject.toml", PROJECT), ("a.py", "")]);
+    assert_eq!(e.at("textDocument/references", "a.py", code).as_array().unwrap().len(), 7);
+    let items = e.at("textDocument/prepareCallHierarchy", "a.py", code);
+    let calls = e.ask("callHierarchy/incomingCalls", json!({"item": items[0]}));
+    let calls: Vec<(&str, usize)> = calls.as_array().unwrap().iter().map(|c| (c["from"]["name"].as_str().unwrap(), c["fromRanges"].as_array().unwrap().len())).collect();
+    assert_eq!(calls, [("win", 3), ("test", 2), ("later", 1)]);
+    let now = e.at("textDocument/rename", "a.py", code);
+    assert_eq!(changed(&e, &now)["a.py"], code.replace('|', "").replace("put", "renamed"));
+    // Also from there, and what can be written there.
+    let code = code.replace("|put", "put").replacen("b.put()", "b.p|ut()", 1);
+    let defined = e.at("textDocument/definition", "b.py", &code);
+    assert_eq!(defined.as_array().unwrap_or(&vec![defined.clone()])[0]["range"]["start"]["line"], 3, "{defined}");
+    let offered = e.at("textDocument/completion", "c.py", &code.replacen("p|ut()", "|", 1));
+    assert!(offered.to_string().contains("\"put\""), "{offered}");
+    let offered = e.at("textDocument/completion", "d.py", "class A:\n    def go(self): ...\n    @classmethod\n    def make(cls): ...\n\nclass B(A):\n    def go(self):\n        super().|\n    def more(self): ...\n");
+    let offered = offered.to_string();
+    assert!(offered.contains("\"go\"") && offered.contains("\"make\"") && !offered.contains("\"more\""), "{offered}");
+}
+
+#[test]
+fn a_rename_follows_fixtures_of_the_plugins_that_the_settings_name() {
+    let plugin = "import pytest\n\n@pytest.fixture\ndef clock(): return 1\n";
+    let test = "def test_a(|clock): assert clock\n";
+    let project = format!("{PROJECT}\n[tool.pytest.ini_options]\naddopts = [\"--strict\", \"-p shop.plugin\"]\n");
+    let mut e = Engine::new("plugin", &[("pyproject.toml", &project), ("shop/__init__.py", ""), ("shop/plugin.py", plugin), ("tests/test_b.py", "def test_b(clock): assert clock\n"), ("tests/test_a.py", "")]);
+    assert_eq!(e.at("textDocument/references", "tests/test_a.py", test).as_array().unwrap().len(), 5);
+    let now = e.at("textDocument/rename", "tests/test_a.py", test);
+    assert_eq!(changed(&e, &now).len(), 3);
+}
+
+#[test]
+fn a_rename_follows_a_method_into_what_is_said_of_it() {
+    let a = "class Cart:\n    def |total(self):\n        \"\"\"See help(Cart.total).\"\"\"\n\nclass Big(Cart):\n    \"\"\"`Cart.total(...)` and Bag.total and a.Cart.totals.\"\"\"\n# Cart.total: later\n";
+    let now = renamed("said", &[("a.py", a), ("b.py", "class Cart:\n    \"\"\"Cart.total\"\"\"\n")], "sum").unwrap();
+    assert_eq!(now["a.py"], a.replace('|', "").replace("def total", "def sum").replace("Cart.total)", "Cart.sum)").replace("Cart.total(", "Cart.sum(").replace("Cart.total:", "Cart.sum:"));
+    assert_eq!(now.get("b.py"), None);
+}
+
+#[test]
+fn a_call_through_a_base_class_counts() {
+    let code = "class I:\n    def go(self): ...\n    def all(self): self.go()\n\nclass J(I):\n    def |go(self): ...\n\ndef f(i: I, j: J): i.go(), j.go()\n";
+    let mut e = Engine::new("through", &[("pyproject.toml", PROJECT), ("a.py", "")]);
+    assert_eq!(e.at("textDocument/references", "a.py", code).as_array().unwrap().len(), 4);
+    let items = e.at("textDocument/prepareCallHierarchy", "a.py", code);
+    let calls = e.ask("callHierarchy/incomingCalls", json!({"item": items[0]}));
+    let calls: Vec<(&str, usize)> = calls.as_array().unwrap().iter().map(|c| (c["from"]["name"].as_str().unwrap(), c["fromRanges"].as_array().unwrap().len())).collect();
+    assert_eq!(calls, [("f", 2), ("all", 1)]);
+    // What sets a property is a function of its own.
+    let code = "class C:\n    @property\n    def |size(self) -> int: return 1\n    @size.setter\n    def size(self, v: int) -> None: ...\n\nc = C()\nc.size = 3\nc.size += c.size\n";
+    assert_eq!(e.at("textDocument/references", "b.py", code).as_array().unwrap().len(), 6);
 }
 
 #[test]
@@ -755,6 +1049,15 @@ fn an_override_keeps_its_own_types() {
 }
 
 #[test]
+fn an_override_that_takes_the_rest_stays() {
+    let code = "class A:\n    def |go(self, a: int, b='x', *, c=1): ...\n\nclass B(A):\n    def go(self, a, *args, **kw): ...\n";
+    let now = signed("rest1", code, "self, a: int, b='x', d=2, *, c=1, e=3").unwrap();
+    assert_eq!(now, code.replace('|', "").replace("b='x', *, c=1", "b='x', d=2, *, c=1, e=3"));
+    let why = signed("rest2", code, "self, b='x', a: int = 0, *, c=1").unwrap_err();
+    assert!(why.contains("a.py:5: this override takes the rest"), "{why}");
+}
+
+#[test]
 fn a_signature_that_others_rely_on_is_refused() {
     let refused = |name: &str, code: &str, to: &str| signed(name, code, to).unwrap_err();
     let why = refused("r1", "def |f(a): return a\n\nmap(f, [1])\n", "a, b");
@@ -857,6 +1160,12 @@ fn a_function_goes_where_it_is_called() {
     assert!(why.contains("a.py:5: its code is more than one expression"), "{why}");
     let why = one("j5", "def |go(a): return a\n\nmap(go, [])\n").unwrap_err();
     assert!(why.contains("a.py:3: `go` is not called there"), "{why}");
+    let now = one("j6", "from json import dumps\n\ndef use(a):\n    x = dumps(a)\n    go(x)\n\ndef |go(a):\n    from json import loads as dumps\n    from json import load\n    print(dumps(a), load)\n").unwrap();
+    assert_eq!(now, "from json import dumps\n\ndef use(a):\n    x = dumps(a)\n    from json import loads as dumps_2\n    from json import load\n    print(dumps_2(x), load)\n");
+    let now = one("j7", "def use(load):\n    go(load)\n\ndef |go(a):\n    from json import load, dumps\n    import json\n    print(load, dumps, a)\n").unwrap();
+    assert!(now.contains("    from json import load as load_2, dumps\n    import json\n    print(load_2, dumps, load)\n"), "{now}");
+    let why = one("j8", "class A:\n    def |go(self): return 1\n").unwrap_err();
+    assert!(why.contains("nothing in the project calls `go`"), "{why}");
 }
 
 #[test]
@@ -936,6 +1245,41 @@ fn projects_of_a_repository_know_each_other() {
     assert_eq!(now["libs/app/src/app/docs.py"], docs.replace("tools.make", "tools.build").replace("[`make`]", "[`build`]").replace("buildr", "maker"));
 }
 
+/// The tutorial of Flask, which is a project of its own below the one of Flask.
+#[test]
+fn a_module_of_an_example_moves_for_its_own_tests_and_the_documentation() {
+    let test = "from tests.helper import f\nfrom flaskr.db import get\n\npatch('flaskr.db.get')\n";
+    let docs = "In ``flaskr/db.py``::\n\n    from flaskr.db import get\n";
+    let files = [
+        ("pyproject.toml", "[project]\nname = \"flask\"\n"),
+        ("src/flask/__init__.py", ""),
+        ("tests/__init__.py", ""),
+        ("tests/helper.py", "def f(): ...\n"),
+        ("tests/test_a.py", "from tests.helper import f\n"),
+        ("docs/tutorial.rst", docs),
+        ("examples/tutorial/pyproject.toml", "[project]\nname = \"flaskr\"\n"),
+        ("examples/tutorial/flaskr/__init__.py", "from . import db\n"),
+        ("examples/tutorial/flaskr/db.py", "def get(): ...\n"),
+        ("examples/tutorial/tests/__init__.py", ""),
+        ("examples/tutorial/tests/helper.py", "def f(): ...\n"),
+        ("examples/tutorial/tests/test_db.py", test),
+    ];
+    let mut e = Engine::new("example", &files);
+    let mut moved = |from: &str, to: &str| {
+        let pair = json!([{"oldUri": e.uri(from), "newUri": e.uri(to)}]);
+        let edit = e.ask("workspace/willRenameFiles", json!({"files": pair}));
+        changed(&e, &edit)
+    };
+    let now = moved("examples/tutorial/flaskr/db.py", "examples/tutorial/flaskr/data.py");
+    assert_eq!(now["examples/tutorial/tests/test_db.py"], test.replace("flaskr.db", "flaskr.data"));
+    assert_eq!(now["docs/tutorial.rst"], docs.replace("flaskr.db", "flaskr.data").replace("flaskr/db", "flaskr/data"));
+    // Both have a `tests.helper`.
+    let now = moved("tests/helper.py", "tests/helping.py");
+    assert_eq!(now.keys().collect::<Vec<_>>(), ["tests/test_a.py"]);
+    let now = moved("examples/tutorial/tests/helper.py", "examples/tutorial/tests/helping.py");
+    assert_eq!(now.keys().collect::<Vec<_>>(), ["examples/tutorial/tests/test_db.py"]);
+}
+
 #[test]
 fn a_large_project_is_checked_in_parts() {
     let modules: Vec<(String, String)> = (0..60).map(|n| (format!("shop/m{n}.py"), format!("from shop.m{} import C as B\n\nclass C(B):\n    def f{n}(self): return self.f0()\n\nC().f0().gone{n}\n", n / 2))).collect();
@@ -992,7 +1336,7 @@ fn tasks_go_by_the_settings_of_each_project() {
     let (a, b) = (helper("a"), helper("b"));
     let files = [
         ("core/pyproject.toml", library), ("core/core/__init__.py", ""),
-        ("core/core/tools.py", "from pyd import build\n\nclass View:\n    def paint(self): ...\n    def _own(self): ...\n\nclass Config:\n    alone = 1\n\ndef offered(): return build(config=Config)\n\ndef used(): ...\n\ndef _unused(): ...\n"),
+        ("core/core/tools.py", "from pyd import build\n\nclass _Base:\n    def drawn(self): ...\n    def _hid(self): ...\n\nclass View(_Base):\n    def paint(self): ...\n    def _own(self): ...\n\nclass Config:\n    alone = 1\n\ndef offered(): return build(config=Config)\n\ndef used(): ...\n\ndef _unused(): ...\n"),
         ("core/tests/__init__.py", ""), ("core/tests/helper.py", a.as_str()), ("core/tests/conf_a.py", ""), ("core/tests/test_a.py", "from tests.helper import help_a\n\ndef test_a(): help_a()\n"),
         ("app/pyproject.toml", "[project]\nname = \"app\"\nversion = \"1\"\n"),
         ("app/app.py", "from core.tools import used\n\ndef lonely(): ...\n\nif __name__ == '__main__': used()\n"),
@@ -1000,7 +1344,7 @@ fn tasks_go_by_the_settings_of_each_project() {
     ];
     let r = asked("projects", &files, "unused", &[]);
     let names: Vec<&str> = r["data"]["unused"].as_array().unwrap().iter().map(|u| u["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["lonely", "View._own", "_unused"], "{r:#}");
+    assert_eq!(names, ["lonely", "_Base._hid", "View._own", "_unused"], "{r:#}");
     let r = asked("projects2", &files, "affected-tests", &["app/tests/helper.py"]);
     let text = r["text"].as_str().unwrap();
     assert!(text.contains("test_b") && !text.contains("test_a"), "{text}");
@@ -2085,6 +2429,43 @@ class Big(Shop):
 }
 
 #[test]
+fn a_forgotten_await_is_an_error() {
+    let main = "\
+async def fetch() -> list[int]:
+    return []
+
+
+async def go():
+    print(fetch()[0])
+    for x in fetch():
+        pass
+    a, b = fetch()
+    print(fetch() + [1])
+    with fetch():
+        pass
+    fetch().append(1)
+    print(len(fetch()), sorted(fetch()))
+    (await fetch())[0]
+    return [x for x in await fetch()]
+
+
+def plain():
+    return fetch()[0] if fetch() else 1
+";
+    let mut e = Engine::new("forgotten", &[("pyproject.toml", PROJECT), ("main.py", main)]);
+    let mut said = e.found(&["main.py"], 1);
+    said.sort_by_key(|d| d.split(':').nth(1).unwrap().parse::<u32>().unwrap());
+    let lines: Vec<&str> = said.iter().map(|d| d.split(':').nth(1).unwrap()).collect();
+    assert_eq!(lines, ["6", "7", "9", "10", "11", "13", "14", "14", "20"], "{said:#?}");
+    assert!(e.found(&["main.py"], 2).iter().any(|d| d.contains("main.py:20: ") && d.contains("await")));
+    assert!(said[0].contains("Is `await` missing?") && said[8].contains("needs an `async def`"), "{said:#?}");
+    let fixes: Vec<Value> = actions(&mut e, "main.py", "quickfix").into_iter().filter(|a| a["title"] == "Add `await`").collect();
+    let texts: Vec<&str> = fixes.iter().flat_map(|a| a["edit"]["changes"].as_object().unwrap().values()).map(|edits| edits[0]["newText"].as_str().unwrap()).collect();
+    assert_eq!(texts.len(), 8, "{texts:?}");
+    assert!(texts.contains(&"(await fetch())") && texts.contains(&"await fetch()"), "{texts:?}");
+}
+
+#[test]
 fn writes_out_types() {
     let shop = "\
 from contextlib import contextmanager
@@ -2136,7 +2517,7 @@ def read(path):
         .replace("me(self)", "me(self) -> Self")
         .replace("each(self)", "each(self) -> Iterator[str]")
         .replace("path=None)", "path: str | None = None) -> dict[str, float] | None")
-        .replace("shop(name)", "shop(name) -> Iterator[Cart]")
+        .replace("shop(name)", "shop(name: str) -> Iterator[Cart]")
         .replace("read(path)", "read(path: str) -> TextIOWrapper");
     assert_eq!(*text, expected, "{text}\n{}", now["text"]);
     let said = now["text"].as_str().unwrap();

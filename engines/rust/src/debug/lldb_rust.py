@@ -4,6 +4,7 @@
 
 import json
 import re
+import struct
 
 import lldb
 
@@ -41,6 +42,17 @@ LIBRARY = re.compile(r"^(alloc|core|std|hashbrown)::")
 def rust_name(name):
     """`Vec<unsigned char, Global> >` is `Vec<u8, Global>>`."""
     return CPP.sub(lambda m: NUMBERS[m.group(1)], name or "").replace("> >", ">>")
+
+
+def readable(name):
+    """`<shop::Cart as Sum>::sum` for the way older versions of Rust wrote names of functions."""
+    name = re.sub(r"::h[0-9a-f]{16}$", "", name or "")
+    if "$" not in name:
+        return name
+    for sign, meant in (("SP", "@"), ("BP", "*"), ("RF", "&"), ("LT", "<"), ("GT", ">"), ("LP", "("), ("RP", ")"), ("C", ",")):
+        name = name.replace("$%s$" % sign, meant)
+    name = re.sub(r"\$u([0-9a-f]+)\$", lambda m: chr(int(m.group(1), 16)), name)
+    return re.sub(r"(^|::)_(?=[<{&*(\[])", r"\1", name.replace("..", "::"))
 
 
 def bare(name):
@@ -351,8 +363,8 @@ def real(v, k):
     for i in (0, 3, 4, 5):
         word = target.GetAddressByteSize()
         code = int.from_bytes(memory(v, number(table) + i * word, word), "little")
-        name = (target.ResolveLoadAddress(code).GetFunction().GetName() or "") if code else ""
-        m = re.match(r"^core::ptr::drop_in_place<(.+)>$|^<(.+) as .+>::\w+$", name)
+        name = readable(target.ResolveLoadAddress(code).GetFunction().GetName()) if code else ""
+        m = re.match(r"^core::ptr::drop_(?:in_place|glue)(?:::)?<(.+)>$|^<(.+) as .+>::\w+$", name)
         if m:
             t = target.FindFirstType(m.group(1) or m.group(2))
             break
@@ -514,7 +526,7 @@ def unsized(v, name, deep):
 
 
 STEP = re.compile(r"\s*(?:\.(\w+)(\(\))?|\[\s*(\d+)\s*\])")
-PASSED = ("unwrap", "borrow", "borrow_mut", "as_ref", "as_str", "as_slice", "iter", "clone", "lock", "read", "write", "deref", "get_mut", "expect")
+PASSED = ("unwrap", "borrow", "borrow_mut", "as_ref", "as_mut", "as_str", "as_slice", "iter", "clone", "lock", "read", "write", "deref", "get_mut", "expect")
 
 
 class Plain:
@@ -599,6 +611,8 @@ def length_of(v):
 
 
 def variable(frame, name):
+    if name in semadex_side.kept:
+        return semadex_side.kept[name]
     # The innermost of several with one name comes last.
     all_ = [v for v in frame.GetVariables(True, True, False, True) if v.GetName() == name]
     if all_:
@@ -611,7 +625,7 @@ def follow(frame, code):
     """The value of a path from a variable on. `None` if it is something else or leads nowhere."""
     code = code.strip()
     stars = len(code) - len(code.lstrip("*&"))
-    m = re.match(r"[^\W\d]\w*", code[stars:])
+    m = re.match(r"\$?[^\W\d]\w*", code[stars:])
     if not m:
         return None
     v = variable(frame, m.group(0))
@@ -669,6 +683,12 @@ def semadex_locals(debugger, command, context, result, _):
     result.AppendMessage(json.dumps({"variables": out}))
 
 
+def why_not(e):
+    lines = [l for l in (e.GetCString() or "").splitlines() if "error:" in l]
+    why = lines[0].split("error:", 1)[1].strip() if lines else (e.GetCString() or "it can't be evaluated")
+    return re.sub(r"^<user expression \d+>:\d+:\d+: ", "", why)
+
+
 def semadex_eval(debugger, command, context, result, _):
     """The expression comes as a JSON string."""
     frame, code = frame_of(debugger, command)
@@ -684,9 +704,7 @@ def semadex_eval(debugger, command, context, result, _):
             v = frame.EvaluateExpression(code, options)
             e = v.GetError()
             if e.Fail():
-                lines = [l for l in (e.GetCString() or "").splitlines() if "error:" in l]
-                why = lines[0].split("error:", 1)[1].strip() if lines else (e.GetCString() or "it can't be evaluated")
-                answer = {"error": re.sub(r"^<user expression \d+>:\d+:\d+: ", "", why)}
+                answer = {"error": why_not(e)}
             else:
                 answer = said(v)
     except Exception as e:
@@ -761,5 +779,5 @@ def semadex_out(debugger, command, context, result, _):
 
 
 def __lldb_init_module(debugger, _):
-    for name in ("semadex_locals", "semadex_eval", "semadex_arm", "semadex_out", "semadex_disarm"):
+    for name in ("semadex_locals", "semadex_eval", "semadex_arm", "semadex_out", "semadex_disarm", "semadex_say"):
         debugger.HandleCommand("command script add -f %s.%s %s" % (__name__, name, name.replace("_", "-")))

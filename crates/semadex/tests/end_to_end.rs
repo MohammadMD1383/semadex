@@ -117,6 +117,7 @@ fn queries_answer_in_text_json_and_yaml() {
     assert_eq!(p.ok(&["outline", "a.toy"]), "1 function one\n");
     assert_eq!(p.ok(&["def", "a.toy:2:two"]), "b.toy:1:5  def two\n");
     assert_eq!(p.ok(&["refs", "one"]), "b.toy\n  2:5  use one\n");
+    assert_eq!(p.ok(&["refs", "a.toy:one"]), "b.toy\n  2:5  use one\n");
     assert_eq!(p.ok(&["refs", "a.toy#one", "--yaml"]).lines().next(), Some("items:"));
     let v: Value = serde_json::from_str(&p.ok(&["search", "o", "--json", "--limit", "1"])).unwrap();
     assert_eq!((v["total"].clone(), v["items"].as_array().unwrap().len()), (json!(2), 1));
@@ -232,7 +233,7 @@ fn edits_made_by_other_tools_are_seen_at_once() {
     p.write("b.toy", "def three\n");
     let (code, out, _) = p.run(&["check", "--all"]);
     assert_eq!(code, 1);
-    assert!(out.starts_with("a.toy:2:5: error: `two` is not declared [unknown]\n") && out.contains("\n1 errors in 2 files"), "{out}");
+    assert!(out.starts_with("a.toy:2:5: error: `two` is not declared [unknown]\n") && out.contains("\n1 error in 2 files"), "{out}");
     assert_eq!(p.run(&["check", "--all", "--fail-on", "warning"]).0, 1);
     p.write("new.toy", "def two\n");
     assert_eq!(p.run(&["check", "a.toy"]).0, 0);
@@ -266,12 +267,12 @@ fn a_check_also_tells_of_the_settings_a_file_is_under() {
     p.write("toy.settings", "x\n");
     let (code, out, _) = p.run(&["check", "a.toy"]);
     assert_eq!(code, 1);
-    assert!(out.starts_with("toy.settings:1:1: error: this must be empty\n") && out.contains("1 errors in 1 files"), "{out}");
+    assert!(out.starts_with("toy.settings:1:1: error: this must be empty\n") && out.contains("1 error in 1 file"), "{out}");
     for i in 0..30 {
         p.write(&format!("n{i}.toy"), "");
     }
     let (_, out, _) = p.run(&["check", "--all"]);
-    assert!(out.starts_with("toy.settings:1:1: error: this must be empty\n") && out.contains("\n1 errors in 32 files"), "{out}");
+    assert!(out.starts_with("toy.settings:1:1: error: this must be empty\n") && out.contains("\n1 error in 32 files"), "{out}");
 }
 
 #[test]
@@ -293,7 +294,7 @@ fn a_refactoring_takes_a_range_and_a_name() {
     assert!(out.contains("-def one\n+def whole\n"), "{out}");
     let out = p.ok(&["fixes", "a.toy:1:1-2:8", "--pick", "1", "--apply"]);
     // The other file used what is gone.
-    assert!(out.starts_with("changed a.toy\n1 new errors:\nb.toy:2:"), "{out}");
+    assert!(out.starts_with("changed a.toy\n1 new error:\nb.toy:2:"), "{out}");
     assert_eq!(p.read("a.toy"), "def part\n");
     assert_eq!(p.run(&["fixes", "b.toy:2-1"]).0, 3);
 }
@@ -437,7 +438,7 @@ fn an_engine_does_a_task_of_its_own() {
     assert_eq!(p.run(&["run", "ask"]).0, 1);
     // What it wants to have written is written, and checked.
     let said = p.ok(&["run", "ask", "--", "write", "a.toy", "use nowhere"]);
-    assert!(said.starts_with("write a.toy use nowhere\n1 new errors:\na.toy:1:5: error: "), "{said}");
+    assert!(said.starts_with("write a.toy use nowhere\n1 new error:\na.toy:1:5: error: "), "{said}");
     assert!(p.read("a.toy").starts_with("use nowhere\n"));
 }
 
@@ -663,7 +664,7 @@ fn an_engine_that_is_not_installed_leaves_the_others_working() {
     let (code, _, err) = p.run(&["def", "nothing"]);
     assert_eq!(code, 1);
     assert!(err.contains("could not start engine `absent`"), "{err}");
-    assert!(p.ok(&["check", "--all"]).contains("1 files have no working plugin"));
+    assert!(p.ok(&["check", "--all"]).contains("1 file has no working plugin"));
     // One that can't be read is named, too.
     std::fs::write(dir.join("plugin.toml"), manifest.replace("schema = 1", "schema = 1\nnews = 2")).unwrap();
     p.ok(&["stop"]);
@@ -1068,7 +1069,7 @@ fn a_task_asked_for_in_a_folder_is_that_of_its_project() {
         task("build"),
         task("test")
     );
-    std::fs::write(other.join("plugin.toml"), manifest).unwrap();
+    std::fs::write(other.join("plugin.toml"), &manifest).unwrap();
     std::fs::create_dir_all(p.root.join("svc/deep")).unwrap();
     p.write("svc/other.toml", "");
     let (code, _, err) = p.run(&["run", "build"]);
@@ -1079,4 +1080,150 @@ fn a_task_asked_for_in_a_folder_is_that_of_its_project() {
     assert!(inside("build").starts_with("other build\nsvc:build ok in "));
     assert!(inside("test").starts_with("other test\nsvc:test ok in "));
     assert!(p.run(&["run", "test"]).1.contains("a.toy:1"));
+    // A project below one of the same language is its own, unless the outer one says that it is a part.
+    p.write("other.toml", "");
+    assert!(inside("test").starts_with("other test\nsvc:test ok in "));
+    std::fs::write(other.join("plugin.toml"), manifest.replace("roots =", "whole = [\"other.toml: [parts]\"]\nroots =")).unwrap();
+    assert!(inside("test").starts_with("other test\nsvc:test ok in "));
+    p.write("other.toml", "[parts]\n");
+    assert!(inside("test").starts_with("other test\ntest ok in "));
+    assert!(!p.ok(&["tasks"]).contains("svc"));
+}
+
+#[test]
+fn a_task_that_hangs_can_be_stopped_and_shows_what_it_printed() {
+    let p = Project::new();
+    let other = p.dir.path().join("plugins/other");
+    std::fs::create_dir_all(&other).unwrap();
+    let manifest = "schema = 1\nid = \"other\"\nname = \"Other\"\nversion = \"1\"\n[[task]]\nname = \"hang\"\ncommand = [\"sh\", \"-c\", \"echo test one; sleep 60; echo two\"]\n";
+    std::fs::write(other.join("plugin.toml"), manifest).unwrap();
+    let begin = std::time::Instant::now();
+    let (code, out, _) = p.run(&["run", "hang", "--within", "1"]);
+    assert!(code == 1 && out.starts_with("test one\nhang was stopped, since its time was over, in "), "{out}");
+    assert!(begin.elapsed().as_secs() < 20);
+}
+
+#[test]
+fn projects_that_depend_on_the_one_asked_about_are_asked_too() {
+    let p = Project::new();
+    std::fs::remove_file(p.root.join("toy.root")).unwrap();
+    let project = |dir: &str, root: &str| {
+        std::fs::create_dir(p.root.join(dir)).unwrap();
+        p.write(&format!("{dir}/toy.root"), root);
+        p.write(&format!("{dir}/u.toy"), "use thing\n");
+    };
+    project("core", "name = \"the-core\"\n");
+    p.write("core/a.toy", "def thing\n");
+    project("app", "needs ../core\n");
+    project("alone", "");
+    let refs = p.ok(&["refs", "core/a.toy:1:thing"]);
+    assert_eq!(refs, "app/u.toy\n  1:5  use thing\ncore/u.toy\n  1:5  use thing\n");
+    let renamed = p.ok(&["rename", "core/a.toy:1:thing", "other", "--apply"]);
+    assert!(renamed.contains("changed app/u.toy") && renamed.contains("changed core/a.toy") && !renamed.contains("alone"), "{renamed}");
+    assert_eq!((p.read("app/u.toy"), p.read("alone/u.toy")), ("use other\n".into(), "use thing\n".into()));
+
+    // Its engine hears of what changes in the project it uses.
+    assert!(p.ok(&["check", "app"]).starts_with("0 errors"));
+    p.write("core/a.toy", "def thing\n");
+    let (code, out, _) = p.run(&["check", "app"]);
+    assert!(code == 1 && out.starts_with("app/u.toy:1:5: error"), "{out}");
+
+    // Not so many that they fill the memory: the rest is named.
+    p.write("core/a.toy", "def thing\n");
+    (0..7).for_each(|i| project(&format!("p{i}"), "needs the-core\n"));
+    let refs = p.ok(&["refs", "core/a.toy:1:thing"]);
+    assert!(refs.ends_with("note: the name also stands in a file of other projects here that depend on this one, which this doesn't cover: p6/u.toy\n"), "{refs}");
+}
+
+#[test]
+fn a_place_without_a_symbol_is_no_unused_symbol() {
+    let p = Project::new();
+    p.write("a.toy", "def lonely\n\n");
+    assert_eq!(p.run(&["refs", "a.toy:1:lonely"]).2, "`a.toy:1:lonely` is not used\n");
+    assert_eq!(p.run(&["refs", "a.toy:2:1"]).2, "the engine knows no symbol at `a.toy:2:1`, an empty line\n");
+}
+
+#[test]
+fn an_outline_of_very_many_declarations_stops() {
+    let p = Project::new();
+    p.write("a.toy", &(0..400).map(|i| format!("def f{i}\n")).collect::<String>());
+    let short = p.ok(&["outline", "a.toy"]);
+    assert_eq!(short.lines().count(), 301);
+    assert!(short.ends_with("not all of the 400 declarations; `a.toy#NAME` shows what is in one, --limit 0 all\n"), "{short}");
+    assert_eq!(p.ok(&["outline", "a.toy", "--limit", "0"]).lines().count(), 400);
+}
+
+#[test]
+fn errors_are_told_in_files_that_still_say_the_old_name() {
+    let p = Project::new();
+    let plugin = p.dir.path().join("plugins/toy/plugin.toml");
+    let text = std::fs::read_to_string(&plugin).unwrap();
+    std::fs::write(&plugin, text.replace("roots =", "env = { TOY_PLAIN = '1' }\nroots =")).unwrap();
+    p.write("shared.toy", "def lent\n");
+    p.write("other.toy", "def shared\nuse lent\n");
+    p.write("more.toy", "use lent\n");
+    let out = p.ok(&["rename", "shared.toy", "shared.txt", "--apply"]);
+    assert!(out.contains("\n1 new error:\nother.toy:2:5: error: `lent` is not declared"), "{out}");
+    (0..21).for_each(|i| p.write(&format!("u{i}.toy"), "use shared\n"));
+    let out = p.ok(&["rename", "other.toy:1:shared", "common", "--apply"]);
+    assert!(out.ends_with("note: so many files changed that they weren't looked at for new errors; `check --all` does it\n"), "{out}");
+}
+
+#[test]
+fn a_change_tells_the_warnings_it_brings() {
+    let p = Project::new();
+    let plugin = p.dir.path().join("plugins/toy/plugin.toml");
+    let text = std::fs::read_to_string(&plugin).unwrap();
+    std::fs::write(&plugin, text.replace("roots =", "env = { TOY_PLAIN = '1' }\nroots =")).unwrap();
+    p.write("shared.toy", "def lent\n");
+    p.write("soft.toy", "def shared\nuse gone\nuse lent\n");
+    let out = p.ok(&["rename", "shared.toy", "shared.txt", "--apply"]);
+    assert!(out.contains("\nno new errors\n1 new warning:\nsoft.toy:3:5: warning: `lent` is not declared"), "{out}");
+    p.write("shared.toy", "def lent\n");
+    p.write("soft.toy", &format!("def shared\n{}", "use lent\n".repeat(7)));
+    let out = p.ok(&["rename", "shared.toy", "away.txt", "--apply"]);
+    assert!(out.contains("\n7 new warnings:\n") && out.ends_with("\nand 2 more; `check --changed` shows them\n"), "{out}");
+    // Those that were there are no news.
+    assert!(!p.ok(&["rename", "soft.toy:1:shared", "common", "--apply"]).contains("warning"));
+}
+
+#[test]
+fn a_library_is_changed_only_where_one_asks_for_it() {
+    let p = Project::new();
+    std::fs::create_dir_all(p.root.join("vendor")).unwrap();
+    p.write("vendor/modules.txt", "");
+    p.write("vendor/far.toy", "def far\n");
+    p.write("near.toy", "use far\n");
+    let (code, _, told) = p.run(&["rename", "near.toy:1:far", "away", "--apply"]);
+    assert_eq!((code, told.as_str()), (3, "vendor/far.toy belongs to a library and would have to change; nothing was changed\n"));
+    assert!(p.ok(&["rename", "vendor/far.toy:1:far", "away", "--apply"]).contains("changed vendor/far.toy"));
+}
+
+#[test]
+fn a_name_of_very_many_symbols_lists_the_first() {
+    let p = Project::new();
+    p.write("a.toy", &"def same\n".repeat(400));
+    let (code, _, told) = p.run(&["doc", "a.toy#same"]);
+    assert_eq!((code, told.lines().count()), (2, 52), "{told}");
+    assert!(told.starts_with("`a.toy#same` matches 400 symbols") && told.ends_with("and 350 more; name its type or file too, as above\n"), "{told}");
+}
+
+#[test]
+fn an_engine_at_work_ends_with_the_background_process() {
+    let p = Project::new();
+    p.ok(&["refs", "one"]);
+    let status: Value = serde_json::from_str(&p.ok(&["status", "--json"])).unwrap();
+    let engine = status["engines"][0]["pid"].to_string();
+    let mut asked = p.command(&["run", "ask", "--", "for", "ever"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let alive = || Command::new("kill").args(["-0", &engine]).stderr(Stdio::null()).status().unwrap().success();
+    assert!(alive() && asked.try_wait().unwrap().is_none());
+    assert!(Command::new("kill").arg(status["pid"].to_string()).status().unwrap().success());
+    let ended = (0..50).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        !alive()
+    });
+    let _ = asked.kill();
+    let _ = asked.wait();
+    assert!(ended);
 }

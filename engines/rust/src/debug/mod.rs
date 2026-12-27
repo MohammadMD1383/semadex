@@ -28,6 +28,10 @@ const LIMIT: Duration = Duration::from_secs(60);
 const OURS: u64 = 1 << 40;
 /// Keeps GDB from reading long lists to their end.
 const PRINTERS: &str = include_str!("printers.py");
+/// Calls in expressions, and what they need of each debugger.
+const CALLS: &str = include_str!("calls.py");
+const GDB_CALLS: &str = include_str!("calls_gdb.py");
+const LLDB_CALLS: &str = include_str!("calls_lldb.py");
 /// Two commands for LLDB: `semadex-locals` and `semadex-eval`.
 const LLDB: &str = include_str!("lldb_rust.py");
 /// So many entries of a list are gone through for one far behind.
@@ -214,7 +218,7 @@ impl Debugger {
 
     fn evaluate(&self, code: &str, frame: &Value) -> Result<Value, String> {
         if self.lldb {
-            return value::evaluate(code, &|c| self.command("semadex-eval", frame, &ascii(c)), None);
+            return value::evaluate(&self.with_calls(code, frame)?, &|c| self.command("semadex-eval", frame, &ascii(c)), None);
         }
         let ask = |c: &str| self.request("evaluate", json!({"expression": c, "frameId": frame, "context": "watch"}));
         let far = value::furthest(code).filter(|n| *n >= 200);
@@ -228,11 +232,31 @@ impl Debugger {
             }
             limit(n + 1);
         }
-        let r = value::evaluate(code, &ask, Some(&|r, n| self.parts(r, n)));
+        let r = self.with_calls(code, frame).and_then(|code| value::evaluate(&code, &ask, Some(&|r, n| self.parts(r, n))));
         if far.is_some() {
             limit(200);
         }
         r
+    }
+
+    /// The expression with its calls made and their results in the place of them.
+    fn with_calls(&self, code: &str, frame: &Value) -> Result<String, String> {
+        if !code.contains('(') {
+            return Ok(code.to_owned());
+        }
+        if self.lldb {
+            let said = self.command("semadex-say", frame, &ascii(code))?;
+            return Ok(said["code"].as_str().unwrap_or(code).to_owned());
+        }
+        let run = format!("python semadex_say({})", ascii(code));
+        let r = self.request("evaluate", json!({"expression": run, "frameId": frame, "context": "repl"})).unwrap_or_default();
+        let said = r["result"].as_str().and_then(|t| t.lines().find_map(|l| l.strip_prefix("semadex:")));
+        let said: Value = said.and_then(|t| serde_json::from_str(t).ok()).unwrap_or_default();
+        match said["error"].as_str() {
+            Some(why) => Err(why.to_owned()),
+            // GDB has no script of ours when Rust's own are missing.
+            None => Ok(said["code"].as_str().unwrap_or(code).to_owned()),
+        }
     }
 
     fn render(&self, v: &Value) -> String {
@@ -416,7 +440,7 @@ impl Session {
         if lldb {
             let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
             let script = dir.path().join("lldb_rust.py");
-            std::fs::write(&script, LLDB).map_err(|e| format!("{}: {e}", script.display()))?;
+            std::fs::write(&script, [LLDB, CALLS, LLDB_CALLS].concat()).map_err(|e| format!("{}: {e}", script.display()))?;
             launch["initCommands"] = json!([
                 "settings set symbols.enable-external-lookup false",
                 format!("command script import \"{}\"", script.display()),
@@ -451,7 +475,9 @@ impl Session {
                     .arg(format!("add-auto-load-safe-path {}", e.display()))
                     .env("PYTHONPATH", e);
                 // A JSON string is one for Python too.
-                c.arg("-iex").arg(format!("python exec({}, globals())", json!(PRINTERS)));
+                for script in [PRINTERS, CALLS, GDB_CALLS] {
+                    c.arg("-iex").arg(format!("python exec({}, globals())", json!(script)));
+                }
             }
             if let Some((from, to)) = &mapped {
                 c.arg("-iex").arg(format!("set substitute-path {from} {to}"));

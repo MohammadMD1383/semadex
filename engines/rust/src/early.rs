@@ -50,7 +50,10 @@ impl Engine {
         let known = match method {
             "workspace/symbol" => self.declared(p["query"].as_str().unwrap_or("")),
             _ if NEAR.contains(&method) => {
-                let a = self.ridx().ok()?.request(method, p.clone(), LIMIT);
+                let mut a = self.ridx().ok()?.request(method, p.clone(), LIMIT);
+                if let (true, Ok(a)) = (method == "textDocument/hover", &mut a) {
+                    self.tidy_hover(p, a);
+                }
                 let empty = match &a {
                     Ok(v) => v.is_null() || v.as_array().is_some_and(Vec::is_empty),
                     Err(e) => is_nothing(e) || e["message"].as_str().is_some_and(|m| m.contains("index")),
