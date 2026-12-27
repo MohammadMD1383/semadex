@@ -25,30 +25,53 @@ const MOST_FILES: usize = 20;
 const MOST_PLACES: usize = 200;
 const LONGEST: Duration = Duration::from_millis(1500);
 
-/// The changes of one file that stay inside of their lines.
-struct Changes(Vec<(At, At, String)>);
+/// A file before and after its changes, and what is put where, by the bytes of the old text.
+struct Changes {
+    old: String,
+    new: String,
+    edits: Vec<(usize, usize, String)>,
+}
 
 impl Changes {
-    fn read(edits: &Value) -> Option<Changes> {
+    fn read(old: String, edits: &[Value]) -> Result<Changes> {
+        let new = text::apply_edits(&old, edits)?;
+        // Written as the file has its lines.
+        let windows = old.find('\n').is_some_and(|n| old[..n].ends_with('\r'));
         let one = |e: &Value| {
-            let (start, end) = (at(&e["range"]["start"]), at(&e["range"]["end"]));
-            let new = e["newText"].as_str()?;
-            (start.0 == end.0 && !new.contains('\n')).then(|| (start, end, new.to_owned()))
+            let (range, put) = (&e["range"], e["newText"].as_str().unwrap_or(""));
+            let put = if windows { put.replace("\r\n", "\n").replace('\n', "\r\n") } else { put.to_owned() };
+            (text::offset(&old, &range["start"]), text::offset(&old, &range["end"]), put)
         };
-        edits.as_array()?.iter().map(one).collect::<Option<_>>().map(Changes)
+        let edits = edits.iter().map(one).collect();
+        Ok(Changes { old, new, edits })
     }
 
-    /// Where something is after the changes; `name` is what stands there then. None if it is gone.
+    /// Where something is after the changes; `name` is what stands there then. None if it is gone, or if more changes
+    /// around it than can be told.
     fn after(&self, place: At, name: &str) -> Option<At> {
-        let mut column = place.1 as i64;
-        for (start, end, new) in self.0.iter().filter(|(s, ..)| s.0 == place.0) {
-            if end.1 <= place.1 {
-                column += width(new) as i64 - (end.1 - start.1) as i64;
-            } else if start.1 <= place.1 {
-                column += width(&new[..new.rfind(name)?]) as i64 - (place.1 - start.1) as i64;
+        let old = text::offset(&self.old, &text::position(place.0 as usize, place.1 as usize));
+        let mut new = old as i64;
+        for (start, end, put) in &self.edits {
+            if *end <= old {
+                new += put.len() as i64 - (end - start) as i64;
+            } else if *start <= old {
+                if self.old[*start..*end].contains('\n') || put.contains('\n') {
+                    return None;
+                }
+                new += put.rfind(name)? as i64 - (old - start) as i64;
             }
         }
-        Some((place.0, column as u64))
+        let new = usize::try_from(new).ok().filter(|n| self.new.is_char_boundary(*n))?;
+        let line = self.new[..new].rfind('\n').map_or(0, |n| n + 1);
+        Some((self.new[..line].matches('\n').count() as u64, width(&self.new[line..new]) as u64))
+    }
+
+    /// Where something that begins with what is put there is, if it is taken to be behind that.
+    fn behind(&self, place: At, name: &str) -> Option<At> {
+        let old = text::offset(&self.old, &text::position(place.0 as usize, place.1 as usize));
+        let put = &self.edits.iter().find(|(start, end, _)| start == end && *start == old)?.2;
+        let after = self.after(place, name)?;
+        (!put.contains('\n')).then(|| (after.0, after.1.saturating_sub(width(put) as u64)))
     }
 }
 
@@ -60,9 +83,10 @@ fn at(p: &Value) -> At {
     (p["line"].as_u64().unwrap_or(0), p["character"].as_u64().unwrap_or(0))
 }
 
-/// Refuses a rename to `to` that would change what a name means. `edit` is what the engine wants to change.
+/// Refuses a rename to `to`, or something else that brings this name, if it would change what a name means. `edit` is
+/// what the engine wants to change.
 pub fn refuse(ws: &Workspace, s: &Session, edit: &Value, to: &str) -> Result<()> {
-    let mut files: HashMap<PathBuf, (String, Changes)> = HashMap::new();
+    let mut files: HashMap<PathBuf, Changes> = HashMap::new();
     let mut places: Vec<(PathBuf, At)> = Vec::new();
     let mut taken = false;
     // The file of a module that is renamed as well can't be asked about before it is there.
@@ -71,15 +95,16 @@ pub fn refuse(ws: &Workspace, s: &Session, edit: &Value, to: &str) -> Result<()>
     }
     for (uri, edits) in text_edits(edit) {
         let Some(path) = uri.as_str().and_then(text::path_of) else { return Ok(()) };
-        let (Ok(content), Some(changes)) = (session::read(&path), Changes::read(edits)) else { return Ok(()) };
+        let Ok(content) = session::read(&path) else { return Ok(()) };
         if files.contains_key(&path) || files.len() == MOST_FILES {
             return Ok(());
         }
         let there = named(&content, &path, to);
         taken |= !there.is_empty();
         places.extend(there.into_iter().map(|p| (path.clone(), p)));
-        places.extend(changes.0.iter().filter(|(.., new)| new.trim_matches('`') == to).map(|(start, ..)| (path.clone(), *start)));
-        files.insert(path, (text::apply_edits(&content, edits.as_array().map_or(&[], Vec::as_slice))?, changes));
+        let edits = edits.as_array().map_or(&[][..], Vec::as_slice);
+        places.extend(edits.iter().filter(|e| e["newText"].as_str().is_some_and(|n| n.trim_matches('`') == to)).map(|e| (path.clone(), at(&e["range"]["start"]))));
+        files.insert(path, Changes::read(content, edits)?);
     }
     if !taken || places.len() > MOST_PLACES || !s.client.supports("definitionProvider") {
         return Ok(());
@@ -101,15 +126,11 @@ pub fn refuse(ws: &Workspace, s: &Session, edit: &Value, to: &str) -> Result<()>
         Some(all.iter().filter_map(one).collect::<Places>()).filter(|p| !p.is_empty())
     };
     let moved = |(path, place): &(PathBuf, At)| match files.get(path) {
-        Some((_, changes)) => changes.after(*place, to).map(|p| (path.clone(), p)),
+        Some(changes) => changes.after(*place, to).map(|p| (path.clone(), p)),
         None => Some((path.clone(), *place)),
     };
     // `import "x"` that becomes `import y "x"` is declared where it was, or behind the new name.
-    let inserted = |(path, place): &(PathBuf, At)| {
-        let new = &files.get(path)?.1.0.iter().find(|(start, end, _)| start == end && start == place)?.2;
-        let (path, end) = moved(&(path.clone(), *place))?;
-        Some((path, (end.0, end.1 - width(new) as u64)))
-    };
+    let inserted = |(path, place): &(PathBuf, At)| Some((path.clone(), files.get(path)?.behind(*place, to)?));
     // What each place leads to now, told as it is after the changes.
     let mut before = Vec::new();
     for (path, place) in &places {
@@ -119,7 +140,7 @@ pub fn refuse(ws: &Workspace, s: &Session, edit: &Value, to: &str) -> Result<()>
         let should = should.into_iter().chain(now.iter().filter_map(inserted)).collect();
         before.push((path, *place, new, should));
     }
-    let drafts: Vec<(&Path, &str)> = files.iter().map(|(p, (t, _))| (p.as_path(), t.as_str())).collect();
+    let drafts: Vec<(&Path, &str)> = files.iter().map(|(p, c)| (p.as_path(), c.new.as_str())).collect();
     let other = s.with_drafts(&drafts, || {
         let differs = |(path, place, new, should): &(&PathBuf, At, At, Places)| {
             let does = leads_to(path, *new)?;
@@ -272,9 +293,14 @@ mod tests {
     fn places_move_with_the_changes_before_them() {
         let edit = |from: u64, to: u64, new: &str| json!({"range": {"start": {"line": 0, "character": from}, "end": {"line": 0, "character": to}}, "newText": new});
         // `p + limit + p` with `p` renamed, and what engines put in front of a name that would be hidden.
-        let c = Changes::read(&json!([edit(0, 1, "limit"), edit(4, 9, "K.limit"), edit(12, 13, "limit")])).unwrap();
+        let edits = [edit(0, 1, "limit"), edit(4, 9, "K.limit"), edit(12, 13, "limit")];
+        let c = Changes::read("p + limit + p\né limit".into(), &edits).unwrap();
         assert_eq!([0, 4, 12].map(|n| c.after((0, n), "limit")), [Some((0, 0)), Some((0, 10)), Some((0, 18))]);
-        assert_eq!(c.after((1, 4), "limit"), Some((1, 4)));
-        assert!(Changes::read(&json!([edit(0, 1, "a\nb")])).is_none());
+        assert_eq!(c.after((1, 2), "limit"), Some((1, 2)));
+        // A line more above.
+        let c = Changes::read("a(z)\nz".into(), &[edit(0, 0, "let z = 1;\n"), edit(2, 3, "z")]).unwrap();
+        assert_eq!((c.after((0, 2), "z"), c.after((1, 0), "z")), (Some((1, 2)), Some((2, 0))));
+        let c = Changes::read("import \"x\"".into(), &[edit(7, 7, "y ")]).unwrap();
+        assert_eq!((c.after((0, 7), "x"), c.behind((0, 7), "x")), (Some((0, 9)), Some((0, 7))));
     }
 }

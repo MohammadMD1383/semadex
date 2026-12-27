@@ -1531,6 +1531,10 @@ impl Call<'_> {
         if plan.is_empty() && self.params["name"].is_null() && a["data"].get("newName").is_some() {
             return Err(Error::usage(format!("without a new name this changes nothing; say in `name` what you want ({})", a["title"].as_str().unwrap_or(""))));
         }
+        // What it makes may get a name that is taken.
+        if let Some(name) = self.str("name").filter(|n| n.chars().all(|c| c.is_alphanumeric() || c == '_')) {
+            taken::refuse(self.ws, &s, &a["edit"], name)?;
+        }
         self.finish_checked(plan, std::slice::from_ref(&s), &path, &[])
     }
 
