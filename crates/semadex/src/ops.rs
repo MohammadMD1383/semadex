@@ -876,7 +876,7 @@ impl Call<'_> {
             let content = session::read(&path)?;
             let Some(name) = text::word_at(&content, line, character) else { return Ok(Vec::new()) };
             let missed = missed::look(self.ws, &path, (line as u64, character as u64), name, &known)?;
-            self.unsure.borrow_mut().extend(missed.note(self.ws, name, done));
+            self.unsure.borrow_mut().extend(missed.notes(self.ws, name, done));
             Ok(missed.used)
         };
         // It is a second look: without it the answer is what the engine says.
