@@ -629,7 +629,7 @@ enum Place {
 /// The class of a value when its code is in the project.
 fn place(
     context: &Context<'_>,
-    changes: &mut Changes<'_, '_>,
+    changes: &mut Changes<'_>,
     owner: Option<&Ty>,
     node: SyntaxNode<'_>,
 ) -> Result<Place, String> {
@@ -656,7 +656,7 @@ fn place(
 
 fn put(
     context: &Context<'_>,
-    changes: &mut Changes<'_, '_>,
+    changes: &mut Changes<'_>,
     place: Place,
     code: impl Fn(&str) -> String,
     first: bool,

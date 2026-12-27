@@ -187,6 +187,14 @@ impl Target {
     }
 }
 
+/// semadex: what the name at `offset` declares or means, unless it's a local.
+pub(crate) fn declared_at(db: &RootDatabase, file: FileId, offset: usize) -> Vec<ItemLocation> {
+    match Target::at(db, file, offset) {
+        Some((Target::Declarations(all), _)) => all,
+        _ => Vec::new(),
+    }
+}
+
 /// semadex: what the member with this name of `object : Base { … }` overrides.
 fn overridden_at(db: &RootDatabase, file: FileId, name: TextRange) -> Option<Vec<ItemLocation>> {
     let source = db

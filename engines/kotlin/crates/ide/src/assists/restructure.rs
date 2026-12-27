@@ -42,7 +42,7 @@ fn item_named(context: &Context<'_>, name: SyntaxNode<'_>) -> Option<ItemId> {
 fn family(
     context: &Context<'_>,
     name: SyntaxNode<'_>,
-    changes: &mut Changes<'_, '_>,
+    changes: &mut Changes<'_>,
     in_java: JavaChange,
 ) -> Result<Vec<(FileId, TextRange)>, String> {
     let mut out = vec![(context.file(), TextRange::of(name))];
@@ -752,7 +752,7 @@ fn import_object(
     context: &Context<'_>,
     there: &Context<'_>,
     class: &str,
-    changes: &mut Changes<'_, '_>,
+    changes: &mut Changes<'_>,
 ) {
     let from = &hir::file_item_tree(context.db, context.source).package;
     let to = &hir::file_item_tree(there.db, there.source).package;
@@ -892,7 +892,7 @@ fn redeclared(
     all: &[Parameter<'_>],
     object: &Object,
     inner: &mut Vec<(FileId, TextEdit)>,
-    changes: &mut Changes<'_, '_>,
+    changes: &mut Changes<'_>,
 ) -> Result<(), String> {
     let own = parameters(there, function)?;
     if own.len() != all.len() {

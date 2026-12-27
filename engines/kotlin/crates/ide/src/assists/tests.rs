@@ -1436,6 +1436,127 @@ class Front implements Door {
 }
 
 #[test]
+fn members_in_one_line_and_of_an_objects_class_move_right() {
+    let code = "open class Shape(val w: Int) { fun area(): Int = 1; private fun half() = 2 }\nobject Single { fun go(): Int = 1; @JvmField val x = 2 }\n";
+    let files = format!("//- /app/a/Main.kt\npackage a\n{code}");
+    let text = after(&files, "Shape", "extract.superclass", Some("Base"));
+    assert!(
+        text.contains("open class Shape(override val w: Int) : Base() { private fun half() = 2 }"),
+        "{text}"
+    );
+    let text = after(&files, "Single", "extract.superclass", Some("Base"));
+    assert!(
+        text.contains("object Single : Base() { @JvmField val x = 2 }"),
+        "{text}"
+    );
+    let text = after(&files, "Single", "extract.superclass", Some("Base(x)"));
+    assert!(text.starts_with("refused: `JvmField` makes it"), "{text}");
+}
+
+#[test]
+fn calls_among_the_arguments_of_a_changed_call_are_changed_too() {
+    let code = "fun first(a: Int, b: Int) = a + b\nfun second(done: () -> Int, n: Int) = done() + n\nval x = first(first(1, 2), first(3, first(4, 5)))\nval y = second({ second({ 1 }, 2) }, 3)\n";
+    let files = format!("//- /app/a/Main.kt\npackage a\n{code}");
+    let text = after(&files, "first", "signature", Some("b, a, c: Int = 0"));
+    assert!(
+        text.contains("val x = first(first(first(5, 4, 0), 3, 0), first(2, 1, 0), 0)"),
+        "{text}"
+    );
+    let text = after(&files, "second", "signature", Some("n, done"));
+    assert!(
+        text.contains("val y = second(3, { second(2, { 1 }) })"),
+        "{text}"
+    );
+}
+
+/// The engine of Java changes the Java code, and says what the parameters are then.
+#[test]
+fn kotlin_code_follows_a_java_method_with_other_parameters() {
+    let files = "\
+//- /app/a/Main.kt
+package a
+class Local : Base(1) {
+    override fun run(count: Int, then: Then): Int = super.run(count, then) + count
+}
+fun use(base: Base) {
+    base.run(1) { println(it) }
+    object : Base(2) { override fun run(n: Int, t: Then) = n }.run(3, { })
+}
+//- /app/a/Base.java
+package a;
+public class Base {
+    public Base(int size) {}
+    public int run(int n, Then then) { return n; }
+}
+//- /app/a/Then.java
+package a;
+public interface Then { void go(int n); }
+";
+    let follow = |name: &str, old: &[&str], new: &[(&str, Option<usize>, &str, &str)]| {
+        let fixture = Fixture::with_mini_stdlib(files);
+        let analysis = Analysis {
+            db: fixture.database.clone(),
+        };
+        let file = fixture.file("/app/a/Base.java");
+        let offset = fixture.vfs.contents(file).unwrap().find(name).unwrap();
+        let old: Vec<_> = old.iter().map(|it| ((*it).to_owned(), false)).collect();
+        let written = |text: &str| (!text.is_empty()).then(|| text.to_owned());
+        let new: Vec<_> = new
+            .iter()
+            .map(|(name, old, ty, value)| crate::FromJava {
+                name: (*name).to_owned(),
+                old: *old,
+                ty: written(ty),
+                value: written(value),
+            })
+            .collect();
+        let change = analysis.follow_java_signature(file, offset, &old, &new);
+        match change.unwrap() {
+            Ok(change) => applied(&fixture, change),
+            Err(why) => why,
+        }
+    };
+    let text = follow(
+        "run",
+        &["n", "then"],
+        &[
+            ("s", None, "String", "\"a\""),
+            ("n", Some(0), "long", ""),
+            ("then", Some(1), "", ""),
+        ],
+    );
+    assert_eq!(
+        text,
+        "\
+package a
+class Local : Base(1) {
+    override fun run(s: String?, count: Long, then: Then): Int = super.run(\"a\", count, then) + count
+}
+fun use(base: Base) {
+    base.run(\"a\", 1) { println(it) }
+    object : Base(2) { override fun run(s: String?, n: Long, t: Then) = n }.run(\"a\", 3, { })
+}
+"
+    );
+    let text = follow(
+        "Base(int",
+        &["size"],
+        &[("size", Some(0), "", ""), ("wide", None, "boolean", "true")],
+    );
+    assert!(text.contains("class Local : Base(1, true) {"), "{text}");
+    assert!(text.contains("object : Base(2, true) {"), "{text}");
+    let list = [
+        ("all", None, "List<String>", "null"),
+        ("n", Some(0), "", ""),
+        ("then", Some(1), "", ""),
+    ];
+    assert_eq!(
+        follow("run", &["n", "then"], &list),
+        "Kotlin has another word for `List<String>`"
+    );
+}
+
+#[test]
 fn what_would_not_compile_is_refused() {
     let files = "\
 //- /app/a/Main.kt

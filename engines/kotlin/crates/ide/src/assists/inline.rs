@@ -649,10 +649,14 @@ fn same_this(
 pub(super) fn removed(context: &Context<'_>, declaration: SyntaxNode<'_>) -> TextEdit {
     let text = context.parse.text();
     let start = first_byte(context, declaration);
-    let mut range = whole_lines(
-        text,
-        TextRange::new(start, super::whole_range(declaration).end as usize),
-    );
+    let mut end = super::whole_range(declaration).end as usize;
+    // `fun a() {}; fun b() {}` in one line.
+    let rest = text[end..].trim_start_matches([' ', '\t']);
+    if let Some(rest) = rest.strip_prefix(';') {
+        let rest = rest.trim_start_matches([' ', '\t']);
+        end = text.len() - rest.len();
+    }
+    let mut range = whole_lines(text, TextRange::new(start, end));
     let before = &text[..range.start as usize];
     let after = &text[range.end as usize..];
     let is_first = before.trim_end().ends_with('{') || before.trim().is_empty();
@@ -825,7 +829,7 @@ fn beside_object(
     body: &Body<'_>,
     there: &Context<'_>,
     place: SyntaxNode<'_>,
-    changes: &mut Changes<'_, '_>,
+    changes: &mut Changes<'_>,
 ) -> Result<Vec<(TextRange, String)>, String> {
     use hir::ClassKind::{CompanionObject, Object};
     let map = hir::file_item_source_map(context.db, context.source);

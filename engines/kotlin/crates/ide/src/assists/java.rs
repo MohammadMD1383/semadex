@@ -51,6 +51,18 @@ pub struct JavaParameter {
     pub declared: Option<String>,
 }
 
+/// A parameter that a method of Java gets, of which Kotlin code has to know.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FromJava {
+    pub name: String,
+    /// Which of the old ones it is.
+    pub old: Option<usize>,
+    /// The type as Java writes it, where it is new or another one.
+    pub ty: Option<String>,
+    /// What callers pass for a new one.
+    pub value: Option<String>,
+}
+
 /// Where a refactoring says what Java code needs, if the client takes care of that.
 pub(super) type Sink = Rc<RefCell<Vec<InJava>>>;
 
@@ -151,6 +163,31 @@ pub(super) fn type_in_java(written: &str) -> Option<String> {
         }
     };
     Some(if nullable { boxed } else { plain }.to_owned())
+}
+
+/// A type of Java as Kotlin writes it. `None` for one that may need more than a word.
+pub(super) fn type_from_java(written: &str) -> Option<String> {
+    let written = written.trim();
+    let name = written.strip_prefix("java.lang.").unwrap_or(written);
+    Some(match name {
+        "int" => "Int".to_owned(),
+        "long" => "Long".to_owned(),
+        "short" => "Short".to_owned(),
+        "byte" => "Byte".to_owned(),
+        "char" => "Char".to_owned(),
+        "boolean" => "Boolean".to_owned(),
+        "float" => "Float".to_owned(),
+        "double" => "Double".to_owned(),
+        "Integer" => "Int?".to_owned(),
+        "Character" => "Char?".to_owned(),
+        "Long" | "Short" | "Byte" | "Boolean" | "Float" | "Double" | "String" => format!("{name}?"),
+        "Object" => "Any?".to_owned(),
+        _ => {
+            let is_qualified =
+                name.contains('.') && name.split('.').all(syntax::names::is_plain_identifier);
+            return is_qualified.then(|| format!("{name}?"));
+        }
+    })
 }
 
 /// A value of Kotlin as Java writes it, when both write it the same way.

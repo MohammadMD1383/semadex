@@ -284,7 +284,7 @@ fn head(
 
 /// Lets a file use what the head of a member says.
 fn import_head(
-    changes: &mut Changes<'_, '_>,
+    changes: &mut Changes<'_>,
     context: &Context<'_>,
     node: SyntaxNode<'_>,
     file: FileId,
@@ -649,8 +649,10 @@ fn superclass(
             .iter()
             .find(|(name, _)| *name == item.name.as_str())
             .map(|(_, only_head)| *only_head);
-        let chosen =
-            chosen.or((all_public && item.visibility == Visibility::Public).then_some(false));
+        let chosen = chosen.or((all_public
+            && item.visibility == Visibility::Public
+            && of_the_class_itself(context, *member).is_none())
+        .then_some(false));
         let Some(only_head) = chosen else {
             continue;
         };
@@ -833,8 +835,25 @@ fn protected(member: SyntaxNode<'_>) -> Result<TextEdit, String> {
     })
 }
 
+/// The word that makes a member of an object one that Java has without an instance.
+fn of_the_class_itself(context: &Context<'_>, member: SyntaxNode<'_>) -> Option<&'static str> {
+    let is_object =
+        |n: SyntaxNode<'_>| matches!(n.kind(), "object_declaration" | "companion_object");
+    let modifiers = syntax::named_children(member).find(|n| n.kind() == "modifiers")?;
+    let words = ["JvmField", "JvmStatic", "const"];
+    let word = words
+        .into_iter()
+        .find(|word| has_word(context.text(modifiers), word))?;
+    ancestors(member).any(is_object).then_some(word)
+}
+
 /// Fails for a property that gets its value from the constructor of the class.
 fn gets_its_value_there(context: &Context<'_>, member: SyntaxNode<'_>) -> Result<(), String> {
+    if let Some(word) = of_the_class_itself(context, member) {
+        return Err(format!(
+            "`{word}` makes it a member of the object's class itself"
+        ));
+    }
     for name in with_accessors(member).into_iter().flat_map(names) {
         let Some((_, local)) = context.local(name) else {
             continue;
@@ -919,6 +938,11 @@ fn pulled_up(
     let item = tree.item(member.location.item);
     let name = item.name.to_string();
     let file = kotlin_file(context, target).ok_or("the class above isn't Kotlin")?;
+    if let Some(word) = of_the_class_itself(context, member.node) {
+        return Err(format!(
+            "`{word}` makes it a member of the object's class itself"
+        ));
+    }
     let target_tree = hir::item_tree(context.db, target.container);
     let target_item = target_tree.item(target.item);
     let is_interface = matches!(target_item.kind, ItemKind::Class(ClassKind::Interface));

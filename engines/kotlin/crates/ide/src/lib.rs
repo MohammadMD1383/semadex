@@ -44,7 +44,7 @@ use std::sync::Arc;
 use hir::{FileChange, FileId, ProjectModel, RootDatabase, SourceDatabase};
 use syntax::{SyntaxError, TextRange};
 
-pub use assists::{Assist, InJava, JavaChange, JavaParameter};
+pub use assists::{Assist, FromJava, InJava, JavaChange, JavaParameter};
 pub use code_lens::{CodeLens, CodeLensKind, TestTarget};
 pub use completion::{CompletionItem, CompletionKind, Completions};
 pub use diagnostics::{Check, Diagnostic, DiagnosticsConfig, Fix, Severity, Stability, TextEdit};
@@ -318,6 +318,18 @@ impl Analysis {
         changes_java: bool,
     ) -> Cancellable<Result<(SourceChange, Vec<InJava>), String>> {
         self.with_db(|db| assists::resolve(db, file, range, id, name, changes_java))
+    }
+
+    /// semadex: what Kotlin code needs when a method of Java, whose name is at a place, gets other
+    /// parameters. Of the `old` ones it is said which takes any number of values.
+    pub fn follow_java_signature(
+        &self,
+        file: FileId,
+        offset: usize,
+        old: &[(String, bool)],
+        new: &[FromJava],
+    ) -> Cancellable<Result<SourceChange, String>> {
+        self.with_db(|db| assists::follow_java(db, file, offset, old, new))
     }
 
     /// The edits that organize `file`'s imports; none when they are.

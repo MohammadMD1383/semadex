@@ -1438,6 +1438,10 @@ pub fn code_action(
             if let Some(name) = &assist.new_name {
                 data["newName"] = serde_json::json!(name);
             }
+            // semadex: nothing is left of it for code in another language.
+            if matches!(assist.id, "inline_method" | "inline_constant") {
+                data["declaration"] = serde_json::json!(params.range.start);
+            }
             (None, Some(data))
         } else {
             (Some(proto::workspace_edit(&snap, &assist.change)?), None)
@@ -1577,6 +1581,24 @@ fn resolve_named(
     match snap.analysis.named_change(position, &data.named, name)? {
         Ok(ide::NamedChange::Edit(change)) => {
             action.edit = Some(proto::workspace_edit(snap, &change)?);
+            let elsewhere = match (data.named.as_str(), name) {
+                ("signature", Some(name)) => snap.analysis.signature_elsewhere(position, name)?,
+                _ => None,
+            };
+            // For the client to change the Kotlin code that calls the method.
+            action.data = elsewhere.map(|it| {
+                let old = it.old.iter().map(|p| {
+                    let varargs = p.ty.ends_with("...");
+                    serde_json::json!({ "name": p.name, "varargs": varargs })
+                });
+                let new = it.new.iter().map(|p| {
+                    serde_json::json!({
+                        "name": p.name, "old": p.old, "type": p.ty, "value": p.value,
+                    })
+                });
+                let (old, new): (Vec<_>, Vec<_>) = (old.collect(), new.collect());
+                serde_json::json!({ "elsewhere": { "old": old, "new": new } })
+            });
         }
         Ok(ide::NamedChange::DeleteFile(_)) => {
             let delete = lsp::ResourceOp::Delete(lsp::DeleteFile {
