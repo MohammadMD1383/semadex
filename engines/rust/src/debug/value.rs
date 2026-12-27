@@ -160,7 +160,10 @@ fn at(v: &Value, parts: &Parts, deep: usize, many: usize) -> String {
         return format!("{by}{open}{}{}{close}", items.join(", "), more(items.len()));
     }
     // `Box<[u8]>` has the entries as its own parts.
-    if name == "Box" && kind.contains("Box<[") && all.iter().all(|p| p["name"].as_str().is_some_and(|n| n.trim_matches(['[', ']']).parse::<u32>().is_ok())) {
+    if name == "Box"
+        && kind.contains("Box<[")
+        && all.iter().all(|p| p["name"].as_str().is_some_and(|n| n.trim_matches(['[', ']']).parse::<u32>().is_ok()))
+    {
         let items: Vec<String> = all.iter().take(many).map(|p| at(p, parts, deep - 1, many)).collect();
         return format!("Box([{}{}])", items.join(", "), if all.len() > many { ", …" } else { "" });
     }
@@ -181,7 +184,20 @@ fn at(v: &Value, parts: &Parts, deep: usize, many: usize) -> String {
         let value = at(i, parts, deep, many);
         return if matches!(
             name,
-            "Atomic" | "Align1" | "Align2" | "Align4" | "Align8" | "Align16" | "UnsafeCell" | "MaybeDangling" | "NonNull" | "Unique" | "PathBuf" | "Path" | "OsString" | "OsStr"
+            "Atomic"
+                | "Align1"
+                | "Align2"
+                | "Align4"
+                | "Align8"
+                | "Align16"
+                | "UnsafeCell"
+                | "MaybeDangling"
+                | "NonNull"
+                | "Unique"
+                | "PathBuf"
+                | "Path"
+                | "OsString"
+                | "OsStr"
         ) {
             value
         } else {
@@ -320,7 +336,10 @@ fn walk(start: Value, steps: &[Step], parts: &Parts) -> Option<Value> {
                 let n = p["name"].as_str().unwrap_or("");
                 match s {
                     Step::Field(f) => n == *f || n.strip_prefix("__") == Some(f),
-                    Step::Index(i) => (kind.starts_with('[') || kind.contains("Box<[") || text.contains("size=")) && n.trim_matches(['[', ']']).parse() == Ok(*i),
+                    Step::Index(i) => {
+                        (kind.starts_with('[') || kind.contains("Box<[") || text.contains("size="))
+                            && n.trim_matches(['[', ']']).parse() == Ok(*i)
+                    }
                     Step::Ask(_) => false,
                 }
             };
