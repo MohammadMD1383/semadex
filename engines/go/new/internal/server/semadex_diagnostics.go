@@ -137,6 +137,7 @@ func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot
 	if syntaxErrors(mps[0], types) {
 		types[uri] = onlySyntax(types[uri])
 	}
+	badImport(mps[0], types)
 	if cache.SemadexCFailed(mps[0]) {
 		types[uri] = withoutC(types[uri])
 	}
@@ -374,7 +375,7 @@ func (s *server) DiagnosticWorkspace(ctx context.Context, params *protocol.Works
 // diagnoseModules checks some modules at the same time: for a small one, most of the time goes by with
 // waiting for the go command. The memory for a large one would not do twice.
 func (s *server) diagnoseModules(ctx context.Context, modules []*cache.SemadexBuild, all diagMap) error {
-	const small = memoryLimit / 4
+	small := max(memoryLimit/4, machineMemory()/8)
 	found := make([]diagMap, len(modules))
 	g, each := errgroup.WithContext(ctx)
 	done := make(chan struct{}, len(modules))
@@ -390,6 +391,8 @@ func (s *server) diagnoseModules(ctx context.Context, modules []*cache.SemadexBu
 		running++
 		g.Go(func() error {
 			defer func() { done <- struct{}{} }()
+			// Together, the files of hundreds of modules would take more memory than the largest one.
+			defer s.session.SemadexForget(m.Module)
 			found[i] = make(diagMap)
 			return s.session.SemadexIn(each, m, func(snapshot *cache.Snapshot) error { return s.diagnoseAll(each, snapshot, found[i]) })
 		})
@@ -646,6 +649,7 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 					types[uri] = onlySyntax(types[uri])
 				}
 			}
+			badImport(mp, types)
 			files := mp.CompiledGoFiles
 			for _, uri := range files {
 				types[uri] = missingFolder(ctx, snapshot, withoutGuesses(snapshot, mp, types[uri]))
@@ -745,6 +749,21 @@ func withoutGuesses(snapshot *cache.Snapshot, mp *metadata.Package, ds []*cache.
 		out = append(out, &first)
 	}
 	return out
+}
+
+// badImport leaves only the error itself where an import is no path at all, such as an empty one: the go
+// command then lists no imports of the package, and each of the others would be called missing.
+func badImport(mp *metadata.Package, types diagMap) {
+	bad := func(d *cache.Diagnostic) bool { return d.Code == "BadImportPath" }
+	if !slices.ContainsFunc(mp.CompiledGoFiles, func(uri protocol.DocumentURI) bool { return slices.ContainsFunc(types[uri], bad) }) {
+		return
+	}
+	for _, uri := range mp.CompiledGoFiles {
+		types[uri] = slices.DeleteFunc(slices.Clone(types[uri]), func(d *cache.Diagnostic) bool {
+			return d.Code == "BrokenImport" && strings.Contains(d.Message, "(missing metadata for import of ") ||
+				d.Source == cache.ListError && strings.Contains(d.Message, "invalid import path")
+		})
+	}
 }
 
 // missingFolder explains an import that fails because go.mod replaces its module with a folder that

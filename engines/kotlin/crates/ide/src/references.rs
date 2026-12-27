@@ -11,6 +11,7 @@ use syntax::TextRange;
 
 use crate::diagnostics::TextEdit;
 use crate::goto_definition::{NameTarget, name_at};
+use crate::implicit_uses::implicit_uses;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct FileRange {
@@ -33,6 +34,12 @@ pub enum RenameError {
     /// A library's or a Java declaration: not ours to change.
     ReadOnly,
     InvalidName(String),
+    /// semadex: what calls it by a sign (`a + b`) needs the name: the function, and one such
+    /// line.
+    CalledBySign {
+        name: String,
+        line: String,
+    },
 }
 
 impl std::fmt::Display for RenameError {
@@ -45,6 +52,10 @@ impl std::fmt::Display for RenameError {
             RenameError::InvalidName(name) => {
                 write!(formatter, "`{name}` isn't a valid Kotlin name")
             }
+            RenameError::CalledBySign { name, line } => write!(
+                formatter,
+                "`{name}` can't have another name: it is called without it, as in `{line}`"
+            ),
         }
     }
 }
@@ -116,6 +127,12 @@ impl Target {
                 return target;
             }
         }
+    }
+
+    fn is_constructor(&self, db: &RootDatabase) -> bool {
+        matches!(self, Target::Declarations(declarations) if declarations.iter().any(|it| {
+            hir::item_tree(db, it.container).item(it.item).kind == ItemKind::Constructor
+        }))
     }
 
     fn has_as_many_as(&self, other: &Target) -> bool {
@@ -244,7 +261,76 @@ pub(crate) fn references(
     };
     let target = target.with_counterparts(db);
     let names = searched_names(db, file, &target, written_name(db, file, range));
-    target_references(db, &target, &names, include_declaration)
+    let mut found = target_references(db, &target, &names, include_declaration);
+    if let Target::Declarations(declarations) = &target {
+        let functions: Vec<ItemLocation> = declarations
+            .iter()
+            .copied()
+            .filter(|it| !is_class(db, *it))
+            .collect();
+        found.extend(implicit_uses(db, &functions));
+        found.sort();
+        found.dedup();
+    }
+    found
+}
+
+fn is_class(db: &RootDatabase, declaration: ItemLocation) -> bool {
+    let tree = hir::item_tree(db, declaration.container);
+    tree.item(declaration.item).kind.is_classifier()
+}
+
+/// semadex: as [`references`], with the uses of what a member overrides and of what overrides it:
+/// a call by the type of one may run the other.
+pub(crate) fn references_of_family(
+    db: &RootDatabase,
+    file: FileId,
+    offset: usize,
+    include_declaration: bool,
+) -> Vec<FileRange> {
+    let mut found = references(db, file, offset, include_declaration);
+    if let Some((Target::Declarations(declarations), _)) = Target::at(db, file, offset) {
+        for declaration in declarations {
+            for member in related_members(db, declaration) {
+                found.extend(declaration_uses(db, member));
+            }
+        }
+        found.sort();
+        found.dedup();
+    }
+    found
+}
+
+/// semadex: what `member` overrides and what overrides it, directly or not. What only has the
+/// same base is left out.
+pub(crate) fn related_members(db: &RootDatabase, member: ItemLocation) -> Vec<ItemLocation> {
+    if is_class(db, member) {
+        return Vec::new();
+    }
+    let mut related = hir::implementations(db, member);
+    let mut next = vec![member];
+    while let Some(member) = next.pop() {
+        for above in hir::overridden_directly(db, member) {
+            if !related.contains(&above) {
+                related.push(above);
+                next.push(above);
+            }
+        }
+    }
+    related.retain(|other| *other != member);
+    related
+}
+
+/// semadex: where `declaration` is used, with and without its name.
+pub(crate) fn declaration_uses(db: &RootDatabase, declaration: ItemLocation) -> Vec<FileRange> {
+    let mut found = declaration_occurrences(db, declaration);
+    let target = Target::Declarations(vec![declaration]).with_counterparts(db);
+    if let Target::Declarations(declarations) = &target {
+        found.extend(implicit_uses(db, declarations));
+    }
+    found.sort();
+    found.dedup();
+    found
 }
 
 /// The names the target is written by: the one at the cursor, and for a
@@ -463,6 +549,9 @@ pub(crate) fn prepare_rename(
     offset: usize,
 ) -> Result<TextRange, RenameError> {
     let (target, range) = Target::at(db, file, offset).ok_or(RenameError::NothingToRename)?;
+    if written_name(db, file, range) == "constructor" && target.is_constructor(db) {
+        return Err(RenameError::NothingToRename);
+    }
     check_renameable(db, &target.with_constructed_classes(db).with_overrides(db))?;
     Ok(range)
 }
@@ -474,6 +563,9 @@ pub(crate) fn rename(
     new_name: &str,
 ) -> Result<SourceChange, RenameError> {
     let (target, range) = Target::at(db, file, offset).ok_or(RenameError::NothingToRename)?;
+    if written_name(db, file, range) == "constructor" && target.is_constructor(db) {
+        return Err(RenameError::NothingToRename);
+    }
     // A member is renamed with what it overrides and what overrides it:
     // they are one member to the code that calls them.
     let target = target.with_constructed_classes(db).with_overrides(db);
@@ -484,6 +576,9 @@ pub(crate) fn rename(
     }
     let mut by_file: Vec<(FileId, Vec<TextEdit>)> = Vec::new();
     let name = written_name(db, file, range);
+    if new_name != name {
+        not_called_by_sign(db, &target, &name)?;
+    }
     let occurrences = target_references(db, &target, std::slice::from_ref(&name), true);
     for occurrence in &occurrences {
         let edit = match import_of_others_too(db, &target, *occurrence) {
@@ -516,6 +611,32 @@ pub(crate) fn rename(
     Ok(SourceChange {
         edits: by_file,
         created: Vec::new(),
+    })
+}
+
+/// semadex: `a + b` has no name that could be changed.
+fn not_called_by_sign(db: &RootDatabase, target: &Target, name: &str) -> Result<(), RenameError> {
+    let Target::Declarations(declarations) = target else {
+        return Ok(());
+    };
+    let is_function = |it: &ItemLocation| {
+        hir::item_tree(db, it.container).item(it.item).kind == ItemKind::Function
+    };
+    let functions: Vec<ItemLocation> = declarations.iter().copied().filter(is_function).collect();
+    let Some(used) = implicit_uses(db, &functions).into_iter().min() else {
+        return Ok(());
+    };
+    let line = db.source_file(used.file).map(|source| {
+        let text = source.text(db);
+        let start = text[..used.range.start as usize]
+            .rfind('\n')
+            .map_or(0, |at| at + 1);
+        let line = text[start..].lines().next().unwrap_or_default().trim();
+        line.chars().take(80).collect()
+    });
+    Err(RenameError::CalledBySign {
+        name: name.to_owned(),
+        line: line.unwrap_or_default(),
     })
 }
 

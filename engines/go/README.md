@@ -49,6 +49,7 @@ at build time. No copy of gopls is kept here:
 | `server/semadex_bazel.go`, `cache/semadex_bazel.go` | Finds projects that only Bazel can list, and asks rules_go's driver for programs too, which `./...` leaves out |
 | `analysis/unclosed` | Finds what is opened and not closed on every path |
 | `analysis/failed` | Finds uses of results that are nil because the call failed. It knows of other functions only what they return with an error and which arguments they can't do without |
+| `golang/semadex_flow.go` | What changes where: whether a new function would lose a change, and whether an expression or an argument has the same value in its new place |
 | `golang/semadex_inline.go` | Inlining a variable takes the variable away with its only use, and refuses where that changes what happens |
 | `cache/semadex_index.go` | Deletes old lists of the module cache, which gopls leaves behind with every new library |
 | `cache/semadex_library.go` | Library sources are read again instead of kept in memory |

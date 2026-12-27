@@ -141,9 +141,16 @@ fn split(text: &str) -> Vec<&str> {
     out
 }
 
+/// The text without the brackets around it. `a: Int = f()` has none.
+fn inside(text: &str) -> &str {
+    text.strip_prefix('(')
+        .and_then(|it| it.strip_suffix(')'))
+        .unwrap_or(text)
+}
+
 fn wanted(old: &[Parameter], text: &str) -> Result<Vec<Wanted>, String> {
     let mut out: Vec<Wanted> = Vec::new();
-    for part in split(text.trim().trim_start_matches('(').trim_end_matches(')')) {
+    for part in split(inside(text.trim())) {
         let head = part.split([':', '=']).next().unwrap_or("").trim();
         let name = head.rsplit(' ').next().unwrap_or("").to_owned();
         if !syntax::names::is_plain_identifier(name.trim_matches('`')) {
@@ -639,10 +646,7 @@ fn pass(
     let (range, before) = match list {
         Some(list) => (
             TextRange::new(list.start_byte(), list.end_byte().max(end)),
-            context
-                .text(list)
-                .trim_start_matches('(')
-                .trim_end_matches(')'),
+            inside(context.text(list)),
         ),
         None => (TextRange::new(call.start_byte(), call.start_byte()), ""),
     };

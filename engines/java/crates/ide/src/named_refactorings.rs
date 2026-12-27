@@ -4,18 +4,19 @@
 use base_db::Db;
 use hir::{class_data, ClassKind, Definition, Modifiers, Semantics};
 use ide_db::{search::find_references, TextEdit};
+use ide_diagnostics::DiagnosticCode;
 use syntax::{
     ast::{self, AstNode},
     SyntaxKind, SyntaxNode, TextRange,
 };
 
 use crate::{
-    assists, change_signature, hierarchy_refactor,
+    assists, change_signature, hierarchy_refactor, large_refactorings,
     move_refactoring::{self, MoveChoice, MoveInfo, MoveKind},
     navigation,
     rename::{self, SourceChange},
-    FileId, FilePosition, HierarchyChoice, HierarchyWarning, IntroduceParameterObjectKind,
-    IntroduceParameterObjectRequest, RefactorProblem,
+    trial, type_migration, FileId, FilePosition, HierarchyChoice, HierarchyWarning,
+    IntroduceParameterObjectKind, IntroduceParameterObjectRequest, RefactorProblem,
 };
 
 /// A refactoring of the declaration at a place.
@@ -56,6 +57,15 @@ fn named_at(db: &dyn Db, position: FilePosition) -> Option<Named> {
 /// The refactorings for the declaration whose name is at `position`. Whether they can be done is
 /// found out when one is chosen.
 pub(crate) fn offered(db: &dyn Db, position: FilePosition) -> Vec<NamedRefactoring> {
+    if let Some(name) = large_refactorings::anonymous_name(db, position) {
+        return vec![NamedRefactoring {
+            id: "name_anonymous",
+            title: "Turn the anonymous class into one with a name".to_owned(),
+            kind: "refactor.rewrite",
+            name: Some(name),
+            changes_uses: false,
+        }];
+    }
     let Some(Named { name, declaration }) = named_at(db, position) else {
         return Vec::new();
     };
@@ -119,6 +129,51 @@ pub(crate) fn offered(db: &dyn Db, position: FilePosition) -> Vec<NamedRefactori
             format!("Turn `{old}` around, to mean the opposite"),
             "refactor.rewrite",
             Some(assists::inverted_name(&old)),
+            true,
+        );
+    }
+    if let Some(ty) = type_migration::written_type(&name) {
+        offer(
+            "change_type",
+            "Change the type, and that of all that it is given to or comes from".to_owned(),
+            "refactor.rewrite",
+            Some(ty.syntax().text().to_string()),
+            true,
+        );
+    }
+    if let Some(ty) = large_refactorings::full_type(db, position) {
+        offer(
+            "type_arguments",
+            "Give the raw type its type arguments".to_owned(),
+            "refactor.rewrite",
+            Some(ty),
+            true,
+        );
+    }
+    if let Some(class) = large_refactorings::result_class(db, position).filter(|_| !in_annotation) {
+        offer(
+            "wrap_result",
+            "Put the result into an object of a new class, as in `Total(amount)`".to_owned(),
+            "refactor.rewrite",
+            Some(class),
+            true,
+        );
+    }
+    if large_refactorings::has_factory(db, position) {
+        offer(
+            "factory_method",
+            "Replace the constructor with a static method".to_owned(),
+            "refactor.rewrite",
+            Some("create".to_owned()),
+            true,
+        );
+    }
+    if let Some(field) = large_refactorings::delegate_name(db, position) {
+        offer(
+            "delegate",
+            "Keep an object of the superclass in a field instead of extending it".to_owned(),
+            "refactor.rewrite",
+            Some(field),
             true,
         );
     }
@@ -186,6 +241,18 @@ pub(crate) fn change(
     let edit = match id {
         "delete" => return delete(db, position),
         "signature" => change_signature::change_to(db, position, name)?,
+        "type_arguments" => {
+            let has_diamond = level(db, position).is_none_or(|it| it >= 7);
+            large_refactorings::complete_type(db, position, name, has_diamond)?
+        }
+        "wrap_result" => {
+            let has_records = level(db, position).is_none_or(|it| it >= 16);
+            large_refactorings::wrap_result(db, position, name, has_records)?
+        }
+        "factory_method" => large_refactorings::factory(db, position, name)?,
+        "name_anonymous" => large_refactorings::name_anonymous(db, position, name)?,
+        "delegate" => large_refactorings::delegate(db, position, name)?,
+        "change_type" => type_migration::change(db, position, name)?,
         "parameter_object" => parameter_object(db, position, name)?,
         "invert_boolean" => assists::invert_boolean_edit(db, position, name).map_err(problems)?,
         "move" => {
@@ -225,7 +292,46 @@ pub(crate) fn change(
         "extract_superclass" => extract_superclass(db, position, name)?,
         _ => return Err(format!("there is no refactoring `{id}`")),
     };
+    if !matches!(id, "facade" | "change_type") {
+        // Another type in a signature may be wanted before the code around it has it.
+        let is_meant = |code| {
+            id == "signature"
+                && matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch
+                        | DiagnosticCode::ArgumentMismatch
+                        | DiagnosticCode::UnresolvedType
+                        | DiagnosticCode::UnhandledException
+                        | DiagnosticCode::MissingReturn
+                )
+        };
+        trial::refuse_broken(db, &edit, files_with_uses(db, position), is_meant)?;
+    }
     Ok(NamedChange::Edit(edit))
+}
+
+/// The version of Java that a file is written in, if it is known.
+fn level(db: &dyn Db, position: FilePosition) -> Option<u32> {
+    let file = base_db::source_file(db, position.file_id)?;
+    ide_diagnostics::language_level(db, file)
+}
+
+/// The files that use the declaration at a place.
+fn files_with_uses(db: &dyn Db, position: FilePosition) -> Vec<FileId> {
+    let file = base_db::source_file(db, position.file_id);
+    let definition = file
+        .zip(named_at(db, position))
+        .and_then(|(file, named)| Semantics::new(db).classify_name(file, &named.name));
+    let mut uses = match &definition {
+        None | Some(Definition::Local(_)) => Vec::new(),
+        Some(definition) => find_references(db, definition),
+    };
+    if let Some(Definition::Field(field)) = definition {
+        for (method, _) in rename::field_accessors(db, field) {
+            uses.extend(find_references(db, &Definition::Method(method)));
+        }
+    }
+    uses.into_iter().map(|it| it.file_id).collect()
 }
 
 fn capitalized(name: &str) -> String {
@@ -301,9 +407,7 @@ fn parameter_object(
         kind: IntroduceParameterObjectKind::Record,
         parameter_name: None,
     };
-    let has_records = base_db::source_file(db, position.file_id)
-        .and_then(|file| ide_diagnostics::language_level(db, file))
-        .is_none_or(|level| level >= 16);
+    let has_records = level(db, position).is_none_or(|it| it >= 16);
     if !has_records {
         request.kind = IntroduceParameterObjectKind::Class;
     }

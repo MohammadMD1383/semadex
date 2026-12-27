@@ -292,6 +292,11 @@ pub enum InferDiagnosticKind {
     UnresolvedName {
         name: Name,
     },
+    /// semadex: `Object o = String;`
+    NotAValue {
+        name: Name,
+        is_package: bool,
+    },
     UnresolvedField {
         name: Name,
         receiver: String,
@@ -1595,7 +1600,7 @@ impl<'a> InferCtx<'a> {
             let certain = explicit_new && known(from) && known(to)
                 || declared && one_side_simple
                 // 原始 / 参数化类型也好，继承链对不上就一定不能赋值（`RC c = rp;`）
-                || self.class_hierarchy_unrelated(from, to);
+                || self.class_hierarchy_unrelated(from, to, &inner);
             if certain && !is_assignable(self.db, self.platform, from, to)
                 || self.generic_mismatch(from, to, expr)
             {
@@ -1744,15 +1749,36 @@ impl<'a> InferCtx<'a> {
     /// 两个类类型（可以带原始类型）的继承关系完全对不上：`from` 的父类型链里根本没有 `to`
     /// 这个类。未经检查的转换也只能在同一个类的不同实例化之间进行，所以这里可以下结论
     /// （`RC c = rp;`、`List l; ArrayList a = l;`）。层次结构必须可靠。
-    fn class_hierarchy_unrelated(&self, from: &Ty, to: &Ty) -> bool {
+    fn class_hierarchy_unrelated(&self, from: &Ty, to: &Ty, value: &ast::Expr) -> bool {
         let (Ty::Class(from_class, _), Ty::Class(to_class, _)) = (from, to) else {
             return false;
         };
+        // semadex: the class of `new LinkedList<>()` and `Collections.emptyList()` is known, even
+        // if its type arguments aren't.
+        let class_is_known = match value {
+            ast::Expr::NewExpr(new) => new.body().is_none(),
+            ast::Expr::MethodCall(call) => {
+                let list = call.arg_list();
+                let count = list.as_ref().map_or(0, |list| list.args().count());
+                let calls = list.and_then(|it| self.result.calls.get(&it.syntax().text_range()));
+                let candidates = calls.into_iter().flat_map(|info| &info.candidates);
+                let mut results = candidates.filter_map(|candidate| {
+                    let signature = crate::method_sig(self.db, candidate.id);
+                    let fits = match signature.varargs {
+                        true => count + 1 >= signature.params.len(),
+                        false => count == signature.params.len(),
+                    };
+                    fits.then(|| signature.ret.as_class())
+                });
+                results.next() == Some(Some(*from_class))
+                    && results.all(|class| class == Some(*from_class))
+            }
+            _ => false,
+        };
+        let open =
+            |ty: &Ty| ty.contains_unknown() || crate::method_resolution::mentions_type_param(ty);
         if self.suppress_unresolved
-            || from.contains_unknown()
-            || to.contains_unknown()
-            || crate::method_resolution::mentions_type_param(from)
-            || crate::method_resolution::mentions_type_param(to)
+            || (!class_is_known && (open(from) || open(to)))
             || !self.supertypes_are_certain(*from_class)
             || !self.supertypes_are_certain(*to_class)
         {
@@ -2969,6 +2995,7 @@ impl<'a> InferCtx<'a> {
             !matches!(
                 diagnostic.kind,
                 InferDiagnosticKind::UnresolvedName { .. }
+                    | InferDiagnosticKind::NotAValue { .. }
                     | InferDiagnosticKind::AmbiguousField { .. }
                     | InferDiagnosticKind::AmbiguousImport { .. }
             ) || !self.may_be_enum_label(node, diagnostic.range)

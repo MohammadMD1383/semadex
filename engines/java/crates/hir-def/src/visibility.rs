@@ -272,7 +272,31 @@ pub fn is_visible_from(db: &dyn Db, from: Option<SourceFile>, class: ClassId) ->
     let Some(from) = from else {
         return true;
     };
+    has_in_sight(db, from, class) || borrows(db, from, class)
+}
+
+fn has_in_sight(db: &dyn Db, from: SourceFile, class: ClassId) -> bool {
     with_sight(db, from, |sight| sight.sees(db, class)).unwrap_or(true)
+}
+
+/// semadex: whether `class`, or the one around it, is the [`borrowed_class`] of its name.
+fn borrows(db: &dyn Db, from: SourceFile, class: ClassId) -> bool {
+    if !borrows_sources(db, workspace(db)) {
+        return false;
+    }
+    let Some(ClassOrigin::Source { file, .. }) = crate::class_origin(db, class) else {
+        return false;
+    };
+    let mut top = class;
+    while let Some(outer) = crate::signatures::class_header(db, top).and_then(|it| it.outer.clone())
+    {
+        let next = crate::class_in_file(db, file, &outer);
+        if next == top {
+            return false;
+        }
+        top = next;
+    }
+    borrowed_class(db, from, &top.binary_name(db)) == Some(top)
 }
 
 /// 包 `package`（斜杠形式）在文件 `from` 里是否存在：包里至少有一个这个文件看得到的顶层类。
@@ -297,11 +321,38 @@ pub fn package_visible_from(db: &dyn Db, from: SourceFile, package: &str) -> boo
 /// 在文件 `from` 里，二进制名 `binary_name` 指向哪一份类：只考虑这个文件看得到的副本，
 /// 有多份时按类路径的先后挑（见模块文档）。看不到任何一份时返回 `None`。
 /// `from` 未知（库里的签名等）时就是主副本。
+///
+/// semadex: a class that only a folder of another module has, which is compiled here too, is found
+/// last ([`borrowed_class`]).
 pub fn lookup_class_from(
     db: &dyn Db,
     from: Option<SourceFile>,
     binary_name: &str,
 ) -> Option<ClassId> {
+    let own = lookup_own_class(db, from, binary_name);
+    let Some(file) = from.filter(|_| own.is_none()) else {
+        return own;
+    };
+    if !borrows_sources(db, workspace(db)) {
+        return None;
+    }
+    // `a/B$C` is declared in the file of `a/B`.
+    let simple = binary_name.rfind('/').map_or(0, |at| at + 1);
+    let nested = binary_name[simple..].find('$').filter(|at| *at > 0);
+    let Some(end) = nested.map(|at| simple + at) else {
+        return borrowed_class(db, file, binary_name);
+    };
+    let top = borrowed_class(db, file, &binary_name[..end])?;
+    match crate::class_origin(db, top)? {
+        ClassOrigin::Source { file, .. } => {
+            let class = crate::class_in_file(db, file, binary_name);
+            crate::class_origin(db, class).map(|_| class)
+        }
+        ClassOrigin::Binary { .. } => None,
+    }
+}
+
+fn lookup_own_class(db: &dyn Db, from: Option<SourceFile>, binary_name: &str) -> Option<ClassId> {
     // 这里在名字解析的热路径上：索引只取一次，副本的判断和 `has_copies` 相同
     let class_paths = workspace(db).class_paths(db);
     let platform = match from {
@@ -327,7 +378,7 @@ pub fn lookup_class_from(
         None => class_path.is_shadowed(binary_name),
     };
     if !copies {
-        return is_visible_from(db, Some(from), primary).then_some(primary);
+        return has_in_sight(db, from, primary).then_some(primary);
     }
     let Some((module, test)) = file_place(db, from) else {
         // 散落文件、库源码文件：自己声明的那份优先；库源码文件里引用的是类路径上的类；否则主副本
@@ -420,7 +471,7 @@ pub fn borrowed_class(db: &dyn Db, from: SourceFile, binary_name: &str) -> Optio
 /// 编译 `from` 时，除了 [`borrowed_class`] 以外有没有二进制名为 `binary_name` 的类。比
 /// [`lookup_class_from`] 多看索引里没有的地方：类路径上的目录、[`classfile::unlisted_classes`]。
 pub(crate) fn sees_class(db: &dyn Db, from: SourceFile, binary_name: &str) -> bool {
-    if lookup_class_from(db, Some(from), binary_name).is_some() {
+    if lookup_own_class(db, Some(from), binary_name).is_some() {
         return true;
     }
     let Some((module, test)) = file_place(db, from) else {

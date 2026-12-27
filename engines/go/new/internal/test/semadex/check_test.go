@@ -455,3 +455,34 @@ go.mod:1 go.work requires go >= 1.99
 `)
 	})
 }
+
+// The go command lists no import of a package of which one is no path at all.
+func TestCheckBadImport(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- a.go --
+package a
+
+import (
+	""
+	"mime"
+)
+
+var A = mime.TypeByExtension("a")
+-- b.go --
+package a
+
+import "fmt"
+
+var B = fmt.Sprint(nothing)
+`
+	Run(t, files, func(t *testing.T, env *Env) {
+		compare(t, checkAll(t, env), `
+a.go:4 invalid import path (empty string)
+b.go:5 undefined: nothing
+`)
+	})
+}
