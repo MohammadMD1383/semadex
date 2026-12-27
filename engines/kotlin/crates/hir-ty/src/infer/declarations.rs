@@ -90,7 +90,7 @@ pub(crate) struct Inferrer<'db> {
     placement: super::placement::Placement,
     scopes: Vec<Scope>,
     pub(super) receivers: Vec<ImplicitReceiver>,
-    result: InferenceResult,
+    pub(super) result: InferenceResult,
     pub(super) depth: u32,
     /// semadex: the classes declared in function bodies so far, and where
     /// their names mean them.
@@ -130,6 +130,9 @@ pub(crate) struct Inferrer<'db> {
     pub(super) uncertain_calls: FxHashSet<u32>,
     /// semadex: those of them that give one class whichever overload is meant.
     pub(super) one_class_calls: FxHashSet<u32>,
+    /// semadex: what the call resolved last calls.
+    pub(super) called: Vec<ItemLocation>,
+    pub(super) indexed_target: Option<super::implicit_calls::IndexedTarget>,
     /// semadex: the lambdas, by their start, whose value has the type inferred
     /// here for certain: that of a call with a type for it, `let { it.length }`.
     pub(super) certain_lambdas: FxHashSet<u32>,
@@ -213,6 +216,8 @@ impl<'db> Inferrer<'db> {
             certain_lambda_parameters: Vec::new(),
             uncertain_calls: FxHashSet::default(),
             one_class_calls: FxHashSet::default(),
+            called: Vec::new(),
+            indexed_target: None,
             certain_lambdas: FxHashSet::default(),
             flow: Flow::default(),
             loops: Vec::new(),
@@ -1947,7 +1952,8 @@ impl<'db> Inferrer<'db> {
                             "provideDelegate",
                             vec![Ty::Nothing { nullable: true }, Ty::Unknown],
                         )
-                        .unwrap_or(given);
+                        .unwrap_or_else(|| given.clone());
+                    self.record_delegate_calls(delegate, &delegate_type, &given);
                     let function = "getValue";
                     if !matches!(delegate_type, Ty::Function(_))
                         && self
@@ -2133,10 +2139,12 @@ impl<'db> Inferrer<'db> {
                 .type_child(variable)
                 .map(|written| self.written_type(written));
             let component = format!("component{}", index + 1);
-            let given = match &written {
-                Some(_) => None,
-                None => self.operator_result(value, &component, Vec::new()),
-            };
+            let name = named_children(variable)
+                .find(|part| part.kind() == "simple_identifier")
+                .filter(|name| self.text(*name) != "_")
+                .map(TextRange::of);
+            let taken = self.implicit_call(name, value, &component, Vec::new());
+            let given = taken.filter(|_| written.is_none());
             // semadex: `val (a, b) = 5`.
             if written.is_none()
                 && given.is_none()

@@ -54,7 +54,12 @@ fn not_imported(db: &dyn Db, file: SourceFile, diagnostic: &Diagnostic) -> Vec<S
         diagnostic.code,
         DiagnosticCode::UnresolvedType | DiagnosticCode::UnresolvedName
     );
-    let word = file.text(db)[diagnostic.range].to_owned();
+    let text = file.text(db);
+    let word = text[diagnostic.range].to_owned();
+    let before = text[..diagnostic.range.start().into()].trim_end();
+    if before.ends_with('.') {
+        return Vec::new();
+    }
     // A name with its package, or one that is no class by custom.
     if !is_type || !word.starts_with(char::is_uppercase) || word.contains(['.', ' ', '<']) {
         return Vec::new();

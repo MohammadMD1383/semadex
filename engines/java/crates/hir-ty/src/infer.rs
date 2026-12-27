@@ -292,6 +292,11 @@ pub enum InferDiagnosticKind {
     UnresolvedName {
         name: Name,
     },
+    /// semadex: `Object o = String;`
+    NotAValue {
+        name: Name,
+        is_package: bool,
+    },
     UnresolvedField {
         name: Name,
         receiver: String,
@@ -2990,6 +2995,7 @@ impl<'a> InferCtx<'a> {
             !matches!(
                 diagnostic.kind,
                 InferDiagnosticKind::UnresolvedName { .. }
+                    | InferDiagnosticKind::NotAValue { .. }
                     | InferDiagnosticKind::AmbiguousField { .. }
                     | InferDiagnosticKind::AmbiguousImport { .. }
             ) || !self.may_be_enum_label(node, diagnostic.range)

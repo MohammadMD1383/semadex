@@ -356,7 +356,7 @@ fn move_to_package(
             old: tree.item(declaration.item).name.to_string(),
             new: renamed.get(&declaration).cloned(),
         };
-        for occurrence in references::declaration_occurrences(db, declaration) {
+        for occurrence in references::declaration_uses(db, declaration) {
             if is_kotlin_file(db, occurrence.file) {
                 let use_of = Use {
                     is_own: occurrence.file == file,

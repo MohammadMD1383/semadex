@@ -629,7 +629,8 @@ fn search_file(
     }
     let mut res = Vec::new();
     let root = std::cell::LazyCell::new(|| base_db::parse(db, file).syntax_node());
-    if is_constructor(db, def) {
+    let of_constructor = is_constructor(db, def);
+    if of_constructor {
         res.extend(explicit_constructor_calls(db, file, &root, def));
         if mode == SearchMode::First && !res.is_empty() {
             return res;
@@ -686,7 +687,18 @@ fn search_file(
         let Some(name_ref) = token.parent().and_then(ast::NameRef::cast) else {
             continue;
         };
-        let Some(found) = sema.classify_name_ref(file, &name_ref) else {
+        // semadex: `C::new` is a use of the constructor that it chooses.
+        let reference = name_ref.syntax().ancestors().take_while(|node| {
+            !matches!(
+                node.kind(),
+                SyntaxKind::TYPE_ARG_LIST | SyntaxKind::ARG_LIST | SyntaxKind::CLASS_BODY
+            )
+        });
+        let made = reference
+            .into_iter()
+            .find(|node| of_constructor && node.kind() == SyntaxKind::METHOD_REF)
+            .and_then(|node| sema.constructor_ref_target(file, &node));
+        let Some(found) = made.or_else(|| sema.classify_name_ref(file, &name_ref)) else {
             continue;
         };
         if target.matches(db, &found) {

@@ -25,6 +25,7 @@ mod expressions;
 pub(crate) use declarations::initializer_of;
 pub(crate) mod fit;
 mod flow;
+mod implicit_calls;
 mod judged;
 mod local_classes;
 mod local_usage;
@@ -53,6 +54,7 @@ use crate::ty::Ty;
 pub use completion::{CompletionScope, PLACEHOLDER, Qualifier, completion_scope, expression_type};
 pub use declarations::{is_script, is_script_by_itself, is_script_of_a_tool};
 pub use fit::Fit;
+pub use implicit_calls::ImplicitCall;
 pub use local_usage::{LocalFinding, local_findings};
 pub use units::{BodyUnit, FileUnits, file_units, infer_body};
 
@@ -349,6 +351,8 @@ pub struct InferenceResult {
     local_class_findings: Vec<crate::declaration_checks::DeclarationFinding>,
     /// semadex: what their members override, by the member's name.
     local_overrides: Vec<(TextRange, Box<[ItemLocation]>)>,
+    /// semadex: by the start and the end of the sign, and the function's name.
+    implicit_calls: FxHashMap<(u32, u32, Name), Box<[ItemLocation]>>,
 }
 
 impl InferenceResult {
@@ -433,6 +437,24 @@ impl InferenceResult {
     /// functions, which have no items, with what they override.
     pub fn local_overrides(&self) -> &[(TextRange, Box<[ItemLocation]>)] {
         &self.local_overrides
+    }
+
+    /// semadex: calls whose function has no name in the code, in text order.
+    pub fn implicit_calls(&self) -> Vec<ImplicitCall<'_>> {
+        let mut found: Vec<ImplicitCall<'_>> = self
+            .implicit_calls
+            .iter()
+            .map(|((start, end, name), functions)| ImplicitCall {
+                range: TextRange {
+                    start: *start,
+                    end: *end,
+                },
+                name: *name,
+                functions,
+            })
+            .collect();
+        found.sort_by_key(|call| (call.range.start, call.range.end, call.name.as_str()));
+        found
     }
 
     pub fn missing_operators(&self) -> Vec<&MissingOperator> {

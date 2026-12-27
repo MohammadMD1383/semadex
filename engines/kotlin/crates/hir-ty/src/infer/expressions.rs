@@ -133,7 +133,8 @@ impl Inferrer<'_> {
         match chain.operation {
             Operation::Operator(function) => {
                 let right = self.value_of_kind(node, None);
-                self.operator_result(&leading, function, vec![right])
+                let sign = chain.leading.next_sibling().map(TextRange::of);
+                self.implicit_call(sign, &leading, function, vec![right])
                     .unwrap_or(Ty::Unknown)
             }
             Operation::Comparison => {
@@ -975,8 +976,14 @@ impl Inferrer<'_> {
             return self.types.builtin("Boolean");
         }
         let operand_type = self.expression(operand, expected);
+        let sign = |text| syntax::token(node, text).map(TextRange::of);
+        for (text, function) in [("++", "inc"), ("--", "dec")] {
+            if let Some(at) = sign(text) {
+                self.implicit_call(Some(at), &operand_type, function, Vec::new());
+            }
+        }
         if has_token(node, "-") {
-            let result = self.operator_result(&operand_type, "unaryMinus", Vec::new());
+            let result = self.implicit_call(sign("-"), &operand_type, "unaryMinus", Vec::new());
             if result.is_none() {
                 self.check_operator(node, operand, &operand_type, "unaryMinus");
             }
@@ -984,7 +991,7 @@ impl Inferrer<'_> {
         }
         // semadex: `+x` gives what `unaryPlus` does.
         if has_token(node, "+") && !operand.kind().ends_with("_literal") {
-            let result = self.operator_result(&operand_type, "unaryPlus", Vec::new());
+            let result = self.implicit_call(sign("+"), &operand_type, "unaryPlus", Vec::new());
             if result.is_none() {
                 self.check_operator(node, operand, &operand_type, "unaryPlus");
             }
@@ -1011,9 +1018,14 @@ impl Inferrer<'_> {
             return operand_type.non_null();
         }
         for (token, function) in [("++", "inc"), ("--", "dec")] {
-            if has_token(node, token)
+            if let Some(sign) = syntax::token(node, token)
                 && self
-                    .operator_result(&operand_type, function, Vec::new())
+                    .implicit_call(
+                        Some(TextRange::of(sign)),
+                        &operand_type,
+                        function,
+                        Vec::new(),
+                    )
                     .is_none()
             {
                 self.check_operator(node, operand, &operand_type, function);
@@ -1157,7 +1169,8 @@ impl Inferrer<'_> {
             let given = (index, index_type);
             self.check_index(access, receiver, &receiver_type, given);
         }
-        let element = self.operator_result(&receiver_type, "get", indices);
+        let bracket = syntax::token(suffix, "[").map(TextRange::of);
+        let element = self.implicit_call(bracket, &receiver_type, "get", indices);
         if (element.is_none() || receiver_type.nullability() == Nullability::Nullable)
             && !self.is_null_by_safe_call(receiver)
         {
@@ -1210,7 +1223,9 @@ impl Inferrer<'_> {
         let (Some(target), Some(value)) = (children.next(), children.next()) else {
             return;
         };
+        self.indexed_target = None;
         let target_type = self.assignable(target);
+        let indexed = self.indexed_target.take();
         let is_plain = has_token(node, "=");
         let expected = if is_plain { Some(&target_type) } else { None };
         let required = is_plain.then(|| self.written_target_type(target)).flatten();
@@ -1230,6 +1245,9 @@ impl Inferrer<'_> {
         };
         if is_plain {
             self.narrow_assigned(target, &ty);
+        }
+        if indexed.is_some() || !is_plain {
+            self.record_assignment_calls(node, &target_type, indexed, &ty);
         }
     }
 
@@ -1440,6 +1458,15 @@ impl Inferrer<'_> {
                     let access = super::type_mismatches::IndexAccess::Write;
                     self.check_index(access, *first, ty, (*index, index_type));
                 }
+                if let (Typed::Value(ty), Some(bracket)) =
+                    (receiver_type, syntax::token(suffix, "["))
+                {
+                    self.indexed_target = Some(super::implicit_calls::IndexedTarget {
+                        receiver: ty.non_null(),
+                        indices: indices.into_iter().map(|(_, ty)| ty).collect(),
+                        range: TextRange::of(bracket),
+                    });
+                }
                 Ty::Unknown
             }
             _ => {
@@ -1460,7 +1487,8 @@ impl Inferrer<'_> {
             let indices: Vec<Ty> = named_children(suffix)
                 .map(|index| self.expression(index, None))
                 .collect();
-            let element = self.operator_result(&receiver.non_null(), "get", indices);
+            let bracket = syntax::token(suffix, "[").map(TextRange::of);
+            let element = self.implicit_call(bracket, &receiver.non_null(), "get", indices);
             return Typed::Value(element.unwrap_or(Ty::Unknown));
         }
         let name = named_children(suffix).find(|child| child.kind() == "simple_identifier");
@@ -1832,7 +1860,13 @@ impl Inferrer<'_> {
                 }
                 "range_test" => {
                     for operand in named_children(child) {
-                        self.expression(operand, None);
+                        let ty = self.expression(operand, None);
+                        let sign =
+                            syntax::token(child, "in").or_else(|| syntax::token(child, "!in"));
+                        if let (Some(sign), Some(given)) = (sign, subject_type) {
+                            let at = Some(TextRange::of(sign));
+                            self.implicit_call(at, &ty, "contains", vec![given.clone()]);
+                        }
                     }
                 }
                 _ => {
@@ -2006,6 +2040,7 @@ impl Inferrer<'_> {
         };
         if let Some(iterated) = iterated {
             self.check_iterated(iterated, &iterated_type);
+            self.record_iteration(node, &iterated_type);
         }
         let element = self.element_type(&iterated_type);
         let reassigned = self.reassigned_in(node);

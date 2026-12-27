@@ -20,6 +20,7 @@ mod goto_implementation;
 mod goto_type_definition;
 mod hierarchy;
 mod hover;
+mod implicit_uses;
 mod inlay_hints;
 mod inline_values;
 mod java_stubs;
@@ -229,7 +230,7 @@ impl Analysis {
         offset: usize,
         include_declaration: bool,
     ) -> Cancellable<Vec<FileRange>> {
-        self.with_db(|db| references::references(db, file, offset, include_declaration))
+        self.with_db(|db| references::references_of_family(db, file, offset, include_declaration))
     }
 
     /// The occurrences in `file` of what the name at `offset` means, writes
