@@ -175,6 +175,8 @@ fn at(v: &Value, parts: &Parts, deep: usize, many: usize) -> String {
         "MaybeDangling" | "ManuallyDrop" => field("value").or(field("__0")),
         "NonNull" | "Unique" => field("pointer"),
         "PathBuf" | "Path" | "OsString" | "OsStr" => field("inner"),
+        "Map" if kind.starts_with("serde_json::") => field("map"),
+        "Number" if kind.starts_with("serde_json::") => field("n"),
         n if n.starts_with("Atomic") => field("v").or(field("inner")),
         // Between an atomic and its number.
         n if n.strip_prefix("Align").is_some_and(|n| n.parse::<u8>().is_ok()) && all.len() == 1 => all.first(),
@@ -182,9 +184,14 @@ fn at(v: &Value, parts: &Parts, deep: usize, many: usize) -> String {
     };
     if let Some(i) = inner {
         let value = at(i, parts, deep, many);
+        if name == "Number" {
+            let plain = ["PosInt(", "NegInt(", "Float("].iter().find_map(|p| value.strip_prefix(p)?.strip_suffix(')'));
+            return plain.unwrap_or(value.trim_matches('"')).to_owned();
+        }
         return if matches!(
             name,
-            "Atomic"
+            "Map"
+                | "Atomic"
                 | "Align1"
                 | "Align2"
                 | "Align4"

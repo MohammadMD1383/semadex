@@ -459,6 +459,12 @@ def render(v, deep=None):
     found = variant(v)
     if found is not None:
         name, v = found
+    elif k.startswith("serde_json::map::Map<") and child(v, "map").IsValid():
+        return render(child(v, "map"), deep)
+    elif k == "serde_json::number::Number" and child(v, "n").IsValid():
+        shown = render(child(v, "n"), 1)
+        plain = re.match(r"(?:PosInt|NegInt|Float)\((.*)\)$", shown)
+        return plain.group(1) if plain else shown.strip('"')
     elif LIBRARY.match(k):
         if name in ("Box", "Rc", "Arc"):
             if fat_of(v) is not None:

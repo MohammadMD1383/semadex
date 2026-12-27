@@ -424,7 +424,22 @@ pub fn look(items: &[Item], text: &str) -> usize {
     std::hint::black_box((&small, &minus, &large, &half, &letter, &yes, &unit, &three, &nested, &quoted, &some, &none));
     std::hint::black_box((&no_text, &first, &bad, &kinds, &levels, &map, &set, &tree, &letters, &ring, &count, &shared));
     std::hint::black_box((&cell, &counted, &bytes, &part, &shape, &path));
-    text.len() // here
+    let (base, mut hits) = (small as u32, 0);
+    let more = |n: u32| base + n;
+    let title = move |i: &Item, end: char| format!("{}{}{end}", i.price, base);
+    let mut hit = || { hits += 1; hits };
+    let twice = |n: i64| n * 2;
+    fn costs(i: &Item, more: u32) -> u32 { i.price + more }
+    fn total(all: &[u8]) -> usize { all.iter().map(|n| usize::from(*n)).sum::<usize>() + all.len() }
+    fn length(s: &str) -> usize { s.len() }
+    let three_bytes = [1u8, 2, 3];
+    std::hint::black_box((costs(&items[0], 1), total(&nested[0]), length(&quoted), total(&three_bytes)));
+    let gone = { let s = quoted.clone(); move || s };
+    std::hint::black_box((more(1), title(&items[0], '.'), hit(), twice(2)));
+    std::hint::black_box((&more, &title, &mut hit, &twice));
+    let end = text.len(); // here
+    gone();
+    end
 }
 #[derive(Clone, Copy)]
 pub struct Three { pub a: u32, pub b: f32, pub c: u32 }
@@ -477,7 +492,7 @@ fn values_look_like_rust(lldb: bool) {
     let manifest = a.root.join("Cargo.toml");
     let text = std::fs::read_to_string(&manifest).unwrap();
     std::fs::write(manifest, text + "[profile.dev]\ndebug = \"line-tables-only\"\n").unwrap();
-    let line = VALUES.lines().position(|l| l.ends_with("// here")).unwrap() + 1;
+    let line = VALUES.lines().position(|l| l.contains("// here")).unwrap() + 1;
     a.start(&["cargo", "test", "looks"], json!([{"line": line}]));
     let s = a.event("stopped");
     let thread = &s["threadId"];
@@ -575,6 +590,21 @@ fn values_look_like_rust(lldb: bool) {
         ("items[small as usize].price", "index 200 is outside: there is 1 entry"),
         ("items[1]", "index 1 is outside: there is 1 entry"),
         ("(some, half * 2.0)", "(Some(3), 3.0)"),
+        ("more(5) + 1", "206"),
+        ("title(&items[0], '!')", "\"2200!\""),
+        ("hit()", "2"),
+        ("costs(&items[0], 5)", "7"),
+        ("items.iter().map(|i| costs(i, 1)).sum::<u32>()", "3"),
+        ("total(&nested[0]) + length(&quoted)", "9"),
+        ("total(&three_bytes)", "9"),
+        ("length(&text[1..])", "3"),
+        ("length(&*quoted)", "4"),
+        ("costs(&text, 5)", "argument 1 is a `&&str`, and it takes a `&shop::Item`"),
+        ("[1, 2].into_iter().map(twice).sum::<i64>()", "6"),
+        ("more(\"x\")", "argument 1 is a `&str`, and it takes a `u32`"),
+        ("gone()", "the closure `gone` owns `s` and may use it up, so it is not called"),
+        ("Rc::strong_count(&count)", "1"),
+        ("Arc::weak_count(&shared) + Arc::strong_count(&shared)", "1"),
     ] {
         let f = a.ask("stackTrace", json!({"threadId": thread}))["stackFrames"][0]["id"].clone();
         let seq = a.send("evaluate", json!({"expression": code, "frameId": f}));
@@ -585,7 +615,7 @@ fn values_look_like_rust(lldb: bool) {
         ("items[0].into_kind()", "would use it up"),
         ("items[0].fails()", "panicked"),
         ("items[0].nothing()", "has no method `nothing`"),
-        ("shape.times()", "it takes 2 arguments, and 1 are given"),
+        ("shape.times()", "it takes 1 argument, and 0 are given"),
     ] {
         let f = a.ask("stackTrace", json!({"threadId": thread}))["stackFrames"][0]["id"].clone();
         let seq = a.send("evaluate", json!({"expression": code, "frameId": f}));

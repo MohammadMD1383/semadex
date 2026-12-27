@@ -213,7 +213,7 @@ class SemadexGdb:
             text = m.group(1) if m else ""
             for end in (i for i, c in enumerate(text) if c == "("):
                 full = text[:end]
-                if full in seen or not semadex_re.search(r"(^|::)%s(<|$)" % name, full):
+                if full in seen or not semadex_re.search(r"(^|::)%s(<|$)" % semadex_re.escape(name), full):
                     continue
                 found = gdb.lookup_static_symbol(full) or gdb.lookup_global_symbol(full)
                 if found is not None and found.type.code == gdb.TYPE_CODE_FUNC:
@@ -260,6 +260,12 @@ class SemadexGdb:
             if len(all_) == 1 or n in ("value", "data", "pointer"):
                 return c if isinstance(c, gdb.Value) else None
         return None
+
+    def word(self, address):
+        return int.from_bytes(bytes(gdb.selected_inferior().read_memory(address, 8)), "little")
+
+    def captured(self, v):
+        return [(f.name or "", f.type) for f in v.type.strip_typedefs().fields()]
 
     def field(self, v, name):
         for _ in range(16):

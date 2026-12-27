@@ -55,6 +55,16 @@ class SemadexLldb:
         all_ = [t.GetFieldAtIndex(i) for i in range(t.GetNumberOfFields())]
         return [(f.GetName(), f.GetOffsetInBytes(), f.GetType()) for f in all_]
 
+    def word(self, address):
+        e = lldb.SBError()
+        n = self.frame.GetThread().GetProcess().ReadUnsignedFromMemory(address, 8, e)
+        if e.Fail():
+            raise SemadexRefused("the memory can't be read")
+        return n
+
+    def captured(self, v):
+        return [(n or "", t) for n, _, t in self.fields(v.GetType())]
+
     def type(self, v):
         return v.GetType()
 
@@ -152,7 +162,7 @@ class SemadexLldb:
         if name in self.known[1]:
             return self.known[1][name]
         out, seen = [], set()
-        found = list(target.FindGlobalFunctions("::%s(::<.*>)?(::h[0-9a-f]{16})?$" % name, 1000, lldb.eMatchTypeRegex))
+        found = list(target.FindGlobalFunctions("::%s(::<.*>)?(::h[0-9a-f]{16})?$" % semadex_re.escape(name), 1000, lldb.eMatchTypeRegex))
         found += list(target.FindFunctions(name, lldb.eFunctionNameTypeBase))
         for c in found:
             symbol = c.GetSymbol()

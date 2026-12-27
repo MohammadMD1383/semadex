@@ -96,6 +96,11 @@ fn some(v: Val) -> Val {
     K::Made(None, "Some".into(), vec![("0".into(), v)]).into()
 }
 
+/// The `Null` of JSON.
+fn null() -> Val {
+    K::Made(Some("Value".into()), "Null".into(), Vec::new()).into()
+}
+
 fn none() -> Val {
     K::Made(None, "None".into(), Vec::new()).into()
 }
@@ -126,6 +131,27 @@ struct Reader<'a> {
 }
 
 /// They hold something and say nothing themselves.
+const OF_JSON: [&str; 19] = [
+    "get",
+    "pointer",
+    "is_null",
+    "is_array",
+    "is_object",
+    "is_string",
+    "is_number",
+    "is_boolean",
+    "is_i64",
+    "is_u64",
+    "is_f64",
+    "as_null",
+    "as_array",
+    "as_object",
+    "as_str",
+    "as_i64",
+    "as_u64",
+    "as_f64",
+    "as_bool",
+];
 const AROUND: [&str; 9] = ["Box", "Rc", "Arc", "Cell", "RefCell", "Mutex", "RwLock", "Ref", "RefMut"];
 
 impl Reader<'_> {
@@ -716,7 +742,17 @@ impl Run<'_> {
                 return Ok(v);
             }
         }
-        let v = self.open(v)?;
+        let v = match self.json(&v) {
+            Some(j) => {
+                let key = at.k;
+                return Ok(match (j.k, key) {
+                    (K::Map(m), k @ K::Str(_)) => self.found(m, &k.into())?.unwrap_or_else(null),
+                    (K::List(l), K::Int(n, _)) => usize::try_from(n).ok().and_then(|n| l.into_iter().nth(n)).unwrap_or_else(null),
+                    _ => null(),
+                });
+            }
+            None => self.open(v)?,
+        };
         match (v.k, at.k) {
             (K::List(l), K::Int(n, _)) => {
                 let len = l.len();
@@ -735,6 +771,81 @@ impl Run<'_> {
             (K::Map(m), k) => self.found(m, &k.into())?.ok_or_else(|| "the map has no such key".into()),
             (k, _) => Err(format!("`{}` has no entries by number", self.brief(&k.into())?)),
         }
+    }
+
+    /// What a `serde_json::Value` holds.
+    fn json(&self, v: &Val) -> Option<Val> {
+        let is = |v: &Val| match &v.k {
+            K::Raw(raw) => raw["type"].as_str().is_some_and(|t| t.ends_with("serde_json::value::Value")),
+            K::Made(kind, ..) => kind.as_deref().is_none_or(|k| k == "Value"),
+            _ => false,
+        };
+        let read = self.open(v.clone()).ok()?;
+        let K::Made(_, name, fields) = &read.k else { return None };
+        let held = match (name.as_str(), &fields[..]) {
+            ("Null", []) => K::Tuple(Vec::new()).into(),
+            ("Array" | "Object" | "String" | "Number" | "Bool", [(_, v)]) => v.clone(),
+            _ => return None,
+        };
+        // Other types can have such variants; the debugger knows which one it is.
+        let whole = if let (K::Made(..), Some(p)) = (&v.k, &v.path) { self.ask(p).ok() } else { None };
+        if !is(whole.as_ref().unwrap_or(v)) {
+            return None;
+        }
+        self.open(held).ok().filter(|v| !matches!(v.k, K::Made(..) | K::Raw(_)))
+    }
+
+    /// The methods of a `serde_json::Value`.
+    fn of_json(&self, v: &Val, name: &str, args: &[Val]) -> Result<Option<Val>, String> {
+        let Some(j) = self.json(v) else { return Ok(None) };
+        let whole = |low: i128, high: i128| matches!(j.k, K::Int(n, _) if (low..=high).contains(&n));
+        let (i64s, u64s) = (whole(i64::MIN.into(), i64::MAX.into()), whole(0, u64::MAX.into()));
+        let when = |is: bool| if is { some(j.clone()) } else { none() };
+        Ok(Some(match name {
+            "is_null" => truth(matches!(&j.k, K::Tuple(t) if t.is_empty())),
+            "is_array" => truth(matches!(j.k, K::List(_))),
+            "is_object" => truth(matches!(j.k, K::Map(_))),
+            "is_string" => truth(matches!(j.k, K::Str(_))),
+            "is_number" => truth(matches!(j.k, K::Int(..) | K::Float(_))),
+            "is_boolean" => truth(matches!(j.k, K::Bool(_))),
+            "is_i64" => truth(i64s),
+            "is_u64" => truth(u64s),
+            "is_f64" => truth(matches!(j.k, K::Float(_))),
+            "as_null" => when(matches!(&j.k, K::Tuple(t) if t.is_empty())),
+            "as_array" => when(matches!(j.k, K::List(_))),
+            "as_object" => when(matches!(j.k, K::Map(_))),
+            "as_str" => when(matches!(j.k, K::Str(_))),
+            "as_bool" => when(matches!(j.k, K::Bool(_))),
+            "as_i64" => when(i64s),
+            "as_u64" => when(u64s),
+            "as_f64" => match j.k {
+                K::Int(n, _) => some(K::Float(n as f64).into()),
+                K::Float(_) => some(j),
+                _ => none(),
+            },
+            "get" => {
+                let key = self.open(args.first().cloned().ok_or("`get` wants a key or a number")?)?;
+                match (j.k, &key.k) {
+                    (K::Map(m), K::Str(_)) => self.found(m, &key)?.map_or_else(none, some),
+                    (K::List(l), K::Int(n, _)) => usize::try_from(*n).ok().and_then(|n| l.into_iter().nth(n)).map_or_else(none, some),
+                    _ => none(),
+                }
+            }
+            _ => {
+                let K::Str(path) = self.open(args.first().cloned().ok_or("`pointer` wants a path")?)?.k else { return Ok(None) };
+                let mut at = v.clone();
+                for step in path.split('/').skip(1).map(|s| s.replace("~1", "/").replace("~0", "~")) {
+                    let next = match self.json(&at).map(|j| j.k) {
+                        Some(K::Map(m)) => self.found(m, &string(&step))?,
+                        Some(K::List(l)) => step.parse().ok().and_then(|n: usize| l.into_iter().nth(n)),
+                        _ => None,
+                    };
+                    let Some(next) = next else { return Ok(Some(none())) };
+                    at = next;
+                }
+                some(at)
+            }
+        }))
     }
 
     fn found(&self, m: Vec<(Val, Val)>, key: &Val) -> Result<Option<Val>, String> {
@@ -866,7 +977,14 @@ impl Run<'_> {
                 }
             }
         }
-        let (a, b) = (self.open(a.clone())?, self.open(b.clone())?);
+        let plain = |k: &K| matches!(k, K::Int(..) | K::Float(_) | K::Str(_) | K::Bool(_));
+        let (mut a, mut b) = (self.open(a.clone())?, self.open(b.clone())?);
+        // `v["name"] == "x"` holds for JSON.
+        if plain(&a.k) && matches!(b.k, K::Made(..)) {
+            b = self.json(&b).filter(|j| plain(&j.k)).unwrap_or(b);
+        } else if plain(&b.k) && matches!(a.k, K::Made(..)) {
+            a = self.json(&a).filter(|j| plain(&j.k)).unwrap_or(a);
+        }
         let each = |a: &[Val], b: &[Val]| -> Result<bool, String> {
             for (a, b) in a.iter().zip(b) {
                 if !self.same(a, b)? {
@@ -1172,7 +1290,9 @@ impl Run<'_> {
             }
             let v = self.eval(a)?;
             let v = if v.path.is_some() { v } else { self.open(v)? };
-            Ok(format!("{}{}", if matches!(a, syn::Expr::Reference(_)) { "&" } else { "" }, self.written(&v)?))
+            // Of what is in the program the reference was taken already.
+            let bare = matches!(a, syn::Expr::Reference(_)) && !v.path.as_deref().is_some_and(|p| p.starts_with('&'));
+            Ok(format!("{}{}", if bare { "&" } else { "" }, self.written(&v)?))
         };
         Ok(args.iter().map(one).collect::<Result<Vec<String>, String>>()?.join(", "))
     }
@@ -1213,6 +1333,11 @@ impl Run<'_> {
                 }
                 self.ask(&format!("{path}({})", all.join(", ")))
             }
+            // One of the program's own.
+            K::Raw(_) if f.path.is_some() => {
+                let all = args.iter().map(|v| self.written(v)).collect::<Result<Vec<_>, _>>()?;
+                self.ask(&format!("{}({})", f.path.as_deref().unwrap_or(""), all.join(", ")))
+            }
             _ => Err("this is no closure".into()),
         }
     }
@@ -1251,6 +1376,12 @@ impl Run<'_> {
             }
             Ok(args)
         };
+        if own
+            && OF_JSON.contains(&name.as_str())
+            && let Some(v) = self.of_json(&v, &name, &given()?)?
+        {
+            return Ok(v);
+        }
         if !own {
             let args = given()?;
             // `parse::<u8>()`.

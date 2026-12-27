@@ -117,17 +117,37 @@ def semadex_scalars(v):
     return out
 
 
-def semadex_invoke(f, given):
-    """Calls a function of the program with values as they are."""
+def semadex_coerced(v, wanted):
+    """`&String` where a `&str` is wanted, and `&Vec<T>` for `&[T]`."""
+    side = semadex_side
+    if side.pointee(wanted) is not None and side.name(side.pointee(wanted)) == side.name(side.type(v)):
+        # What a closure goes over are references, which the debugger looks through.
+        return side.pointer(side.address(v), wanted)
+    if not side.name(wanted).startswith("&") or side.pointee(side.type(v)) is None:
+        return v
+    to = side.inner(v)
+    array = to is not None and semadex_re.match(r"\[(.*); (\d+)\]$|([^&].*)\[(\d+)\]$", side.name(side.type(to)))
+    if array and side.name(wanted) in tuple(m + "[%s]" % (array.group(1) or array.group(3)) for m in ("&", "&mut ")):
+        return side.value(side.address(to).to_bytes(8, "little") + int(array.group(2) or array.group(4)).to_bytes(8, "little"), wanted)
+    part = side.slice(to) if to is not None else None
+    if part and side.name(wanted) in ("&" + part[2], "&mut " + part[2]):
+        return side.value(part[0].to_bytes(8, "little") + part[1].to_bytes(8, "little"), wanted)
+    return to if to is not None and side.name(side.type(to)) == side.name(wanted) else v
+
+
+def semadex_invoke(f, given, unwritten=0):
+    """Calls a function of the program with values as they are, the first `unwritten` of which nobody wrote."""
     side = semadex_side
     if len(f.takes) != len(given):
-        raise SemadexRefused("it takes %d arguments, and %d are given" % (len(f.takes), len(given)))
+        wants, has = len(f.takes) - unwritten, len(given) - unwritten
+        raise SemadexRefused("it takes %d argument%s, and %d %s given" % (wants, "s" * (wants != 1), has, "is" if has == 1 else "are"))
     scalars = []
     for i, (v, w) in enumerate(zip(given, f.takes)):
         if semadex_owns(w):
             raise SemadexRefused("it takes `%s` by value and would use it up, so it is not called" % side.name(w))
+        v = semadex_coerced(v, w)
         own, wanted = side.shape(side.type(v)), side.shape(w)
-        if own and wanted and own[0] == wanted[0] == "scalar" and not (own[1] == "f" and wanted[1] != "f"):
+        if own and wanted and own[0] == wanted[0] == "scalar" and "p" not in (own[1], wanted[1]) and not (own[1] == "f" and wanted[1] != "f"):
             number = side.number(v)
             size = side.size(w)
             if wanted[1] == "f":
@@ -138,7 +158,9 @@ def semadex_invoke(f, given):
                 number = int(number) % (1 << 8 * size)
                 scalars.append((wanted[1], size, number - (1 << 8 * size) if wanted[1] == "s" and number >> 8 * size - 1 else number))
         elif side.name(side.type(v)) != side.name(w):
-            raise SemadexRefused("argument %d is a `%s`, and it takes a `%s`" % (i + 1, side.name(side.type(v)), side.name(w)))
+            # Debuggers call every reference a pointer.
+            named = [side.name(t).replace("*mut ", "&") for t in (side.type(v), w)]
+            raise SemadexRefused("argument %d is a `%s`, and it takes a `%s`" % (i + 1 - unwritten, *named))
         else:
             scalars += semadex_scalars(v)
     if any(k == "f" and (n != n or n in (float("inf"), float("-inf"))) for k, _, n in scalars):
@@ -187,7 +209,7 @@ def semadex_method(v, name, given, quiet=False):
             for f in found if part else ():
                 if side.name(f.takes[0]) in ("&" + part[2], "&mut " + part[2]):
                     data = part[0].to_bytes(8, "little") + part[1].to_bytes(8, "little")
-                    return semadex_invoke(f, [side.value(data, f.takes[0])] + given)
+                    return semadex_invoke(f, [side.value(data, f.takes[0])] + given, 1)
         if len(fits) > 1:
             # Those of the type itself go before those of traits.
             base = semadex_re.sub(r"<.*", "", t)
@@ -197,7 +219,7 @@ def semadex_method(v, name, given, quiet=False):
             raise SemadexRefused("several traits give `%s` a method `%s`: %s" % (t, name, ", ".join(x[0].name for x in fits[:5])))
         if fits:
             f, by_pointer = fits[0]
-            return semadex_invoke(f, [side.pointer(side.address(v), f.takes[0]) if by_pointer else v] + given)
+            return semadex_invoke(f, [side.pointer(side.address(v), f.takes[0]) if by_pointer else v] + given, 1)
         v = side.inner(v)
     if quiet and not (foreign and name in ("as_str", "as_slice", "iter", "len", "is_empty", "read", "write", "get_mut")):
         return NotImplemented
@@ -218,11 +240,72 @@ def semadex_function(path):
         name = semadex_re.sub(r"^<([^<> ]*)[^ ]*>::", r"\1::", f.name)
         if ("::" + semadex_re.sub(r"<.*", "", name)).endswith("::" + plain):
             found.append(f)
+    if "::" not in plain:
+        # Methods have a type in front.
+        found = [f for f in found if not f.name.startswith("<") and "{impl#" not in f.name] or found
     if len(found) == 1:
         return found[0]
     if found:
         raise SemadexRefused("`%s` can be %s" % (path, " or ".join(f.name for f in found[:5])))
     raise SemadexRefused("no function `%s` is in this program. %s" % (path, SEMADEX_LEFT_OUT))
+
+
+def semadex_closure(way):
+    """The code of a closure that a variable holds, and the variable."""
+    try:
+        v = semadex_side.read(way)
+    except SemadexRefused:
+        return None
+    for _ in range(4):
+        m = v is not None and semadex_re.match(r"(.*::)\{closure_env#(\d+)\}", semadex_side.name(semadex_side.type(v)))
+        if m or v is None:
+            break
+        v = semadex_side.inner(v)
+    if not m:
+        return None
+    side, kind = semadex_side, semadex_side.name(semadex_side.type(v))
+
+    def plain(n):
+        """Without what stands in `<..>`, except the type of an `impl`; `async` functions and blocks are closures too."""
+        n = semadex_re.sub(r"\{(async_fn|async_block|async_closure|gen_block|closure)(_env)?#", "{closure#", n)
+        while semadex_re.search(r"(?<!^)<[^<>]*>", n):
+            n = semadex_re.sub(r"(?<!^)<[^<>]*>", "", n)
+        return n
+
+    whole = plain(m.group(1)) + "{closure#%s}" % m.group(2)
+    # The symbol of a method has its type where the type of the closure only has a number.
+    end = "::" + semadex_re.sub(r".*\{impl#\d+\}::", "", whole)
+    found = [f for f in side.functions("{closure#%s}" % m.group(2)) if ("::" + plain(f.name)).endswith(end)]
+    found = [f for f in found if plain(f.name) == whole] or found
+    if len(found) != 1:
+        why = "is in this program more than once" if found else "is not in this program"
+        raise SemadexRefused("the code of the closure `%s` %s" % (way, why))
+    f = found[0]
+    if f.takes and (side.pointee(f.takes[0]) is not None and side.name(side.pointee(f.takes[0])) == kind):
+        return f, side.pointer(side.address(v), f.takes[0])
+    # The code of one that keeps something is said to take only its other parameters.
+    for name, t in side.captured(v):
+        of = side.name(t)
+        if semadex_owns(t) or not name.startswith("_ref__") and (of.startswith("&mut ") or side.pointee(t) is not None and of[:1] != "&"):
+            raise SemadexRefused("the closure `%s` owns `%s` and may use it up, so it is not called" % (way, name.removeprefix("_ref__")))
+    itself = side.pointer(side.address(v), None, v)
+    return SemadexFunction(f.name, f.address, [side.type(itself)] + list(f.takes), f.gives), itself
+
+
+def semadex_count(given, which):
+    """How many point to what an `Rc` or `Arc` holds: two numbers in front of it."""
+    v = given[0] if len(given) == 1 else None
+    for _ in range(3):
+        if v is None or semadex_re.match(r"alloc::[\w:]*::(Rc|Arc)<", semadex_side.name(semadex_side.type(v))):
+            break
+        v = semadex_side.inner(v)
+    else:
+        v = None
+    if v is None:
+        raise SemadexRefused("`%s_count` wants an `Rc` or `Arc`" % which)
+    at = int.from_bytes(semadex_side.data(v)[:8], "little")
+    # All strong ones together hold one weak one.
+    return semadex_side.word(at) if which == "strong" else semadex_side.word(at + 8) - 1
 
 
 def semadex_until(code, i):
@@ -258,13 +341,12 @@ def semadex_arguments(code):
     values = []
     for a in (a.strip() for a in out if a.strip()):
         a = semadex_calls(a)
+        inner = semadex_re.match(r"&(?:mut )?(?:\*(?=\w+$))?([^&].*)", a, semadex_re.S)
         try:
-            values.append(semadex_side.read(a))
+            v = semadex_side.read(inner.group(1)) if inner else None
         except SemadexRefused:
-            if not a.startswith("&"):
-                raise
-            v = semadex_side.read(semadex_re.sub(r"^&(mut )?", "", a))
-            values.append(semadex_side.pointer(semadex_side.address(v), None, v))
+            v = None
+        values.append(semadex_side.read(a) if v is None else semadex_side.pointer(semadex_side.address(v), None, v))
     return values
 
 
@@ -305,10 +387,18 @@ def semadex_calls(code):
                     break
                 way += "::" + m.group()
                 i = m.end()
-            if code.startswith("(", i):
+            count = semadex_re.search(r"\b(?:Rc|Arc)(?:::<.*>)?::(strong|weak)_count$", way)
+            if count and code.startswith("(", i):
                 end = semadex_until(code, i)
-                f = semadex_function(way)
-                if f is None:
+                way, i = str(semadex_count(semadex_arguments(code[i + 1 : end]), count.group(1))), end + 1
+            elif code.startswith("(", i):
+                end = semadex_until(code, i)
+                closure = None if "::" in way else semadex_closure(way)
+                f = None if closure else semadex_function(way)
+                if closure:
+                    r = semadex_invoke(closure[0], [closure[1]] + semadex_arguments(code[i + 1 : end]), 1)
+                    way = "()" if r is None else semadex_side.keep(r)
+                elif f is None:
                     way += "(" + semadex_calls(code[i + 1 : end]) + ")"
                 else:
                     r = semadex_invoke(f, semadex_arguments(code[i + 1 : end]))
@@ -351,5 +441,5 @@ def semadex_calls(code):
 def semadex_made(code):
     try:
         return {"code": semadex_calls(code)}
-    except (SemadexRefused, RuntimeError, OverflowError, ValueError, TypeError) as e:
+    except Exception as e:
         return {"error": str(e)}
