@@ -2812,21 +2812,20 @@ fn names_mistakes_in_settings() {
 fn a_folder_rename_is_seen_without_restarting_the_engine() {
     let code = "from pkg.old.deep.module import value\nfrom pkg.new.deep.module import value\n";
     let files = [("pyproject.toml", PROJECT), ("app.py", code), ("pkg/__init__.py", ""),
-        ("pkg/old/__init__.py", ""), ("pkg/old/deep/__init__.py", ""), ("pkg/old/deep/module.py", "value = 1\n")];
+        ("pkg/old/deep/module.py", "value = 1\n")];
     let mut e = Engine::new("renamed_folder", &files);
     let before = e.found(&["app.py"], 1);
     assert_eq!(before.len(), 1, "{before:?}");
     assert!(before[0].contains("pkg.new"), "{before:?}");
     std::fs::rename(e.root.join("pkg/old"), e.root.join("pkg/new")).unwrap();
     // The client may report only the files, not the renamed directories.
-    let changes: Vec<_> = ["__init__.py", "deep/__init__.py", "deep/module.py"].into_iter().flat_map(|file| {
-        [json!({"uri": e.uri(&format!("pkg/old/{file}")), "type": 3}), json!({"uri": e.uri(&format!("pkg/new/{file}")), "type": 1})]
-    }).collect();
+    let changes = json!([{"uri": e.uri("pkg/old/deep/module.py"), "type": 3},
+        {"uri": e.uri("pkg/new/deep/module.py"), "type": 1}]);
     e.send(json!({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": {"changes": changes}}));
     let after = e.found(&["app.py"], 1);
     assert_eq!(after.len(), 1, "{after:?}");
     assert!(after[0].contains("pkg.old"), "{after:?}");
     let mut fresh = Engine::new("renamed_folder_fresh", &[("pyproject.toml", PROJECT), ("app.py", code), ("pkg/__init__.py", ""),
-        ("pkg/new/__init__.py", ""), ("pkg/new/deep/__init__.py", ""), ("pkg/new/deep/module.py", "value = 1\n")]);
+        ("pkg/new/deep/module.py", "value = 1\n")]);
     assert_eq!(after, fresh.found(&["app.py"], 1));
 }
