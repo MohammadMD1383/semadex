@@ -68,7 +68,12 @@ fn interner() -> &'static Interner {
 }
 
 impl Name {
+    /// semadex: the backticks that Kotlin code writes around a name aren't part of it.
     pub fn new(text: &str) -> Name {
+        let text = match text.starts_with('`') {
+            true => text.trim_matches('`'),
+            false => text,
+        };
         let interner = interner();
         let shard = &interner.shards
             [BuildHasherDefault::<FxHasher>::default().hash_one(text) as usize % SHARDS];

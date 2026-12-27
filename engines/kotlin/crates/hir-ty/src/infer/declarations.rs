@@ -1740,9 +1740,7 @@ impl<'db> Inferrer<'db> {
             return find_named(members, name);
         }
         let around = &self.receivers[self.this_receiver(receiver)?];
-        if around.of_local_class.is_none() {
-            return None;
-        }
+        around.of_local_class?;
         // The parameters of the constructor, and in them the members.
         let within = self.scopes.get(around.scope_depth..)?;
         within
@@ -1832,6 +1830,19 @@ impl<'db> Inferrer<'db> {
     where
         'db: 'tree,
     {
+        self.local_class_declared_before(value, usize::MAX)
+    }
+
+    /// Follows only names that are declared before `limit`: in `val it = it`, the
+    /// second one is another than what the name means here.
+    fn local_class_declared_before<'tree>(
+        &self,
+        value: SyntaxNode<'tree>,
+        limit: usize,
+    ) -> Option<SyntaxNode<'tree>>
+    where
+        'db: 'tree,
+    {
         let root = self.parse.root();
         let declared_as = |name: Name| {
             let local = self.lookup_local(name)?;
@@ -1847,7 +1858,9 @@ impl<'db> Inferrer<'db> {
         };
         match value.kind() {
             "object_literal" => Some(value),
-            "parenthesized_expression" => self.local_class_of(named_children(value).next()?),
+            "parenthesized_expression" => {
+                self.local_class_declared_before(named_children(value).next()?, limit)
+            }
             "call_expression" => {
                 let callee = named_children(value).next()?;
                 let is_name = callee.kind() == "simple_identifier";
@@ -1855,6 +1868,9 @@ impl<'db> Inferrer<'db> {
             }
             "simple_identifier" => {
                 let (kind, declared) = declared_as(self.name(value))?;
+                if declared.start_byte() >= limit {
+                    return None;
+                }
                 if let Some(written) = self.type_child(declared) {
                     let written = match written.kind() {
                         "nullable_type" => named_children(written).next()?,
@@ -1864,7 +1880,7 @@ impl<'db> Inferrer<'db> {
                 }
                 let is_property = kind == LocalKind::Value || kind == LocalKind::MemberVariable;
                 let property = declared.parent().filter(|_| is_property)?;
-                self.local_class_of(initializer_of(property)?)
+                self.local_class_declared_before(initializer_of(property)?, declared.start_byte())
             }
             _ => None,
         }

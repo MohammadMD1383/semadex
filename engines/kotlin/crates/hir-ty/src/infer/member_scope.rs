@@ -63,6 +63,16 @@ pub(super) fn enclosing_member(node: SyntaxNode<'_>) -> Option<MemberAround<'_>>
     }
 }
 
+/// semadex: the member-level code around `node` that isn't in the body of
+/// another: a class in a body sees the locals there.
+pub(super) fn outermost_member(node: SyntaxNode<'_>) -> Option<MemberAround<'_>> {
+    let mut member = enclosing_member(node)?;
+    while let Some(around) = member.declaration().parent().and_then(enclosing_member) {
+        member = around;
+    }
+    Some(member)
+}
+
 /// The member-level code around `node`, else the whole file: where a
 /// data-flow check looks for what could have narrowed a value.
 pub(super) fn data_flow_scope(node: SyntaxNode<'_>) -> SyntaxNode<'_> {

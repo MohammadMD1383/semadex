@@ -237,17 +237,30 @@ fn write(
                     "Unit" => String::new(),
                     other => format!(": {other}"),
                 };
-                let generics: Vec<String> = item
-                    .type_parameters
-                    .iter()
-                    .map(|p| {
-                        let bounds = p.bounds.iter().map(|b| hir::type_ref_text(b));
-                        match bounds.collect::<Vec<_>>().join(" & ") {
-                            bound if bound.is_empty() || bound == "Any?" => p.name.to_string(),
-                            bound => format!("{} : {bound}", p.name),
+                let mut generics = Vec::new();
+                let mut constraints = Vec::new();
+                for p in item.type_parameters.iter() {
+                    let mut bounds = Vec::new();
+                    for bound in &p.bounds {
+                        // As a type of Kotlin: `kotlin.Annotation` for the one of Java.
+                        let ty = hir::written_type(context.db, context.source, *member, bound);
+                        bounds.push(shown(&ty)?);
+                    }
+                    bounds.retain(|bound| bound != "Any?");
+                    match bounds.as_slice() {
+                        [] => generics.push(p.name.to_string()),
+                        [bound] => generics.push(format!("{} : {bound}", p.name)),
+                        several => {
+                            generics.push(p.name.to_string());
+                            let named = |bound: &String| format!("{} : {bound}", p.name);
+                            constraints.extend(several.iter().map(named));
                         }
-                    })
-                    .collect();
+                    }
+                }
+                let constraints = match constraints.is_empty() {
+                    true => String::new(),
+                    false => format!(" where {}", constraints.join(", ")),
+                };
                 let generics = match generics.is_empty() {
                     true => String::new(),
                     false => format!("<{}> ", generics.join(", ")),
@@ -271,7 +284,7 @@ fn write(
                     }
                 };
                 out.push(format!(
-                    "{inner}{visibility}override {kinds}fun {generics}{receiver}{name}({}){result} {{\n{inner}{step}{body}\n{inner}}}",
+                    "{inner}{visibility}override {kinds}fun {generics}{receiver}{name}({}){result}{constraints} {{\n{inner}{step}{body}\n{inner}}}",
                     parameters.join(", ")
                 ));
             }

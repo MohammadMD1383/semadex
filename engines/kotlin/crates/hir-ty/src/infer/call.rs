@@ -3190,6 +3190,10 @@ impl<'db> Inferrer<'db> {
             })
         });
         let names_type = !is_value && receiver.is_some_and(|node| self.names_type(node));
+        if self.probed(name_node) {
+            let before = receiver_type.clone();
+            self.capture_after(before.map(|ty| super::Qualifier::Reference(ty, names_type)));
+        }
         let mut is_static = false;
         let declarations: Vec<ItemLocation> = match &receiver_type {
             Some(receiver_type) => {

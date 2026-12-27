@@ -7339,3 +7339,33 @@ fn members_are_generated_from_the_class_and_not_from_its_methods() {
     }
     assert_eq!(offered_on(source, "a;", "generate_getters").len(), 1);
 }
+
+#[test]
+fn a_lambda_inside_two_generic_calls_has_the_types_of_the_target() {
+    let fx = fixture(
+        r#"
+interface Two<A, B> { void run(A a, B b); }
+interface Named<T> { static <T> Named<T> of(String name, T value) { return null; } }
+interface All<T> { static <T> All<T> of(T... all) { return null; } }
+interface One<T> { static <T> One<T> of(T value) { return null; } }
+class Main {
+    void hit(int a) {}
+    static All<Named<Two<Main, Object[]>>> all() {
+        return All.of(Named.of("a", (l, v) -> l.hit(1)), Named.of("b", (l, v) -> l.hit(2)));
+    }
+    static One<Named<Two<Main, String>>> one() { return One.of(Named.of("a", (l, v) -> l.hit(3))); }
+    void take(One<Named<Two<Main, String>>> one) {}
+    void given() { take(One.of(Named.of("a", (l, v) -> l.hit(4)))); }
+}
+"#,
+    );
+    assert_eq!(reference_lines(&fx, "hit(int a)", false).len(), 4);
+}
+
+#[test]
+fn a_method_that_names_its_type_parameter_is_not_inlined() {
+    let fx = fixture(
+        "class Main {\n    private <R> R ca$0st(Object o) { return (R) o; }\n    void f() { String s = cast(\"\"); }\n}\n",
+    );
+    assert!(assist(&fx, "inline_method").is_none());
+}

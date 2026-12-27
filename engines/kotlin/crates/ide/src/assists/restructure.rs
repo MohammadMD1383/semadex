@@ -1,6 +1,7 @@
 //! semadex: a boolean that says the opposite, parameters that become one object, and a name for a
 //! type.
 
+use hir::SourceDatabase;
 use hir::{FileId, ItemContainer, ItemId, ItemLocation, Language, Modifiers, Visibility};
 use syntax::{SyntaxNode, TextRange};
 
@@ -321,6 +322,21 @@ fn inverted(context: &Context<'_>, name: SyntaxNode<'_>, new: &str) -> Change {
         }
         changes.edit(*file, replace(name, new));
         uses.extend(references(context.db, *file, range.start as usize, false));
+    }
+    // Its engine changes the Java code; what Kotlin calls by a type of Java is changed here.
+    if let Some(item) = item_named(context, name) {
+        let own = ItemLocation::in_file(context.source, item);
+        for member in hir::override_family(context.db, own) {
+            if let ItemContainer::File(file) = member.container
+                && file.language(context.db) != Language::Kotlin
+            {
+                let used = crate::references::declaration_uses(context.db, member);
+                uses.extend(used.into_iter().filter(|used| {
+                    let source = context.db.source_file(used.file);
+                    source.is_some_and(|it| it.language(context.db) == Language::Kotlin)
+                }));
+            }
+        }
     }
     uses.sort();
     uses.dedup();

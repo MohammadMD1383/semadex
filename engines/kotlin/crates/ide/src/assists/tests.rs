@@ -1850,3 +1850,134 @@ fn an_inlined_variable_keeps_the_order_of_what_happens() {
     );
     assert!(kept.contains("return tick(tick(1)) - tick(2)"), "{kept}");
 }
+
+#[test]
+fn type_parameters_of_an_inlined_function_are_what_they_are_there() {
+    let head = "\
+class Bag<E>
+class Box<T>(val any: Any?) {
+    fun put(value: Any?) {
+        val it = value as T
+        val same: T? = it
+    }
+}
+";
+    let used = |use_: &str| one(&format!("{head}{use_}"), "put", "inline");
+    let known = used("fun use(b: Box<Bag<String?>>) {\n    b.put(1)\n}\n");
+    assert!(
+        known.contains("val it = 1 as Bag<String?>\n    val same: Bag<String?>? = it"),
+        "{known}"
+    );
+    let nullable = used("fun use(b: Box<String?>) {\n    b.put(1)\n}\n");
+    assert!(
+        nullable.contains("val it = 1 as String?\n    val same: String? = it"),
+        "{nullable}"
+    );
+    let own = used("class A<T>(val b: Box<T>) {\n    fun use() {\n        b.put(1)\n    }\n}\n");
+    assert!(
+        own.contains("val it = 1 as T\n        val same: T? = it"),
+        "{own}"
+    );
+    let inherited = used("class A : Box<Int>(1) {\n    fun use() {\n        put(1)\n    }\n}\n");
+    assert!(inherited.contains("val it = 1 as Int\n"), "{inherited}");
+    assert_eq!(
+        used("class A<T> {\n    fun use(b: Box<*>, t: T) {\n        b.put(t)\n    }\n}\n"),
+        "refused: the use in line 11 is where it isn't known what `T` is"
+    );
+    let function = "\
+class Bag<E> { fun get(at: Int): E = TODO() }
+inline fun <reified K, V> Bag<V>.pick(value: Any?): V {
+    val it = value as K
+    val first: V = get(0)
+    return first
+}
+fun use(all: Bag<Int>) {
+    val picked = all.pick<String, Int>(1)
+}
+";
+    let explicit = one(function, "pick", "inline");
+    assert!(
+        explicit.contains("val it = 1 as String\n    val first: Int = all.get(0)\n"),
+        "{explicit}"
+    );
+    let inferred = "\
+class Pair2<A, B>
+fun <V> show(value: V, other: Any?) {
+    val it: V = value
+    println(it)
+}
+fun use(all: Pair2<Int, String>) {
+    show(all, 1)
+}
+";
+    let inferred = one(inferred, "show", "inline");
+    assert!(
+        inferred.contains("val it: Pair2<Int, String> = all\n"),
+        "{inferred}"
+    );
+}
+
+#[test]
+fn missing_members_have_the_bounds_of_their_type_parameters() {
+    let files = "\
+//- /app/a/Main.kt
+package a
+class Here : Base<Int>
+//- /app/b/Base.kt
+package b
+class Other
+interface Bag<E>
+interface Base<E> {
+    fun <T : Other> one(value: T): T
+    fun <T : Comparable<T>, R> two(value: T): R where T : Bag<E>
+}
+";
+    let files = files.replace(
+        "class Here : Base<Int>",
+        "import b.Base\nclass Here : Base<Int>",
+    );
+    let text = after(&files, "Here", "implement", None);
+    assert!(text.contains("import b.Other"), "{text}");
+    assert!(
+        text.contains("override fun <T : Other> one(value: T): T {"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "override fun <T, R> two(value: T): R where T : Comparable<T>, T : Bag<Int> {"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_inverted_member_of_java_is_inverted_where_kotlin_calls_the_one_of_java() {
+    let files = "\
+//- /app/a/Main.kt
+package a
+class Own : Op { override fun ready(): Boolean = false }
+fun use(op: Op, own: Own) = if (op.ready()) 1 else if (!own.ready()) 2 else 3
+//- /app/a/Op.java
+package a;
+public interface Op { default boolean ready() { return true; } }
+";
+    let fixture = Fixture::with_mini_stdlib(files);
+    let analysis = Analysis {
+        db: fixture.database.clone(),
+    };
+    let file = fixture.file("/app/a/Main.kt");
+    let start = fixture.vfs.contents(file).unwrap().find("ready").unwrap();
+    let range = TextRange::new(start, start + "ready".len());
+    let change = analysis
+        .resolve_assist(file, range, "invert", Some("busy"), true)
+        .unwrap();
+    let text = applied(&fixture, change.unwrap().0);
+    assert!(
+        text.contains("override fun busy(): Boolean = true"),
+        "{text}"
+    );
+    assert!(
+        text.contains("if (!op.busy()) 1 else if (own.busy()) 2 else 3"),
+        "{text}"
+    );
+}

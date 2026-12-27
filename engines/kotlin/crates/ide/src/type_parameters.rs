@@ -27,8 +27,12 @@ pub(crate) fn at(parse: &syntax::Parse, identifier: SyntaxNode<'_>) -> Option<Lo
     if !can_name {
         return None;
     }
-    let name = parse.text_of(identifier);
-    let mut around = parent;
+    seen_from(parse, parent, parse.text_of(identifier))
+}
+
+/// The type parameter that `name` means in `place`.
+pub(crate) fn seen_from(parse: &syntax::Parse, place: SyntaxNode<'_>, name: &str) -> Option<Local> {
+    let mut around = place;
     loop {
         let own = named_children(around)
             .filter(|child| child.kind() == "type_parameters")

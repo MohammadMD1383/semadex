@@ -1958,3 +1958,38 @@ object Single { fun save(text: String): Int = 1 }
             save@13 -> app.Single.save: (String) -> Int"#]],
     );
 }
+
+#[test]
+fn a_name_that_is_given_itself_ends() {
+    let fixture = r#"
+//- /app/Use.kt
+class Node(val next: Node?)
+fun use(node: Node, other: Node) {
+    val some = other
+    run {
+        val node = node
+        val other = some
+        val some = other
+        node.next
+        some.next
+        other.next
+    }
+}
+fun run(block: () -> Unit) {}
+"#;
+    check_inference(
+        fixture,
+        expect![[r#"
+        other@3 -> local other@2: Node
+        run@4 -> .run: Unit
+        node@5 -> local node@2: Node
+        some@6 -> local some@3: Node
+        other@7 -> local other@6: Node
+        node@8 -> local node@5: Node
+        next@8 -> .Node.next: Node?
+        some@9 -> local some@7: Node
+        next@9 -> .Node.next: Node?
+        other@10 -> local other@6: Node
+        next@10 -> .Node.next: Node?"#]],
+    );
+}

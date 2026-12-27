@@ -4050,7 +4050,7 @@ fun use(account: Account, store: Store) {
             baseCall Method
             toString Method
             hashCode Method
-            also Function"#]],
+            describe Function"#]],
     );
 }
 
@@ -8457,4 +8457,104 @@ fun <T> List<T>.first(): T = TODO()
     // What `pass` puts in isn't known, and `missing` isn't at all.
     let unsure = analysis(&marked).unsure_uses(file, offset).unwrap();
     assert_eq!(lines(unsure), [19, 20]);
+}
+
+#[test]
+fn a_name_in_backticks_is_the_name_in_an_import_too() {
+    let fixture = r#"
+//- /A.kt
+package a
+class `-Wr$0iter` { companion object { fun String.own() = 1 } }
+//- /B.kt
+package b
+import a.`-Writer`
+import a.`-Writer`.Companion.own
+val made = `-Writer`()
+val own = "".own()
+"#;
+    expect![[r#"
+        class renamed { companion object { fun String.own() = 1 } }
+        import a.renamed
+        import a.renamed.Companion.own
+        val made = renamed()"#]]
+    .assert_eq(&lines_after_rename(fixture));
+}
+
+#[test]
+fn completion_knows_what_is_before_the_name_everywhere() {
+    let start = "\
+//- /A.kt
+package a
+class Pen(var color: String) { class Cap; fun draw(): Int = 1; companion object { val made = 1 } }
+fun Pen.sketch() = 1
+fun Pen.scribble() = 1
+fun String.other() = 1
+//- /B.kt
+package b
+import a.Pen
+import a.sketch
+";
+    let at = |code: &str, take: usize, expected: Expect| {
+        check_completions(&format!("{start}{code}"), take, expected);
+    };
+    at(
+        "fun use(p: Pen) { p.$0color = \"\" }",
+        3,
+        expect![[r#"
+            color Field
+            draw Method
+            toString Method"#]],
+    );
+    at("val c: Pen.$0Cap", 3, expect!["Cap Class"]);
+    at(
+        "val f = Pen::$0draw",
+        3,
+        expect![[r#"
+            class Property
+            color Field
+            draw Method"#]],
+    );
+    at("fun use(p: Pen) = p::dr$0aw", 3, expect!["draw Method"]);
+    at(
+        "fun use(p: Pen) = p.sk$0etch()",
+        3,
+        expect!["sketch Function"],
+    );
+    at(
+        "fun use(p: Pen) = p.sc$0()",
+        3,
+        expect!["scribble Function +import a.scribble"],
+    );
+    at(
+        "class In<Txy> { class Nested; fun f(a: Ne$0) {} }",
+        3,
+        expect!["Nested Class"],
+    );
+    at(
+        "class In<Txy> { fun f(a: Tx$0) {} }",
+        3,
+        expect!["Txy Class"],
+    );
+    at(
+        "class In { class Nested; fun f() = Nes$0ted() }",
+        3,
+        expect!["Nested Class"],
+    );
+    at(
+        "class In { fun Pen.paint() = 1; fun f(p: Pen) = p.pa$0int() }",
+        3,
+        expect!["paint Method"],
+    );
+    at("val d: a.Pe$0", 3, expect!["Pen Class"]);
+    at("import a.Pen.Ca$0", 3, expect!["Cap Class"]);
+    at(
+        "@Marked(Pen::cl$0ass) fun f() = 1",
+        3,
+        expect!["class Property"],
+    );
+    at(
+        "abstract class Ab { abstract fun f(): Any }\nfun f(p: Pen) = object : Ab() { override fun f() = p.dr$0aw() }",
+        3,
+        expect!["draw Method"],
+    );
 }

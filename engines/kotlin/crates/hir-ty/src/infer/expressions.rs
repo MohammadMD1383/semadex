@@ -658,7 +658,10 @@ impl Inferrer<'_> {
         if let (Some(name_node), Some(member), false) = (name_node, member, has_token(suffix, "::"))
             && let Some(local) = self.local_member_of(receiver_node, member)
         {
-            self.expression(receiver_node, None);
+            let before = self.expression(receiver_node, None);
+            if self.probed(name_node) {
+                self.capture(Some(&Typed::Value(before)));
+            }
             let ty = self.local_type(local);
             self.record(name_node, Reference::Local(local), ty.clone());
             return Typed::Value(ty);
@@ -681,7 +684,17 @@ impl Inferrer<'_> {
             return Typed::Value(Ty::Unknown);
         };
         if self.probed(name_node) {
-            self.capture(Some(&receiver));
+            match &receiver {
+                Typed::Class(class) if has_token(suffix, "::") => {
+                    let before = Ty::Class(self.erased_type(*class));
+                    self.capture_after(Some(super::Qualifier::Reference(before, true)));
+                }
+                Typed::Value(ty) if has_token(suffix, "::") => {
+                    let before = ty.clone();
+                    self.capture_after(Some(super::Qualifier::Reference(before, false)));
+                }
+                _ => self.capture(Some(&receiver)),
+            }
         }
         let name = self.name(name_node);
         if has_token(suffix, "::") {
@@ -1456,7 +1469,10 @@ impl Inferrer<'_> {
                 if let (Some(named), []) = (named, steps)
                     && let Some(local) = self.local_member_of(*first, self.name(named))
                 {
-                    self.expression(*first, None);
+                    let before = self.typed(*first, None);
+                    if self.probed(named) {
+                        self.capture(Some(&before));
+                    }
                     let ty = self.local_type(local);
                     self.record(named, Reference::Local(local), ty.clone());
                     return ty;
@@ -1470,6 +1486,9 @@ impl Inferrer<'_> {
                 else {
                     return Ty::Unknown;
                 };
+                if self.probed(name_node) {
+                    self.capture(Some(&receiver_type));
+                }
                 let name = self.name(name_node);
                 match receiver_type {
                     Typed::Value(receiver_type) => match self.setter_target(&receiver_type, name) {
@@ -1538,6 +1557,9 @@ impl Inferrer<'_> {
         let Some(name_node) = name.filter(|_| suffix.kind() == "navigation_suffix") else {
             return Typed::Value(Ty::Unknown);
         };
+        if self.probed(name_node) {
+            self.capture(Some(&receiver));
+        }
         let name = self.name(name_node);
         match receiver {
             Typed::Value(ty) => {

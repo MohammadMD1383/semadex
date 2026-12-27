@@ -1,6 +1,6 @@
 //! semadex: a variable, property or function replaced by what it is, everywhere.
 
-use hir::{FileId, ItemKind, ItemLocation, LocalKind, Modifiers};
+use hir::{FileId, ItemKind, ItemLocation, LocalKind, Modifiers, Substitution, Ty, Types};
 use syntax::ast::AstNode;
 use syntax::ast::kotlin::{FunctionValueParameters, PropertyDeclaration};
 use syntax::{SyntaxNode, TextRange};
@@ -790,7 +790,15 @@ fn function(context: &Context<'_>, declaration: SyntaxNode<'_>, name: SyntaxNode
         }
         let parts = body.statements.iter().copied().chain(body.value);
         seen_from(context, parts, &there, node)?;
-        let outside = beside_object(context, &body, &there, node, &mut changes)?;
+        let mut outside = beside_object(context, &body, &there, node, &mut changes)?;
+        outside.extend(type_arguments(
+            context,
+            declaration,
+            &body,
+            &there,
+            node,
+            &mut changes,
+        )?);
         let edits = call(context, &there, &body, parameters, node, outside)?;
         edits
             .into_iter()
@@ -906,6 +914,210 @@ fn beside_object(
         }
     }
     Ok(out)
+}
+
+/// What each type parameter that the body names is where it is called.
+fn type_arguments(
+    context: &Context<'_>,
+    declaration: SyntaxNode<'_>,
+    body: &Body<'_>,
+    there: &Context<'_>,
+    place: SyntaxNode<'_>,
+    changes: &mut Changes<'_>,
+) -> Result<Vec<(TextRange, String)>, String> {
+    use crate::type_parameters;
+    let line = there.parse.text()[..place.start_byte()]
+        .matches('\n')
+        .count()
+        + 1;
+    let mut out = Vec::new();
+    let mut known: Option<Substitution> = None;
+    let parts = body.statements.iter().copied().chain(body.value);
+    let identifiers = parts
+        .flat_map(syntax::descendants)
+        .filter(|n| matches!(n.kind(), "type_identifier" | "simple_identifier"));
+    for named in identifiers {
+        let Some(parameter) = type_parameters::at(&context.parse, named) else {
+            continue;
+        };
+        let declared = context
+            .node_at(parameter.name_range)
+            .ok_or("it isn't readable")?;
+        let owner = ancestors(declared)
+            .find(|above| above.kind().ends_with("_declaration"))
+            .ok_or("its type parameters aren't readable")?;
+        let is_in_body = TextRange::of(declaration).contains_range(TextRange::of(owner));
+        if is_in_body && owner != declaration {
+            continue;
+        }
+        let name = context.text(named);
+        let is_same_file = there.file() == context.file();
+        let seen_there = type_parameters::seen_from(&there.parse, place, name);
+        let means_it = is_same_file
+            && seen_there.as_ref().map(|seen| seen.name_range) == Some(parameter.name_range);
+        let unknown = || format!("the use in line {line} is where it isn't known what `{name}` is");
+        let map = hir::file_item_source_map(context.db, context.source);
+        let Some(item) = map.item_at(TextRange::of(owner)) else {
+            // Of a function that both are in.
+            match means_it {
+                true => continue,
+                false => return Err(unknown()),
+            }
+        };
+        let owner_location = ItemLocation::in_file(context.source, item);
+        let tree = hir::file_item_tree(context.db, context.source);
+        let mut all = tree.item(item).type_parameters.iter();
+        let index = all
+            .position(|own| own.name == parameter.name)
+            .ok_or_else(unknown)?;
+        let id = hir::TypeParameterId {
+            owner: owner_location,
+            index: index as u32,
+        };
+        let written = written_types(place);
+        let written = written.get(index).filter(|_| owner == declaration);
+        let (mut text, is_function) = match written {
+            Some(written) => (
+                there.text(*written).to_owned(),
+                written.kind() == "function_type",
+            ),
+            None => {
+                let substitution =
+                    known.get_or_insert_with(|| types_at(context, declaration, there, place));
+                let ty = match substitution.get(id) {
+                    Some(ty) => ty.clone(),
+                    None if means_it => continue,
+                    None => return Err(unknown()),
+                };
+                if ty.has_unknown_part() || ty.is_error() {
+                    return Err(unknown());
+                }
+                let (text, imports) = there.written(&ty);
+                if means_it && text == name {
+                    continue;
+                }
+                for import in imports {
+                    changes.import(there.file(), import);
+                }
+                (text, matches!(ty, Ty::Function(_)))
+            }
+        };
+        let after = &context.parse.text()[named.end_byte()..];
+        if after.starts_with("::") && text.contains(['<', '?', '>']) {
+            return Err(unknown());
+        }
+        if after.starts_with('?') {
+            text = match text.strip_suffix('?') {
+                Some(short) => short.to_owned(),
+                None if is_function => format!("({text})"),
+                None => text,
+            };
+        }
+        out.push((TextRange::of(named), text));
+    }
+    Ok(out)
+}
+
+/// `Int` and `String` of the call `name<Int, String>()`.
+fn written_types(name: SyntaxNode<'_>) -> Vec<SyntaxNode<'_>> {
+    let suffix = name
+        .parent()
+        .filter(|parent| parent.kind() == "navigation_suffix");
+    let callee = suffix.and_then(|suffix| suffix.parent()).unwrap_or(name);
+    callee
+        .parent()
+        .and_then(|call| syntax::named_children(call).last())
+        .into_iter()
+        .flat_map(syntax::named_children)
+        .filter(|part| part.kind() == "type_arguments")
+        .flat_map(syntax::named_children)
+        .filter_map(|projection| syntax::named_children(projection).last())
+        .collect()
+}
+
+/// The types that the call of a function gives to its type parameters and to those of its class.
+fn types_at(
+    context: &Context<'_>,
+    declaration: SyntaxNode<'_>,
+    there: &Context<'_>,
+    name: SyntaxNode<'_>,
+) -> Substitution {
+    let mut out = Substitution::default();
+    let map = hir::file_item_source_map(context.db, context.source);
+    let Some(item) = map.item_at(TextRange::of(declaration)) else {
+        return out;
+    };
+    let tree = hir::file_item_tree(context.db, context.source);
+    let function = ItemLocation::in_file(context.source, item);
+    let types = Types::new(there.db, there.source);
+    let suffix = name
+        .parent()
+        .filter(|parent| parent.kind() == "navigation_suffix");
+    let chain = suffix.and_then(|suffix| suffix.parent());
+    let object = chain.and_then(|chain| syntax::named_children(chain).next());
+    let receivers: Vec<Ty> = match object {
+        Some(object) => there.type_of(object).into_iter().collect(),
+        None => there.scope_at(name).unwrap_or_default().receivers,
+    };
+    if let Some(class) = tree.item(item).parent {
+        let class = ItemLocation::in_file(context.source, class);
+        let found = receivers
+            .iter()
+            .filter_map(|receiver| receiver.class())
+            .flat_map(|receiver| types.all_supertypes(receiver))
+            .find(|supertype| supertype.class == class);
+        if let Some(found) = found {
+            out = hir::class_substitution(&found);
+        }
+    }
+    let count = tree.item(item).type_parameters.len();
+    if count == 0 {
+        return out;
+    }
+    let own: Vec<hir::TypeParameterId> = (0..count as u32)
+        .map(|index| hir::TypeParameterId {
+            owner: function,
+            index,
+        })
+        .collect();
+    let callee = chain.unwrap_or(name);
+    let call_suffix = callee
+        .parent()
+        .and_then(|call| syntax::named_children(call).last())
+        .filter(|suffix| suffix.kind() == "call_suffix");
+    let Some(signature) = types.signature(hir::Callable::Function(function)) else {
+        return out;
+    };
+    if let (Some(expected), Some(given)) = (&signature.receiver, receivers.first()) {
+        types.unify(expected, given, &own, &mut out);
+    }
+    let arguments = call_suffix
+        .into_iter()
+        .flat_map(syntax::named_children)
+        .filter(|part| part.kind() == "value_arguments")
+        .flat_map(syntax::named_children)
+        .filter(|part| part.kind() == "value_argument");
+    for (position, argument) in arguments.enumerate() {
+        let mut children = syntax::named_children(argument);
+        let first = children.next();
+        let (parameter, value) = match syntax::has_token(argument, "=") {
+            true => {
+                let name = first.map(|name| there.text(name));
+                let mut all = signature.parameters.iter();
+                (
+                    all.find(|parameter| Some(parameter.name.as_str()) == name),
+                    children.last(),
+                )
+            }
+            false => (signature.parameters.get(position), first),
+        };
+        if let (Some(parameter), Some(ty)) =
+            (parameter, value.and_then(|value| there.type_of(value)))
+        {
+            types.unify(&parameter.ty, &ty, &own, &mut out);
+        }
+    }
+    out
 }
 
 /// A lambda put where the function uses it: the code of the lambda, where the function calls it.
