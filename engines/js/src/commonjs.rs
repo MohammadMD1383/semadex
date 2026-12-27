@@ -4,6 +4,7 @@
 //! same declaration are added.
 
 use crate::{Answer, Engine, text};
+use crate::refactor::{File, node_at, with_file};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{AssignmentTargetPropertyIdentifier, BindingProperty};
 use oxc_ast_visit::{Visit, walk};
@@ -11,6 +12,7 @@ use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 use serde_json::{Value, json};
 use std::path::Path;
+use tsrs_ast::Kind;
 
 pub fn is_js(uri: &str) -> bool {
     matches!(Path::new(uri).extension().and_then(|e| e.to_str()), Some("js" | "cjs" | "mjs" | "jsx"))
@@ -132,7 +134,7 @@ fn shorthand_bindings(uri: &str, source: &str) -> Vec<usize> {
 }
 
 pub fn add_edit(edit: &mut Value, uri: &str, change: Value) {
-    if let Some(docs) = edit["documentChanges"].as_array_mut() {
+    if let Some(docs) = edit.get_mut("documentChanges").and_then(Value::as_array_mut) {
         match docs.iter_mut().find(|d| d["textDocument"]["uri"] == uri) {
             Some(d) => d["edits"].as_array_mut().expect("an edit list").push(change),
             None => docs.push(json!({"textDocument": {"uri": uri, "version": null}, "edits": [change]})),
@@ -157,11 +159,59 @@ pub fn rename(e: &Engine, p: &Value) -> Answer {
     Ok(edit)
 }
 
+/// `export { name } from "./a"` goes on offering `name`, so what asks that module for it keeps the
+/// name: `ns.name`, `const { name } = await import(..)`. TypeScript only keeps it in imports.
+fn keep_offered(e: &Engine, p: &Value, edit: &mut Value) -> Result<(), Value> {
+    let new = p["newName"].as_str().unwrap_or("");
+    let stays = format!("{new} as ");
+    let all = lists(edit);
+    if new.is_empty() || !all.iter().any(|(_, edits)| edits.iter().any(|t| t["newText"].as_str().is_some_and(|t| t.starts_with(&stays)))) {
+        return Ok(());
+    }
+    for (uri, edits) in all {
+        // Which exports give a name on, by the file and the place of the specifier.
+        let kept = with_file(e, &uri, |f| {
+            let asks = |f: &mut File, t: &Value| -> bool {
+                let range = text::offset(f.text, &t["range"]["start"])..text::offset(f.text, &t["range"]["end"]);
+                let Some(n) = node_at(f, &range) else { return false };
+                let Some(p) = n.parent() else { return false };
+                let symbol = match p.kind() {
+                    Kind::PropertyAccessExpression | Kind::QualifiedName | Kind::ElementAccessExpression => f.checker.get_symbol_at_location_exported(n),
+                    Kind::BindingElement => {
+                        let Some(pattern) = p.parent() else { return false };
+                        let t = f.checker.get_type_at_location(pattern);
+                        f.checker.get_property_of_type_exported(t, n.text())
+                    }
+                    _ => return false,
+                };
+                symbol.is_some_and(|s| s.declarations().iter().any(|d| d.kind() == Kind::ExportSpecifier))
+            };
+            edits.iter().map(|t| asks(f, t)).collect::<Vec<bool>>()
+        });
+        let Ok(kept) = kept else { continue };
+        let left: Vec<Value> = edits.into_iter().zip(kept).filter(|(_, k)| !k).map(|(t, _)| t).collect();
+        if let Some(docs) = edit.get_mut("documentChanges").and_then(Value::as_array_mut) {
+            docs.iter_mut().filter(|d| d["textDocument"]["uri"] == uri.as_str()).for_each(|d| d["edits"] = json!(left));
+        } else {
+            edit["changes"][&uri] = json!(left);
+        }
+    }
+    Ok(())
+}
+
+/// The edits of each file.
+fn lists(edit: &Value) -> Vec<(String, Vec<Value>)> {
+    let changes = edit["changes"].as_object().into_iter().flatten().map(|(uri, t)| (uri.clone(), t));
+    let docs = edit["documentChanges"].as_array().into_iter().flatten().map(|d| (d["textDocument"]["uri"].as_str().unwrap_or("").to_owned(), &d["edits"]));
+    changes.chain(docs).map(|(uri, t)| (uri, t.as_array().cloned().unwrap_or_default())).collect()
+}
+
 fn renamed(e: &Engine, p: &Value) -> Answer {
     let mut edit = e.ask("textDocument/rename", p.clone())?;
     if edit.is_null() {
         return Ok(edit);
     }
+    keep_offered(e, p, &mut edit)?;
     let mut more = crate::through::missing(e, p, &edited(&edit))?;
     let (word, declared) = declared_in_js(e, p)?.unwrap_or_default();
     // Only `exports.name = ...`. For `module.exports = { name }` tsrs keeps the exported name.

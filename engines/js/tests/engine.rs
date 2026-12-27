@@ -772,6 +772,27 @@ fn what_is_extracted_shares_nothing_that_changes() {
     assert!(r.as_ref().is_err_and(|e| e.contains("each time")), "{r:?}");
 }
 
+/// Issue 291.
+#[test]
+fn a_rename_leaves_what_a_re_export_goes_on_offering() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "module": "esnext", "target": "esnext", "moduleResolution": "bundler", "types": []}}"#),
+        ("a.ts", "export function one() { return 1 }\n"),
+        ("i.ts", "export { one } from \"./a\";\n"),
+        ("s.ts", "export * from \"./a\";\n"),
+        ("use.ts", "import { one } from \"./i\";\nimport * as ns from \"./i\";\nimport * as a from \"./a\";\nimport * as s from \"./s\";\none(); ns.one(); a.one(); s.one(); type T = typeof ns.one;\nexport async function f() {\n  const { one } = await import(\"./i\");\n  import(\"./i\").then((m) => m.one());\n  import(\"./i\").then(({ one }) => one());\n  const { one: o } = a;\n  return [one, o];\n}\nexport type U = T;\n"),
+    ]);
+    e.open("use.ts");
+    let r = e.at("textDocument/rename", "a.ts", "one", json!({"newName": "ONE"}));
+    let text = |f: &str| {
+        applied(&std::fs::read_to_string(e.root.join(f)).unwrap(), &r["changes"][e.uri(f)])
+    };
+    assert_eq!(text("i.ts"), "export { ONE as one } from \"./a\";\n");
+    let used = text("use.ts");
+    assert!(used.contains("one(); ns.one(); a.ONE(); s.ONE(); type T = typeof ns.one;"), "{used}");
+    assert!(used.contains("const { one } = await") && used.contains("m.one()") && used.contains("({ one }) => one()") && used.contains("const { ONE: o } = a;"), "{used}");
+}
+
 /// A lone `\r` is no end of a line for the core, so it must be none for the engine.
 #[test]
 fn a_lone_carriage_return_moves_nothing() {
