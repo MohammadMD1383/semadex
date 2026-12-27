@@ -258,6 +258,76 @@ pub fn new_circle(e: &Engine, edit: &Value) -> Option<String> {
     None
 }
 
+/// Of files that load each other, the one asked for first finds the others ready. Two files, where
+/// the first would now ask for another of them first than before, or for one it did not need.
+pub fn other_order(e: &Engine, changed: &[(PathBuf, String)]) -> Option<(PathBuf, PathBuf)> {
+    let texts: HashMap<&Path, &str> = changed.iter().map(|(p, t)| (p.as_path(), t.as_str())).collect();
+    let mut known: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut loads = |file: &Path, new: bool| -> Vec<PathBuf> {
+        let of = |t: &str| {
+            let all = parse::parse(file, t).imports;
+            let first = all.iter().filter(|i| i.when == When::First && i.from.starts_with('.'));
+            first.filter_map(|i| {
+                let to = super::moving::normal(&file.parent()?.join(&i.from));
+                let made = [to.clone(), PathBuf::from(format!("{}.js", to.display()))].into_iter().find(|p| texts.contains_key(p.as_path()));
+                made.filter(|_| new).or_else(|| graph::resolve(e.root(), file.parent()?, &i.from))
+            }).collect::<Vec<_>>()
+        };
+        match texts.get(file).filter(|_| new) {
+            Some(t) => of(t),
+            None => known.entry(file.to_owned()).or_insert_with(|| e.text(&text::uri(file)).map_or(Vec::new(), |t| of(&t))).clone(),
+        }
+    };
+    let mut visit = |from: &Path, new: bool| {
+        let mut order: Vec<PathBuf> = Vec::new();
+        let mut edges: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+        let mut open = vec![from.to_owned()];
+        while let Some(f) = open.pop() {
+            if edges.contains_key(&f) {
+                continue;
+            }
+            let next = loads(&f, new);
+            open.extend(next.iter().rev().cloned());
+            edges.insert(f.clone(), next);
+            order.push(f);
+        }
+        (order, edges)
+    };
+    for (from, _) in changed {
+        let (before, _) = visit(from, false);
+        let (after, edges) = visit(from, true);
+        if before == after {
+            continue;
+        }
+        let reached = |a: &PathBuf| {
+            let mut seen: HashSet<&PathBuf> = HashSet::new();
+            let mut open: Vec<&PathBuf> = edges.get(a).into_iter().flatten().collect();
+            while let Some(f) = open.pop() {
+                if seen.insert(f) {
+                    open.extend(edges.get(f).into_iter().flatten());
+                }
+            }
+            seen
+        };
+        let mut done: HashSet<PathBuf> = HashSet::new();
+        for first in &after {
+            if done.contains(first) {
+                continue;
+            }
+            let ahead = reached(first);
+            if !ahead.contains(first) {
+                continue;
+            }
+            let circle: HashSet<&PathBuf> = ahead.into_iter().filter(|m| reached(m).contains(first)).collect();
+            if !circle.contains(from) && before.iter().find(|b| circle.contains(b)) != Some(first) {
+                return Some((from.clone(), first.clone()));
+            }
+            done.extend(circle.into_iter().cloned());
+        }
+    }
+    None
+}
+
 pub fn applied(source: &str, edits: &[Value]) -> String {
     let index = text::Index::new(source);
     let mut all: Vec<_> = edits.iter().map(|t| (index.offset(&t["range"]["start"]), index.offset(&t["range"]["end"]), t["newText"].as_str().unwrap_or(""))).collect();

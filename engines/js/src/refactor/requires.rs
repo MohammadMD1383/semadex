@@ -937,6 +937,10 @@ fn receive(m: &Module, moved: &[String], this: bool, old: &Path, parts: &Parts) 
     let mut lines: Vec<&str> = Vec::new();
     let scoping = m.semantic.scoping();
     let bound = |n: &str| scoping.symbol_ids().find(|s| scoping.symbol_name(*s) == n && scoping.symbol_scope_id(*s) == scoping.root_scope_id());
+    let given = |n: &String| m.top.iter().flat_map(|t| &t.exports).filter(|x| x.name == *n).all(|x| x.of.is_some() && x.of == bound(n));
+    if let Some(n) = parts.home.iter().find(|n| bound(n).is_none() || !given(n)) {
+        return Err(format!("it uses `{n}`, which is no variable of that file, only something that it exports"));
+    }
     if let Some(n) = parts.home.iter().find(|n| bound(n).is_some_and(|s| m.changes_later(s))) {
         return Err(format!("it uses the first value of `{n}`, which changes in that file"));
     }
@@ -1182,18 +1186,13 @@ pub fn resolve(e: &Engine, action: &Value, old: &Path, new: &Path) -> Answer {
         changed.push((target, json!([{"range": text::range(&now, 0, now.len()), "newText": code}])));
     }
     changed.push((uri.to_owned(), edits_json(&source, parts.old)));
-    // Of files that load each other, the one asked for first finds the others ready.
-    for (uri, edits) in &changed {
-        let (Some(from), Some(t)) = (text::path_of(uri), e.text(uri)) else { continue };
-        let had = loads(e, &from, &t);
-        let after = super::loading::applied(&t, edits.as_array().map_or(&[], Vec::as_slice));
-        for to in loads(e, &from, &after).into_iter().filter(|to| !had.contains(to)) {
-            let on_circle = std::slice::from_ref(&to);
-            if loaded_by(e, &to, on_circle).is_some() && loaded_by(e, &from, on_circle).is_none() {
-                let show = |p: &Path| p.strip_prefix(e.root()).unwrap_or(p).display().to_string();
-                return Err(failure(format!("`{}` would have to load `{}`, which is one of some files that load each other, and they would load in another order", show(&from), show(&to))));
-            }
-        }
+    let after: Vec<(PathBuf, String)> = changed.iter().filter_map(|(uri, edits)| {
+        let now = e.text(uri).unwrap_or_default();
+        Some((text::path_of(uri)?, super::loading::applied(&now, edits.as_array().map_or(&[], Vec::as_slice))))
+    }).collect();
+    if let Some((from, to)) = super::loading::other_order(e, &after) {
+        let show = |p: &Path| p.strip_prefix(e.root()).unwrap_or(p).display().to_string();
+        return Err(failure(format!("`{}` would load `{}` earlier than before, which is one of some files that load each other", show(&from), show(&to))));
     }
     out.extend(changed.into_iter().map(|(uri, edits)| json!({"textDocument": {"uri": uri, "version": null}, "edits": edits})));
     let mut action = action.clone();
