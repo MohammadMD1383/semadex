@@ -159,6 +159,11 @@ fn at(v: &Value, parts: &Parts, deep: usize, many: usize) -> String {
         let by = if slice && kind.starts_with('&') { "&" } else { "" };
         return format!("{by}{open}{}{}{close}", items.join(", "), more(items.len()));
     }
+    // `Box<[u8]>` has the entries as its own parts.
+    if name == "Box" && kind.contains("Box<[") && all.iter().all(|p| p["name"].as_str().is_some_and(|n| n.trim_matches(['[', ']']).parse::<u32>().is_ok())) {
+        let items: Vec<String> = all.iter().take(many).map(|p| at(p, parts, deep - 1, many)).collect();
+        return format!("Box([{}{}])", items.join(", "), if all.len() > many { ", …" } else { "" });
+    }
     let field = |n: &str| all.iter().find(|p| p["name"] == json!(n));
     // Wrappers whose own fields say nothing.
     let inner = match name {
@@ -168,13 +173,15 @@ fn at(v: &Value, parts: &Parts, deep: usize, many: usize) -> String {
         "NonNull" | "Unique" => field("pointer"),
         "PathBuf" | "Path" | "OsString" | "OsStr" => field("inner"),
         n if n.starts_with("Atomic") => field("v").or(field("inner")),
+        // Between an atomic and its number.
+        n if n.strip_prefix("Align").is_some_and(|n| n.parse::<u8>().is_ok()) && all.len() == 1 => all.first(),
         _ => None,
     };
     if let Some(i) = inner {
         let value = at(i, parts, deep, many);
         return if matches!(
             name,
-            "Atomic" | "UnsafeCell" | "MaybeDangling" | "NonNull" | "Unique" | "PathBuf" | "Path" | "OsString" | "OsStr"
+            "Atomic" | "Align1" | "Align2" | "Align4" | "Align8" | "Align16" | "UnsafeCell" | "MaybeDangling" | "NonNull" | "Unique" | "PathBuf" | "Path" | "OsString" | "OsStr"
         ) {
             value
         } else {
@@ -299,7 +306,8 @@ fn walk(start: Value, steps: &[Step], parts: &Parts) -> Option<Value> {
                 let of_string = text.starts_with('"').then(|| serde_json::from_str::<String>(text).map(|s| s.len()).ok()).flatten();
                 let of_list = text.split_once("size=").and_then(|(_, n)| n.split([')', ',', ' ']).next()?.parse().ok());
                 let of_array = || kind.starts_with('[').then(|| kind.rsplit_once("; ")?.1.trim_end_matches(']').parse().ok()).flatten();
-                if let Some(n) = of_string.or(of_list).or_else(of_array) {
+                let of_box = || kind.starts_with("alloc::boxed::Box<[").then(|| parts(reference, 100_000).len());
+                if let Some(n) = of_string.or(of_list).or_else(of_array).or_else(of_box) {
                     let value = if *what == "len" { n.to_string() } else { (n == 0).to_string() };
                     break json!({"value": value, "type": if *what == "len" { "usize" } else { "bool" }, "variablesReference": 0});
                 }
@@ -312,7 +320,7 @@ fn walk(start: Value, steps: &[Step], parts: &Parts) -> Option<Value> {
                 let n = p["name"].as_str().unwrap_or("");
                 match s {
                     Step::Field(f) => n == *f || n.strip_prefix("__") == Some(f),
-                    Step::Index(i) => (kind.starts_with('[') || text.contains("size=")) && n.trim_matches(['[', ']']).parse() == Ok(*i),
+                    Step::Index(i) => (kind.starts_with('[') || kind.contains("Box<[") || text.contains("size=")) && n.trim_matches(['[', ']']).parse() == Ok(*i),
                     Step::Ask(_) => false,
                 }
             };

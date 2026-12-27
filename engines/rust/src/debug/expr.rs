@@ -1177,7 +1177,7 @@ impl Run<'_> {
         }
         // Same names everywhere, and nothing to run for them.
         let passes = matches!(name.as_str(), "clone" | "borrow" | "as_ref" | "to_owned" | "borrow_mut" | "as_mut") && m.args.is_empty();
-        if !own {
+        let given = || -> Result<Vec<Val>, String> {
             let mut args = Vec::new();
             for a in &m.args {
                 args.push(match a {
@@ -1187,6 +1187,10 @@ impl Run<'_> {
                     a => self.eval(a)?,
                 });
             }
+            Ok(args)
+        };
+        if !own {
+            let args = given()?;
             // `parse::<u8>()`.
             let turbofish = m.turbofish.as_ref().and_then(|t| t.args.first()).map(|a| self.source(a));
             if name == "parse"
@@ -1218,10 +1222,21 @@ impl Run<'_> {
         }
         let way = self.written(&v)?;
         let turbofish = m.turbofish.as_ref().map(|t| self.source(t)).unwrap_or_default();
-        match self.ask(&format!("{way}.{name}{turbofish}({})", self.arguments(&m.args)?)) {
-            Err(_) if passes => Ok(v),
-            r => r,
+        let r = self.arguments(&m.args).and_then(|args| self.ask(&format!("{way}.{name}{turbofish}({args})")));
+        if r.is_err() && passes {
+            return Ok(v);
         }
+        // Something around one value, such as `CachePadded`, which the program reaches through by `Deref`.
+        if r.is_err()
+            && own
+            && let K::Made(_, _, mut fields) = self.open(v)?.k
+            && fields.len() == 1
+            && let Ok(inner) = self.open(fields.remove(0).1)
+            && let Ok(Some(v)) = given().and_then(|args| self.library(inner, &name, args))
+        {
+            return Ok(v);
+        }
+        r
     }
 
     fn sorted(&self, mut l: Vec<(Val, Val)>) -> Result<Vec<Val>, String> {
@@ -1259,7 +1274,9 @@ impl Run<'_> {
                     | "write"
                     | "by_ref"
             );
-        if same_everywhere {
+        // Atomics and cells are shown as what is in them.
+        let holds = args.is_empty() && matches!(name, "get" | "into_inner") || name == "load";
+        if same_everywhere || holds && matches!(v.k, K::Int(..) | K::Bool(_) | K::Float(_) | K::Char(_)) {
             return Ok(Some(v));
         }
         match &v.k {
