@@ -3,9 +3,12 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"go/build"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -138,6 +141,7 @@ func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot
 		types[uri] = onlySyntax(types[uri])
 	}
 	badImport(mps[0], types)
+	oneFolder(ctx, snapshot, types)
 	if cache.SemadexCFailed(mps[0]) {
 		types[uri] = withoutC(types[uri])
 	}
@@ -311,10 +315,16 @@ func (s *server) reportLoadError(ctx context.Context, snapshot *cache.Snapshot) 
 	s.loadError = msg
 }
 
-// usualViews returns the views without those for other systems and build tags, which a question
-// about a file can have brought.
+// usualViews returns the views without those that a question about a file can have brought: for other
+// systems and build tags, and for modules in folders that Go ignores, such as _examples.
 func (s *server) usualViews() []*cache.View {
-	views := s.session.Views()
+	all := s.session.Views()
+	views := slices.DeleteFunc(slices.Clone(all), func(v *cache.View) bool {
+		return slices.ContainsFunc(all, func(o *cache.View) bool {
+			rel, err := filepath.Rel(o.Root().Path(), filepath.Join(v.Root().Path(), "go.mod"))
+			return err == nil && filepath.IsLocal(rel) && ignoredByGo(rel)
+		})
+	})
 	if usual := slices.DeleteFunc(slices.Clone(views), func(v *cache.View) bool { return len(v.EnvOverlay()) > 0 }); len(usual) > 0 {
 		return usual
 	}
@@ -650,6 +660,7 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 				}
 			}
 			badImport(mp, types)
+			oneFolder(ctx, snapshot, types)
 			files := mp.CompiledGoFiles
 			for _, uri := range files {
 				types[uri] = missingFolder(ctx, snapshot, withoutGuesses(snapshot, mp, types[uri]))
@@ -764,6 +775,82 @@ func badImport(mp *metadata.Package, types diagMap) {
 				d.Source == cache.ListError && strings.Contains(d.Message, "invalid import path")
 		})
 	}
+}
+
+// oneFolder leaves the error of a folder with two packages where the package clause has to change. The
+// go command says it of every file there, and the type checker of those that differ from the first.
+func oneFolder(ctx context.Context, snapshot *cache.Snapshot, types diagMap) {
+	odd := func(d *cache.Diagnostic) bool {
+		return d.Source == cache.ListError && strings.HasPrefix(d.Message, "found packages ") || d.Code == "MismatchedPkgName"
+	}
+	usual := make(map[string]string) // by folder
+	for uri, ds := range types {
+		if !slices.ContainsFunc(ds, odd) {
+			continue
+		}
+		dir := filepath.Dir(uri.Path())
+		if _, ok := usual[dir]; !ok {
+			usual[dir] = usualPackage(ctx, snapshot, dir)
+		}
+		name, rng := packageClause(ctx, snapshot, uri)
+		if usual[dir] == "" || name == "" {
+			continue
+		}
+		types[uri] = slices.DeleteFunc(slices.Clone(ds), odd)
+		if name != usual[dir] {
+			types[uri] = append(types[uri], &cache.Diagnostic{
+				URI: uri, Range: rng, Severity: protocol.SeverityError, Source: cache.TypeError, Code: "MismatchedPkgName",
+				Message: fmt.Sprintf("package %s; expected package %s", name, usual[dir]),
+			})
+		}
+	}
+}
+
+// usualPackage returns the name of the package that most files of a folder are in.
+func usualPackage(ctx context.Context, snapshot *cache.Snapshot, dir string) string {
+	files := make(map[string]int)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	for _, e := range entries {
+		if ok, err := build.Default.MatchFile(dir, e.Name()); err == nil && ok && strings.HasSuffix(e.Name(), ".go") {
+			if name, _ := packageClause(ctx, snapshot, protocol.URIFromPath(filepath.Join(dir, e.Name()))); name != "" {
+				files[name]++
+			}
+		}
+	}
+	names := slices.Sorted(maps.Keys(files))
+	if len(names) == 0 {
+		return ""
+	}
+	return slices.MaxFunc(names, func(a, b string) int {
+		if files[a] == files[b] && b == filepath.Base(dir) {
+			return -1
+		}
+		return cmp.Compare(files[a], files[b])
+	})
+}
+
+// packageClause returns the package that a file is part of, also if it has tests from outside.
+func packageClause(ctx context.Context, snapshot *cache.Snapshot, uri protocol.DocumentURI) (string, protocol.Range) {
+	fh, err := snapshot.ReadFile(ctx, uri)
+	if err != nil {
+		return "", protocol.Range{}
+	}
+	pgf, err := snapshot.ParseGo(ctx, fh, parsego.Header)
+	if err != nil || pgf.File.Name == nil {
+		return "", protocol.Range{}
+	}
+	rng, err := pgf.NodeRange(pgf.File.Name)
+	if err != nil {
+		return "", protocol.Range{}
+	}
+	name := pgf.File.Name.Name
+	if strings.HasSuffix(uri.Path(), "_test.go") {
+		name = strings.TrimSuffix(name, "_test")
+	}
+	return name, rng
 }
 
 // missingFolder explains an import that fails because go.mod replaces its module with a folder that

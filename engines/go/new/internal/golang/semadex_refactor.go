@@ -1094,6 +1094,7 @@ func (c *changeSet) extractExpression(f *changeFile, cur inspector.Cursor, e ast
 	info := f.pkg.TypesInfo()
 	inside := func(o types.Object) bool { return e.Pos() <= o.Pos() && o.Pos() < e.End() }
 	var params []*types.Var
+	consts := ""
 	for c := range cur.Preorder((*ast.Ident)(nil), (*ast.UnaryExpr)(nil)) {
 		if u, ok := c.Node().(*ast.UnaryExpr); ok {
 			if id, ok := ast.Unparen(u.X).(*ast.Ident); ok && u.Op == token.AND {
@@ -1105,6 +1106,15 @@ func (c *changeSet) extractExpression(f *changeFile, cur inspector.Cursor, e ast
 		}
 		o := info.Uses[c.Node().(*ast.Ident)]
 		if o == nil || o.Pkg() != f.pkg.Types() || o.Parent() == nil || o.Parent() == f.pkg.Types().Scope() || inside(o) || is[*types.PkgName](o) {
+			continue
+		}
+		if o, ok := o.(*types.TypeName); ok && is[*types.TypeParam](o.Type()) {
+			continue
+		}
+		if text := semadexConst(o); text != "" {
+			if !strings.Contains(consts, text) {
+				consts += text + "\n"
+			}
 			continue
 		}
 		switch o := o.(type) {
@@ -1121,11 +1131,13 @@ func (c *changeSet) extractExpression(f *changeFile, cur inspector.Cursor, e ast
 	}
 	q := f.qualifier(cur.Node().Pos())
 	var list, args []string
+	var given []*ast.Field
 	for i, p := range params {
-		if err := f.writable(p.Type()); err != nil {
+		if err := f.writable(p.Type(), true); err != nil {
 			return nil, err
 		}
 		args = append(args, p.Name())
+		given = append(given, &ast.Field{Type: typeAsCode(p.Type(), q)})
 		t := types.TypeString(p.Type(), q)
 		if i+1 < len(params) && types.Identical(params[i+1].Type(), p.Type()) {
 			list = append(list, p.Name())
@@ -1137,24 +1149,41 @@ func (c *changeSet) extractExpression(f *changeFile, cur inspector.Cursor, e ast
 	if result == types.Typ[types.UntypedNil] {
 		return nil, fmt.Errorf("`nil` has no type")
 	}
-	if err := f.writable(result); err != nil {
+	if err := f.writable(result, true); err != nil {
 		return nil, err
 	}
+	typeParams, typeArgs := "", ""
+	if from, ok := enclosingDecl(cur).(*ast.FuncDecl); ok {
+		var tparams *ast.FieldList
+		back := []*ast.Field{{Type: typeAsCode(result, q)}}
+		tparams, typeArgs = semadexTypeParams(info, q, from, false, given, back, &ast.BlockStmt{List: []ast.Stmt{&ast.ExprStmt{X: e}}})
+		if tparams != nil {
+			var all []string
+			for _, f := range tparams.List {
+				for _, n := range f.Names {
+					all = append(all, n.Name+" "+f.Type.(*ast.Ident).Name)
+				}
+			}
+			typeParams = "[" + strings.Join(all, ", ") + "]"
+		}
+	}
 	_, end := topDecl(cur)
-	f.replace(e.Pos(), e.End(), name+"("+strings.Join(args, ", ")+")")
-	f.replace(end, end, fmt.Sprintf("\n\nfunc %s(%s) %s {\nreturn %s\n}\n", name, strings.Join(list, ", "), types.TypeString(result, q), f.source(e.Pos(), e.End())))
+	f.replace(e.Pos(), e.End(), name+typeArgs+"("+strings.Join(args, ", ")+")")
+	f.replace(end, end, fmt.Sprintf("\n\nfunc %s%s(%s) %s {\n%sreturn %s\n}\n", name, typeParams, strings.Join(list, ", "), types.TypeString(result, q), consts, f.source(e.Pos(), e.End())))
 	return c.changes()
 }
 
 // writable reports an error if a type can't be written at package level in this file: it is local
-// to a function, or another package keeps it to itself.
-func (f *changeFile) writable(t types.Type) error {
+// to a function, or another package keeps it to itself. Only generic code can have type parameters.
+func (f *changeFile) writable(t types.Type, generic bool) error {
 	var err error
 	for o := range typeNames(t) {
 		switch {
 		case o.Parent() == types.Universe || o.Pkg() == nil:
 		case is[*types.TypeParam](o.Type()):
-			err = fmt.Errorf("it needs the type parameter `%s`", o.Name())
+			if !generic {
+				err = fmt.Errorf("it needs the type parameter `%s`", o.Name())
+			}
 		case o.Pkg() == f.pkg.Types() && o.Parent() != f.pkg.Types().Scope():
 			err = fmt.Errorf("it needs the type `%s`, which is local", o.Name())
 		case o.Pkg() != f.pkg.Types() && !o.Exported():
@@ -1216,7 +1245,7 @@ func (c *changeSet) extractType(f *changeFile, cur inspector.Cursor, e ast.Expr,
 	if t == nil {
 		return nil, fmt.Errorf("the type of this is not known")
 	}
-	if err := f.writable(t); err != nil {
+	if err := f.writable(t, false); err != nil {
 		return nil, err
 	}
 	// []struct{...} and []Name are different types, struct{...} and Name convert by themselves.
