@@ -49,6 +49,10 @@ pub struct EngineSpec {
     /// Files that mark a project root, for example `pom.xml`.
     #[serde(default)]
     pub roots: Vec<String>,
+    /// What says that a project has those in folders below as its parts, such as `go.work`, or `Cargo.toml: [workspace]`
+    /// for a file with that text. Tasks asked for in a part are those of the whole; elsewhere those of the folder.
+    #[serde(default)]
+    pub whole: Vec<String>,
     /// One engine for all roots of a project, which use each other: it starts in the folder with all of them.
     #[serde(default)]
     pub together: bool,
@@ -343,6 +347,14 @@ impl TaskSpec {
 }
 
 impl EngineSpec {
+    /// Whether the project in a folder has parts below.
+    pub fn is_whole(&self, dir: &Path) -> bool {
+        self.whole.iter().any(|w| match w.split_once(": ") {
+            Some((file, text)) => std::fs::read_to_string(dir.join(file)).is_ok_and(|t| t.contains(text)),
+            None => dir.join(w).exists(),
+        })
+    }
+
     pub fn language_of(&self, path: &Path) -> Option<&str> {
         // A whole name, such as `Cargo.toml`, goes before an extension.
         let part = |p: Option<&std::ffi::OsStr>| self.languages.get(p?.to_str()?).map(String::as_str);

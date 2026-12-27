@@ -20,6 +20,7 @@ languages = { py = "python", pyi = "python", ipynb = "jupyter" }
 checks = ["toml"]
 together = true
 roots = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "uv.lock", "ty.toml", "manage.py", "tox.ini", "pytest.ini"]
+whole = ["pyproject.toml: [tool.uv.workspace]"]
 watch = ["ruff.toml", ".ruff.toml", "pyvenv.cfg", ".gitignore"]
 exclude = ['/\.venv/', '/site-packages/', '/__pycache__/', '/\.tox/', '/\.nox/', '/\.eggs/']
 check = "certain"

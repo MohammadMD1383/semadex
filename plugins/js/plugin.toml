@@ -19,6 +19,7 @@ id = "js"
 command = ["{plugin}/bin/js-engine"]
 languages = { ts = "typescript", mts = "typescript", cts = "typescript", tsx = "typescriptreact", js = "javascript", mjs = "javascript", cjs = "javascript", jsx = "javascriptreact", "package.json" = "json" }
 roots = ["package.json", "tsconfig.json", "jsconfig.json", "deno.json", "deno.jsonc"]
+whole = ["pnpm-workspace.yaml", 'package.json: "workspaces"', 'deno.json: "workspace"']
 # tsconfig files can have any name and extend each other; JSON can be imported too.
 watch = ["*.json", "*.jsonc", "deno.lock"]
 check = "complete"
