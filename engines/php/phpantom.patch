@@ -354,6 +354,126 @@ index 9d2bd61..e691f6a 100644
          // ── Parent-aware filtering ──────────────────────────────────
          // Find the minimum visibility required by the parent hierarchy.
          let min_level = member_kind
+diff --git a/src/code_actions/convert_to_instance_variable.rs b/src/code_actions/convert_to_instance_variable.rs
+index b9ceb8c..afa8d39 100644
+--- a/src/code_actions/convert_to_instance_variable.rs
++++ b/src/code_actions/convert_to_instance_variable.rs
+@@ -28,6 +28,7 @@ use mago_syntax::cst::class_like::member::ClassLikeMember;
+ use mago_syntax::cst::class_like::method::MethodBody;
+ use mago_syntax::cst::class_like::property::Property;
+ use mago_syntax::cst::sequence::Sequence;
++use mago_syntax::cst::Node;
+ use tower_lsp_server::gen_lsp_types::*;
+ 
+ use crate::Backend;
+@@ -37,6 +38,8 @@ use crate::code_actions::cursor_context::{
+     CursorContext, FunctionKinds, MemberContext, find_cursor_context, find_enclosing_function,
+     plain_assignment_at,
+ };
++use crate::code_actions::extract_variable::path_to;
++use crate::code_actions::inline_variable::{interpolation_context, names_a_member, parent_of};
+ use crate::code_actions::{CodeActionData, detect_indent_from_members, make_code_action_data};
+ use crate::parser::with_parsed_program;
+ use crate::scope_collector::{
+@@ -64,8 +67,8 @@ struct Conversion {
+ 
+ /// One change inside the method body.
+ enum Rewrite {
+-    /// Replace the `$var` at this offset with the property access.
+-    Replace(u32),
++    /// Replace the `$var` at this offset with the property access, written between the two texts.
++    Replace(u32, &'static str, &'static str),
+     /// Delete the bytes in `[start, end)`.
+     Delete(u32, u32),
+ }
+@@ -228,6 +231,16 @@ fn plan_conversion(content: &str, cursor_offset: u32) -> Option<Conversion> {
+                 content,
+                 &mut rewrites,
+             )?;
++            for rewrite in &mut rewrites {
++                if let Rewrite::Replace(offset, before, after) = rewrite {
++                    // `"${x}"`
++                    if !content[*offset as usize..].starts_with(&var_name) {
++                        return None;
++                    }
++                    let path = path_to(program, (*offset, *offset + var_name.len() as u32));
++                    (*before, *after) = around_access(content, *offset as usize, is_static, &path)?;
++                }
++            }
+ 
+             let indent = detect_indent_from_members(all_members, content);
+             let insert_offset = find_property_insertion_point(all_members, content);
+@@ -249,6 +262,46 @@ fn plan_conversion(content: &str, cursor_offset: u32) -> Option<Conversion> {
+     )
+ }
+ 
++/// What a property access needs around it to mean in this place what the variable at the end of
++/// `path` did, or `None` if it can't be written there.
++fn around_access(
++    content: &str,
++    offset: usize,
++    is_static: bool,
++    path: &[Node<'_, '_>],
++) -> Option<(&'static str, &'static str)> {
++    let parent = parent_of(path);
++    // `$f()` calls what is in the variable, `$this->f()` a method.
++    let is_called = matches!(parent, Some(Node::FunctionCall(call)) if call.function.span().start.offset as usize == offset);
++    match interpolation_context(path) {
++        // `"self::$x"` is text and the variable `$x`.
++        Some(_) if is_static || is_called => return None,
++        Some(true) => return Some(("", "")),
++        // `"$x[a]"` has rules of its own.
++        Some(false) => {
++            let is_bare = matches!(
++                parent,
++                Some(
++                    Node::StringPart(_)
++                        | Node::CompositeString(_)
++                        | Node::InterpolatedString(_)
++                        | Node::DocumentString(_)
++                        | Node::ShellExecuteString(_)
++                )
++            );
++            return is_bare.then_some(("{", "}"));
++        }
++        None => {}
++    }
++    if is_called {
++        return Some(("(", ")"));
++    }
++    if names_a_member(content, offset) {
++        return Some(("{", "}"));
++    }
++    Some(("", ""))
++}
++
+ /// Collect the rewrites that turn every occurrence of `name` in `frame`
+ /// into a property access, descending into the arrow functions and
+ /// closures that capture it.
+@@ -279,7 +332,7 @@ fn plan_rewrites(
+                 if in_static_closure && !is_static {
+                     return None;
+                 }
+-                out.push(Rewrite::Replace(access.offset));
++                out.push(Rewrite::Replace(access.offset, "", ""));
+             }
+             // A nested closure's or arrow function's own parameter, or
+             // either side of a `use` capture, which the closure handles.
+@@ -450,12 +503,12 @@ impl Backend {
+         };
+         for rewrite in &conversion.rewrites {
+             match *rewrite {
+-                Rewrite::Replace(offset) => {
++                Rewrite::Replace(offset, before, after) => {
+                     if let Some(edit) = crate::code_actions::occurrence_replacement_edit(
+                         content,
+                         offset as usize,
+                         var_name,
+-                        &replacement,
++                        &format!("{before}{replacement}{after}"),
+                     ) {
+                         edits.push(edit);
+                     }
 diff --git a/src/code_actions/create_from_use.rs b/src/code_actions/create_from_use.rs
 new file mode 100644
 index 0000000..1748a57
@@ -1676,7 +1796,7 @@ index 0000000..ccb427e
 +}
 diff --git a/src/code_actions/encapsulate.rs b/src/code_actions/encapsulate.rs
 new file mode 100644
-index 0000000..d6f231b
+index 0000000..2b67559
 --- /dev/null
 +++ b/src/code_actions/encapsulate.rs
 @@ -0,0 +1,440 @@
@@ -1703,7 +1823,7 @@ index 0000000..d6f231b
 +use crate::docblock::{extract_var_type, get_docblock_text_for_node};
 +use crate::inheritance::{supertypes, used_traits_deep};
 +use crate::parser::{extract_hint_type, with_parsed_program};
-+use crate::text_position::{byte_range_to_lsp_range, find_line_end, position_to_byte_offset};
++use crate::text_position::{byte_range_to_lsp_range, position_to_byte_offset};
 +use crate::types::{ClassInfo, ClassLikeKind};
 +
 +pub(super) const ENCAPSULATE: &str = "semadex.encapsulate";
@@ -2036,7 +2156,7 @@ index 0000000..d6f231b
 +        })
 +        .ok_or(STALE)?;
 +        let end = found.constructor_end.or(end).ok_or(STALE)?;
-+        let line_end = find_line_end(content, end);
++        let line_end = crate::text_position::below(content, end);
 +        let mut methods = build_getter(&found.property, &indent);
 +        if !found.property.is_readonly {
 +            methods += &build_setter(&found.property, &indent);
@@ -2456,7 +2576,7 @@ index 7c56ca5..ab71a18 100644
          ReturnStrategy::NullGuardWithValue(void_guards) => {
              // Guards return null (or were void), the function also
 diff --git a/src/code_actions/extract_function/context.rs b/src/code_actions/extract_function/context.rs
-index 04a8a4c..5d5f705 100644
+index 04a8a4c..72bb771 100644
 --- a/src/code_actions/extract_function/context.rs
 +++ b/src/code_actions/extract_function/context.rs
 @@ -87,6 +87,27 @@ impl<'ast, 'arena> Walker<'ast, 'arena, bool> for ScopeBound {
@@ -2557,6 +2677,15 @@ index 04a8a4c..5d5f705 100644
  }
  
  // ─── Context detection ──────────────────────────────────────────────────────
+@@ -364,7 +397,7 @@ pub(crate) fn find_enclosing_context(
+ 
+                 // For function extraction, insert after the enclosing function.
+                 // Find the end of the line containing the closing `}`.
+-                let insert_offset = find_line_end(content, func_end);
++                let insert_offset = crate::text_position::below(content, func_end);
+ 
+                 Some(EnclosingContext {
+                     target: ExtractionTarget::Function,
 diff --git a/src/code_actions/extract_function/facts.rs b/src/code_actions/extract_function/facts.rs
 new file mode 100644
 index 0000000..3f49422
@@ -4307,10 +4436,10 @@ index 07f2aa4..9beb85a 100644
          let public_methods: Vec<&Arc<MethodInfo>> = current_class
 diff --git a/src/code_actions/extract_superclass.rs b/src/code_actions/extract_superclass.rs
 new file mode 100644
-index 0000000..42136a4
+index 0000000..33be8a6
 --- /dev/null
 +++ b/src/code_actions/extract_superclass.rs
-@@ -0,0 +1,711 @@
+@@ -0,0 +1,713 @@
 +//! **Extract superclass** (`semadex.extractSuperclass`): the selected members of a class go to a new
 +//! abstract class that takes the place of its parent. With the cursor on the class's name the new
 +//! class is empty, for `Pull up` to fill.
@@ -4989,6 +5118,8 @@ index 0000000..42136a4
 +fn suggested(class: &str) -> String {
 +    match class.strip_prefix("Abstract") {
 +        Some(rest) if !rest.is_empty() => format!("Base{rest}"),
++        // PHPUnit takes every file that ends with `Test.php` for a test.
++        _ if class.ends_with("Test") => format!("Abstract{class}Case"),
 +        _ => format!("Abstract{class}"),
 +    }
 +}
@@ -5023,7 +5154,7 @@ index 0000000..42136a4
 +    })
 +}
 diff --git a/src/code_actions/extract_variable.rs b/src/code_actions/extract_variable.rs
-index cacba44..a149a2f 100644
+index cacba44..e5612a1 100644
 --- a/src/code_actions/extract_variable.rs
 +++ b/src/code_actions/extract_variable.rs
 @@ -8,7 +8,7 @@
@@ -5275,7 +5406,39 @@ index cacba44..a149a2f 100644
  // ─── Scope map building ─────────────────────────────────────────────────────
  
  /// Build a `ScopeMap` for the file by walking the AST.
-@@ -772,9 +954,11 @@ impl Backend {
+@@ -668,6 +850,7 @@ impl Backend {
+         else {
+             return;
+         };
++        let (start_offset, end_offset) = expression_range(content, start_offset, end_offset);
+ 
+         let selected_text = &content[start_offset..end_offset];
+ 
+@@ -695,6 +878,15 @@ impl Backend {
+             return;
+         }
+ 
++        // `Shop::$made`: what stands there is the name of a class.
++        if content[end_offset..].trim_start().starts_with("::")
++            && trimmed_check
++                .chars()
++                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '\\'))
++        {
++            return;
++        }
++
+         // Skip if the selection is a fragment of a member access chain.
+         // Selecting `getLabel()` from `$order->getLabel()` would produce
+         // broken code — it's not a standalone expression even though the
+@@ -761,6 +953,7 @@ impl Backend {
+ 
+         let (start_offset, end_offset) =
+             crate::code_actions::selected_byte_range(content, data.range)?;
++        let (start_offset, end_offset) = expression_range(content, start_offset, end_offset);
+ 
+         let selected_text = &content[start_offset..end_offset];
+         let trimmed = selected_text.trim();
+@@ -772,9 +965,11 @@ impl Backend {
          let base_name = generate_variable_name(selected_text);
          let scope_map = build_scope_map(content, start_offset as u32);
          let existing_vars = scope_map.variables_in_scope(start_offset as u32);
@@ -5289,7 +5452,7 @@ index cacba44..a149a2f 100644
          let replacement_text = format!("${}", var_name);
  
          let doc_uri: Uri = match data.uri.parse() {
-@@ -819,6 +1003,28 @@ impl Backend {
+@@ -819,6 +1014,28 @@ impl Backend {
                  }
                  kept.push((start, end));
              }
@@ -5318,7 +5481,7 @@ index cacba44..a149a2f 100644
  
              let mut edits = vec![declaration_edit(content, insert_at, &var_name, rhs)];
              edits.extend(crate::code_actions::replace_spans_edits(
-@@ -831,6 +1037,15 @@ impl Backend {
+@@ -831,6 +1048,15 @@ impl Backend {
          } else {
              // ── Single occurrence mode ──────────────────────────────
              let site = extraction_sites(content, &[selection])[0]?;
@@ -5335,9 +5498,18 @@ index cacba44..a149a2f 100644
                  range: crate::text_position::byte_range_to_lsp_range(
                      content,
 diff --git a/src/code_actions/generate_constructor.rs b/src/code_actions/generate_constructor.rs
-index 782d6d3..c414ee6 100644
+index 782d6d3..8e21579 100644
 --- a/src/code_actions/generate_constructor.rs
 +++ b/src/code_actions/generate_constructor.rs
+@@ -28,7 +28,7 @@ use crate::docblock::{extract_var_type, get_docblock_text_for_node};
+ use crate::parser::extract_hint_type;
+ use crate::php_type::{PhpType, TypeKind};
+ use crate::text_position::{
+-    byte_range_to_lsp_range, find_line_end, find_line_start, offset_to_position,
++    below, byte_range_to_lsp_range, offset_to_position, own_lines,
+ };
+ 
+ // ── Data types ──────────────────────────────────────────────────────────────
 @@ -100,7 +100,7 @@ impl Backend {
                      _ => return None,
                  };
@@ -5364,18 +5536,19 @@ index 782d6d3..c414ee6 100644
  
              let edit = TextEdit {
                  range: Range {
-@@ -151,8 +154,8 @@ impl Backend {
+@@ -151,8 +154,10 @@ impl Backend {
          }
  
          // ── Promoted constructor ────────────────────────────────────────
--        {
++        if self.php_version() >= crate::types::PhpVersion::new(8, 0) && props.iter().all(QualifyingProperty::is_promotable)
++            && !(props.iter().any(|p| p.default_value.is_some()) && self.is_built_below(uri, cursor_offset))
+         {
 -            let constructor_text = build_promoted_constructor(&props, &indent);
-+        if self.php_version() >= crate::types::PhpVersion::new(8, 0) && props.iter().all(QualifyingProperty::is_promotable) {
 +            let constructor_text = build_promoted_constructor_below(&inherited, &props, &indent);
  
              // Build the list of edits: one deletion per property
              // declaration, plus one insertion for the constructor.
-@@ -204,6 +207,114 @@ impl Backend {
+@@ -204,6 +209,123 @@ impl Backend {
      }
  }
  
@@ -5420,6 +5593,15 @@ index 782d6d3..c414ee6 100644
 +            let parents: Vec<_> = crate::inheritance::ancestors(user, loader).collect();
 +            let last = parents.last().map_or(user.parent_class, |(_, c)| c.parent_class);
 +            last.is_some() || parents.iter().any(|(_, c)| builds(c))
++        })
++    }
++
++    /// Whether a subclass has a constructor of its own. If that doesn't call the one above, a
++    /// promoted property has no value, not even its default.
++    pub(super) fn is_built_below(&self, uri: &str, offset: u32) -> bool {
++        let ctx = self.file_context_at(uri, offset);
++        crate::class_lookup::find_class_at_offset(&ctx.classes, offset).is_some_and(|class| {
++            self.below(class, uri).iter().any(|c| c.get_method_ci("__construct").is_some())
 +        })
 +    }
 +
@@ -5490,7 +5672,7 @@ index 782d6d3..c414ee6 100644
  // ── Helpers ─────────────────────────────────────────────────────────────────
  
  /// Check whether the class already has a `__construct` method.
-@@ -217,6 +328,20 @@ fn has_constructor<'a>(members: &Sequence<'a, ClassLikeMember<'a>>) -> bool {
+@@ -217,6 +339,20 @@ fn has_constructor<'a>(members: &Sequence<'a, ClassLikeMember<'a>>) -> bool {
      })
  }
  
@@ -5511,7 +5693,23 @@ index 782d6d3..c414ee6 100644
  /// Collect all non-static properties from the class members,
  /// in declaration order.  Readonly properties are included because they
  /// *must* be initialized in the constructor.
-@@ -275,7 +400,7 @@ fn collect_qualifying_properties<'a>(
+@@ -260,10 +396,13 @@ fn collect_qualifying_properties<'a>(
+         // A `/** @var … */` docblock above the declaration goes with it;
+         // left behind it would document whatever member follows.
+         let prop_span = member.span();
+-        let line_start = find_line_start(content, prop_span.start.offset as usize);
++        let (line_start, decl_end) = own_lines(
++            content,
++            prop_span.start.offset as usize,
++            prop_span.end.offset as usize,
++        );
+         let decl_start = super::docblock_edit::docblock_start_above_offset(content, line_start)
+             .unwrap_or(line_start);
+-        let decl_end = find_line_end(content, prop_span.end.offset as usize);
+ 
+         for item in plain.items.iter() {
+             let var_name = bytes_to_str(item.variable().name);
+@@ -275,7 +414,7 @@ fn collect_qualifying_properties<'a>(
                  // Only use docblock type if it's a single, non-compound type.
                  // Skip complex types like `array{key: value}` or `int|string`.
                  if is_simple_php_type(doc_type) {
@@ -5520,7 +5718,7 @@ index 782d6d3..c414ee6 100644
                  } else {
                      None::<PhpType>
                  }
-@@ -292,6 +417,10 @@ fn collect_qualifying_properties<'a>(
+@@ -292,6 +431,10 @@ fn collect_qualifying_properties<'a>(
                  None
              };
  
@@ -5531,7 +5729,16 @@ index 782d6d3..c414ee6 100644
              result.push(QualifyingProperty {
                  name: bare_name.to_string(),
                  type_hint,
-@@ -370,7 +499,13 @@ fn find_insertion_offset<'a>(members: &Sequence<'a, ClassLikeMember<'a>>, conten
+@@ -359,7 +502,7 @@ fn find_insertion_offset<'a>(members: &Sequence<'a, ClassLikeMember<'a>>, conten
+     if let Some(end) = last_property_end {
+         // Insert after the last property.  Find the end of the line
+         // containing the property's semicolon.
+-        find_line_end(content, end as usize)
++        below(content, end as usize)
+     } else {
+         // No properties at all — shouldn't happen because we check for
+         // qualifying properties, but handle gracefully.
+@@ -370,7 +513,13 @@ fn find_insertion_offset<'a>(members: &Sequence<'a, ClassLikeMember<'a>>, conten
  /// Build the traditional constructor source text from the qualifying
  /// properties.  Each property becomes a parameter with matching type
  /// hint and an assignment in the body.
@@ -5545,7 +5752,7 @@ index 782d6d3..c414ee6 100644
      let mut result = String::new();
  
      result.push('\n');
-@@ -385,10 +520,14 @@ fn build_constructor(props: &[QualifyingProperty], indent: &str) -> String {
+@@ -385,10 +534,14 @@ fn build_constructor(props: &[QualifyingProperty], indent: &str) -> String {
          Some(ref hint) => format!("{hint} ${}", prop.name),
          None => format!("${}", prop.name),
      });
@@ -5560,7 +5767,7 @@ index 782d6d3..c414ee6 100644
  
      // Build assignment body — use declaration order for assignments,
      // not the reordered parameter order.
-@@ -433,7 +572,13 @@ fn required_first_params(
+@@ -433,7 +586,13 @@ fn required_first_params(
  /// Build the promoted constructor source text.  Each property becomes a
  /// promoted parameter (`visibility [readonly] type $name [= default]`)
  /// and the property declarations are removed by the caller.
@@ -5574,7 +5781,7 @@ index 782d6d3..c414ee6 100644
      let mut result = String::new();
  
      result.push('\n');
-@@ -442,10 +587,7 @@ fn build_promoted_constructor(props: &[QualifyingProperty], indent: &str) -> Str
+@@ -442,10 +601,7 @@ fn build_promoted_constructor(props: &[QualifyingProperty], indent: &str) -> Str
  
      // Parameters with default values must come after required parameters.
      let params = required_first_params(props, |prop| {
@@ -5586,7 +5793,7 @@ index 782d6d3..c414ee6 100644
          if prop.is_readonly {
              param.push_str("readonly ");
          }
-@@ -457,11 +599,15 @@ fn build_promoted_constructor(props: &[QualifyingProperty], indent: &str) -> Str
+@@ -457,11 +613,15 @@ fn build_promoted_constructor(props: &[QualifyingProperty], indent: &str) -> Str
          param.push_str(&prop.name);
          param
      });
@@ -5606,10 +5813,16 @@ index 782d6d3..c414ee6 100644
      result
  }
 diff --git a/src/code_actions/generate_getter_setter.rs b/src/code_actions/generate_getter_setter.rs
-index 17f1b1b..9199bea 100644
+index 17f1b1b..67daf46 100644
 --- a/src/code_actions/generate_getter_setter.rs
 +++ b/src/code_actions/generate_getter_setter.rs
-@@ -39,19 +39,19 @@ use crate::text_position::{find_line_end, offset_to_position};
+@@ -34,24 +34,24 @@ use crate::code_actions::render_docblock;
+ use crate::docblock::{extract_var_type, get_docblock_text_for_node};
+ use crate::parser::extract_hint_type;
+ use crate::php_type::PhpType;
+-use crate::text_position::{find_line_end, offset_to_position};
++use crate::text_position::{below, offset_to_position};
+ 
  // ── Data types ──────────────────────────────────────────────────────────────
  
  /// A property for which getter/setter methods can be generated.
@@ -5635,7 +5848,44 @@ index 17f1b1b..9199bea 100644
  }
  
  /// Which accessors can be generated for a property, considering what
-@@ -285,7 +285,7 @@ fn collect_existing_method_names<'a>(members: &Sequence<'a, ClassLikeMember<'a>>
+@@ -68,6 +68,26 @@ struct AvailableAccessors {
+ // ── Public API ──────────────────────────────────────────────────────────────
+ 
+ impl Backend {
++    /// The methods with a body that the class at `offset` has from its parents and traits, such as
++    /// the final `getMessage()` of an exception.
++    fn methods_it_gets(&self, uri: &str, offset: u32) -> Vec<String> {
++        let ctx = self.file_context_at(uri, offset);
++        let Some(class) = crate::class_lookup::find_class_at_offset(&ctx.classes, offset) else {
++            return Vec::new();
++        };
++        let loader = self.resolved_class_loader(&ctx);
++        let whole = crate::virtual_members::resolve_class_fully_cached(
++            class,
++            &loader,
++            &self.resolved_class_cache,
++        );
++        let methods = whole.methods.iter();
++        methods
++            .filter(|m| !m.is_abstract && !m.is_virtual)
++            .map(|m| m.name.to_string())
++            .collect()
++    }
++
+     /// Collect "Generate getter", "Generate setter", and
+     /// "Generate getter and setter" code actions for the cursor position.
+     ///
+@@ -111,7 +131,8 @@ impl Backend {
+                     return None;
+                 }
+ 
+-                let existing_methods = collect_existing_method_names(all_members);
++                let mut existing_methods = collect_existing_method_names(all_members);
++                existing_methods.extend(self.methods_it_gets(uri, cursor_offset));
+ 
+                 // Determine available accessors for each property.
+                 let mut available: Vec<AvailableAccessors> = Vec::new();
+@@ -285,7 +306,7 @@ fn collect_existing_method_names<'a>(members: &Sequence<'a, ClassLikeMember<'a>>
  ///
  /// Uses `get` + PascalCase. For `bool` properties, uses `is` + PascalCase
  /// instead.
@@ -5644,7 +5894,7 @@ index 17f1b1b..9199bea 100644
      let pascal = to_pascal_case(prop_name);
      if is_bool_type(type_hint) {
          format!("is{pascal}")
-@@ -301,7 +301,7 @@ fn is_method_name(prop_name: &str) -> String {
+@@ -301,7 +322,7 @@ fn is_method_name(prop_name: &str) -> String {
  }
  
  /// Compute the setter method name for a property.
@@ -5653,7 +5903,7 @@ index 17f1b1b..9199bea 100644
      let pascal = to_pascal_case(prop_name);
      format!("set{pascal}")
  }
-@@ -317,7 +317,7 @@ fn is_bool_type(type_hint: Option<&PhpType>) -> bool {
+@@ -317,7 +338,7 @@ fn is_bool_type(type_hint: Option<&PhpType>) -> bool {
  }
  
  /// Build the getter method source text for a property.
@@ -5662,7 +5912,7 @@ index 17f1b1b..9199bea 100644
      let mut result = String::new();
      let method_name = getter_method_name(&prop.name, prop.type_hint.as_ref());
  
-@@ -373,7 +373,7 @@ fn build_getter(prop: &AccessorProperty, indent: &str) -> String {
+@@ -373,7 +394,7 @@ fn build_getter(prop: &AccessorProperty, indent: &str) -> String {
  ///
  /// The setter returns `$this` (or `static` for static) for fluent chaining,
  /// with a return type of `self`.
@@ -5671,6 +5921,15 @@ index 17f1b1b..9199bea 100644
      let mut result = String::new();
      let method_name = setter_method_name(&prop.name);
  
+@@ -466,7 +487,7 @@ fn find_accessor_insertion_offset<'a>(
+     }
+ 
+     let end = last_method_end.or(last_member_end).unwrap_or(0);
+-    find_line_end(content, end as usize)
++    below(content, end as usize)
+ }
+ 
+ /// Check if the modifier list includes `readonly`.
 diff --git a/src/code_actions/generate_property_hooks.rs b/src/code_actions/generate_property_hooks.rs
 index 79d8a7c..3cc3ae3 100644
 --- a/src/code_actions/generate_property_hooks.rs
@@ -6216,10 +6475,37 @@ index 1d0722c..e3736b4 100644
  
      // Names in use: the caller's, the body's own, and what other inlines
 diff --git a/src/code_actions/inline_variable.rs b/src/code_actions/inline_variable.rs
-index fe24d82..53c7dd1 100644
+index fe24d82..b68ca38 100644
 --- a/src/code_actions/inline_variable.rs
 +++ b/src/code_actions/inline_variable.rs
-@@ -313,6 +313,16 @@ fn plan_reads(
+@@ -68,10 +68,12 @@ struct AssignmentInfo {
+     needs_parens: bool,
+     /// Whether the RHS has side effects (calls, `new`).
+     has_side_effects: bool,
++    /// Whether it is a variable of the top level, which functions can take by `global`.
++    is_global: bool,
+ }
+ 
+ /// The facts the inline needs about a `$var = expr;` statement.
+-fn assignment_info(assignment: &PlainAssignment<'_, '_>) -> AssignmentInfo {
++fn assignment_info(content: &str, assignment: &PlainAssignment<'_, '_>) -> AssignmentInfo {
+     let statement = assignment.statement.span();
+     let value = assignment.value.span();
+     AssignmentInfo {
+@@ -82,7 +84,11 @@ fn assignment_info(assignment: &PlainAssignment<'_, '_>) -> AssignmentInfo {
+         stmt_start: statement.start.offset as usize,
+         stmt_end: statement.end.offset as usize,
+         needs_parens: expression_needs_parens(assignment.value),
+-        has_side_effects: expression_has_side_effects(assignment.value),
++        // Each closure made from the text has `static` variables of its own.
++        has_side_effects: expression_has_side_effects(assignment.value)
++            || content[value.start.offset as usize..value.end.offset as usize]
++                .contains("static $"),
++        is_global: false,
+     }
+ }
+ 
+@@ -313,6 +319,16 @@ fn plan_reads(
          if offset >= block_end || is_written_place(&path) || is_instantiated_class(&path) {
              return None;
          }
@@ -6236,7 +6522,19 @@ index fe24d82..53c7dd1 100644
          for node in enclosing_loops(&path) {
              let (loop_start, loop_end) = span_of(node);
              if loop_start > stmt_start {
-@@ -365,6 +375,32 @@ fn plan_reads(
+@@ -322,6 +338,11 @@ fn plan_reads(
+         live_until = live_until.max(offset);
+         let replacement = match interpolation_context(&path) {
+             Some(braced) => interpolated_replacement(value, rhs_text, braced, &path)?,
++            None if names_a_member(content, offset as usize)
++                && !matches!(value, Expression::Variable(Variable::Direct(_))) =>
++            {
++                format!("{{{rhs_text}}}")
++            }
+             None if info.needs_parens || needs_parens_as_operand(value, &path) => {
+                 format!("({rhs_text})")
+             }
+@@ -365,6 +386,32 @@ fn plan_reads(
      Some(replacements)
  }
  
@@ -6269,7 +6567,7 @@ index fe24d82..53c7dd1 100644
  /// The members and calls an expression reads, or a stretch of code writes
  /// and makes.  A member name is `None` when it is computed at runtime.
  #[derive(Default)]
-@@ -579,7 +615,7 @@ fn is_captured_by_arrow_function(
+@@ -579,7 +626,7 @@ fn is_captured_by_arrow_function(
  }
  
  /// The loops among `path` that sit in the same function as its last node.
@@ -6278,7 +6576,31 @@ index fe24d82..53c7dd1 100644
      path: &'p [Node<'ast, 'arena>],
  ) -> impl Iterator<Item = &'p Node<'ast, 'arena>> {
      let scope = path
-@@ -715,13 +751,25 @@ fn needs_parens_as_operand(value: &Expression<'_>, path: &[Node<'_, '_>]) -> boo
+@@ -621,14 +668,21 @@ fn is_instantiated_class(path: &[Node<'_, '_>]) -> bool {
+ 
+ /// The first ancestor of the variable at the end of `path` that is more
+ /// than the variable itself.
+-fn parent_of<'p, 'ast, 'arena>(path: &'p [Node<'ast, 'arena>]) -> Option<&'p Node<'ast, 'arena>> {
++pub(super) fn parent_of<'p, 'ast, 'arena>(path: &'p [Node<'ast, 'arena>]) -> Option<&'p Node<'ast, 'arena>> {
+     let span = span_of(path.last()?);
+     path.iter().rev().find(|node| span_of(node) != span)
+ }
+ 
++/// Whether the variable at `offset` holds a name, as in `$a->$x`, `A::$x()` and `$$x`, where any
++/// other expression stands in braces.
++pub(super) fn names_a_member(content: &str, offset: usize) -> bool {
++    let before = content[..offset].trim_end();
++    before.ends_with("->") || before.ends_with("::") || before.ends_with('$')
++}
++
+ /// `Some(braced)` when the variable at the end of `path` is interpolated
+ /// into a string, `braced` telling `"{$x}"` from `"$x"`.
+-fn interpolation_context(path: &[Node<'_, '_>]) -> Option<bool> {
++pub(super) fn interpolation_context(path: &[Node<'_, '_>]) -> Option<bool> {
+     let string = path.iter().rposition(|node| {
+         matches!(
+             node,
+@@ -715,13 +769,25 @@ fn needs_parens_as_operand(value: &Expression<'_>, path: &[Node<'_, '_>]) -> boo
              | Expression::Access(_)
              | Expression::Construct(Construct::Isset(_) | Construct::Empty(_))
      );
@@ -6307,17 +6629,25 @@ index fe24d82..53c7dd1 100644
      let is_whole = |expr: &Expression<'_>| {
          let s = expr.span();
          (s.start.offset, s.end.offset) == span
-@@ -813,7 +861,8 @@ impl Backend {
+@@ -813,7 +879,8 @@ impl Backend {
          };
          with_parsed_program(content, "inline_variable", |program, content| {
              let assignment = plain_assignment_at(program, cursor)?;
 -            let info = assignment_info(&assignment);
-+            let mut info = assignment_info(&assignment);
++            let mut info = assignment_info(content, &assignment);
 +            info.has_side_effects |= self.reads_by_running_code(uri, content, Node::Expression(assignment.value));
              let scope_map = crate::scope_collector::build_scope_map_for_offset_with_resolver(
                  program.statements.as_slice(),
                  cursor,
-@@ -825,6 +874,43 @@ impl Backend {
+@@ -821,10 +888,51 @@ impl Backend {
+                 Some(resolver),
+             );
+             let reads = plan_reads(program, content, assignment.value, &info, &scope_map)?;
++            info.is_global = scope_map.enclosing_frame(info.var_offset).is_some_and(|f| f.kind == FrameKind::TopLevel);
++            if info.is_global && self.serves_semadex() && super::semadex::global_use(content, &info.var_name).is_some() {
++                return None;
++            }
+             Some((info, reads))
          })
      }
  
@@ -6361,6 +6691,19 @@ index fe24d82..53c7dd1 100644
      /// Collect "Inline Variable" code actions.
      ///
      /// This action is offered when the cursor is on a simple variable
+@@ -884,6 +992,12 @@ impl Backend {
+     ) -> Option<WorkspaceEdit> {
+         let cursor_offset = position_to_byte_offset(content, data.range.start) as u32;
+         let (info, reads) = self.plan_inline_variable(&data.uri, content, cursor_offset)?;
++        if info.is_global
++            && self.serves_semadex()
++            && let Some(place) = self.taken_as_global(&info.var_name)
++        {
++            return super::semadex::refuse(format!("{} takes `{}` as a global variable", self.listed(&[place]), info.var_name));
++        }
+ 
+         let doc_uri: Uri = match data.uri.parse() {
+             Ok(u) => u,
 diff --git a/src/code_actions/introduce_parameter.rs b/src/code_actions/introduce_parameter.rs
 new file mode 100644
 index 0000000..f62040d
@@ -6813,7 +7156,7 @@ index 0000000..aa213fb
 +    }
 +}
 diff --git a/src/code_actions/mod.rs b/src/code_actions/mod.rs
-index a8787d0..2c0aca5 100644
+index a8787d0..5b9fddb 100644
 --- a/src/code_actions/mod.rs
 +++ b/src/code_actions/mod.rs
 @@ -126,6 +126,9 @@ mod convert_to_closure;
@@ -6847,7 +7190,7 @@ index a8787d0..2c0aca5 100644
  mod pull_up_method;
  mod remove_incompatible_method_tag;
  mod remove_parameter;
-+mod semadex;
++pub(crate) mod semadex;
  mod remove_unused_import;
  mod remove_unused_member;
  mod replace_deprecated;
@@ -7003,6 +7346,47 @@ index 0000000..9daab52
 +        self.put_beside(uri, content, &site, name, &declaration, edits)
 +    }
 +}
+diff --git a/src/code_actions/promote_constructor_param.rs b/src/code_actions/promote_constructor_param.rs
+index 713d6d8..9a2d66c 100644
+--- a/src/code_actions/promote_constructor_param.rs
++++ b/src/code_actions/promote_constructor_param.rs
+@@ -25,7 +25,7 @@ use tower_lsp_server::gen_lsp_types::*;
+ use super::cursor_context::{CursorContext, MemberContext, find_cursor_context};
+ use crate::Backend;
+ use crate::atom::bytes_to_str;
+-use crate::text_position::{find_line_end, find_line_start};
++use crate::text_position::own_lines;
+ 
+ // ── Data types ──────────────────────────────────────────────────────────────
+ 
+@@ -85,6 +85,10 @@ impl Backend {
+             Some(c) => c,
+             None => return,
+         };
++        let declared = &content[candidate.property_delete_start..candidate.property_delete_end];
++        if declared.contains('=') && self.is_built_below(uri, cursor_offset) {
++            return;
++        }
+ 
+         let mut edits = Vec::with_capacity(4);
+ 
+@@ -236,11 +240,14 @@ fn find_promotion_candidate(
+     // the declaration goes with it — left behind it would sit orphaned
+     // above the constructor.
+     let prop_span = property.span();
+-    let line_start = find_line_start(content, prop_span.start.offset as usize);
++    let (line_start, property_delete_end) = own_lines(
++        content,
++        prop_span.start.offset as usize,
++        prop_span.end.offset as usize,
++    );
+     let property_delete_start =
+         super::docblock_edit::docblock_start_above_offset(content, line_start)
+             .unwrap_or(line_start);
+-    let property_delete_end = find_line_end(content, prop_span.end.offset as usize);
+ 
+     // Check if the property has a default value that the parameter lacks.
+     let (carry_default, default_insert_offset) = if param.default_value.is_none() {
 diff --git a/src/code_actions/pull_up_method.rs b/src/code_actions/pull_up_method.rs
 index 2447f1f..0a257d0 100644
 --- a/src/code_actions/pull_up_method.rs
@@ -8996,10 +9380,10 @@ index 67625ea..524678f 100644
          }
 diff --git a/src/code_actions/semadex.rs b/src/code_actions/semadex.rs
 new file mode 100644
-index 0000000..ec32387
+index 0000000..c980faf
 --- /dev/null
 +++ b/src/code_actions/semadex.rs
-@@ -0,0 +1,928 @@
+@@ -0,0 +1,955 @@
 +//! Refactorings PHPantom doesn't have: override a method, and delete a declaration only when
 +//! nothing uses it. Changing a signature is in `remove_parameter`, which finds the calls.
 +//!
@@ -9469,8 +9853,17 @@ index 0000000..ec32387
 +        used
 +    }
 +
++    /// Where a function takes the variable `name` of the top level: by `global $x` or `$GLOBALS['x']`.
++    pub(crate) fn taken_as_global(&self, name: &str) -> Option<(String, u32)> {
++        self.indexed_uris().into_iter().filter(|uri| self.is_editable_uri(uri)).find_map(|uri| {
++            let text = self.get_file_content_arc(&uri)?;
++            let at = global_use(&text, name)?;
++            Some((uri.to_string(), text[..at].matches('\n').count() as u32 + 1))
++        })
++    }
++
 +    /// `places`, as many as fit in a message.
-+    pub(super) fn listed(&self, places: &[(String, u32)]) -> String {
++    pub(crate) fn listed(&self, places: &[(String, u32)]) -> String {
 +        let root = self.workspace_root().read().clone();
 +        let list: Vec<String> =
 +            places.iter().take(SHOWN).map(|(uri, line)| format!("{}:{line}", shown(uri, root.as_deref()))).collect();
@@ -9534,19 +9927,19 @@ index 0000000..ec32387
 +}
 +
 +/// A place that a search for usages leaves out because it can't tell what the place means.
-+pub(super) struct Missed {
-+    pub(super) uri: String,
-+    pub(super) offset: usize,
-+    pub(super) line: u32,
++pub(crate) struct Missed {
++    pub(crate) uri: String,
++    pub(crate) offset: usize,
++    pub(crate) line: u32,
 +    /// It does mean the one searched for: a call in other letter case, or an anonymous class that
 +    /// overrides it.
-+    pub(super) certain: bool,
++    pub(crate) certain: bool,
 +}
 +
 +impl Backend {
 +    /// Where a member of `class` may be used beyond what [`Self::find_references`] says: on a value
 +    /// without a known type, by a name put together at run time, or in an anonymous class.
-+    pub(super) fn missed_usages(&self, class: &ClassInfo, name: &str, method: bool) -> Vec<Missed> {
++    pub(crate) fn missed_usages(&self, class: &ClassInfo, name: &str, method: bool) -> Vec<Missed> {
 +        let loader = |n: Fqn<'_>| self.find_or_load_class(&n);
 +        let own = class.fqn().to_string();
 +        let above = |c: &ClassInfo| -> HashSet<String> {
@@ -9704,12 +10097,30 @@ index 0000000..ec32387
 +    root.and_then(|r| path.strip_prefix(r).ok()).unwrap_or(&path).display().to_string()
 +}
 +
-+pub(super) fn shown_place(uri: &str, content: &str, offset: usize, root: Option<&Path>) -> String {
++pub(crate) fn shown_place(uri: &str, content: &str, offset: usize, root: Option<&Path>) -> String {
 +    format!("{}:{}", shown(uri, root), content[..offset].matches('\n').count() + 1)
 +}
 +
++/// Where `content` has `global $x`, or `$GLOBALS['x']`, for the variable `name`.
++pub(super) fn global_use(content: &str, name: &str) -> Option<usize> {
++    let is_name = |c: char| c.is_alphanumeric() || c == '_';
++    let bare = name.trim_start_matches('$');
++    let declared = content.match_indices(&format!("${bare}")).find(|(i, found)| {
++        let start = content[..*i].rfind([';', '{', '}', '/']).map_or(0, |at| at + 1);
++        let before = content[start..*i].trim_start();
++        !content[i + found.len()..].starts_with(is_name)
++            && before.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("global"))
++            && before[6..].chars().all(|c| c == '$' || c == ',' || c.is_whitespace() || is_name(c))
++    });
++    let by_key = || content.match_indices("$GLOBALS[").find(|(i, found)| {
++        let key = content[i + found.len()..].trim_start();
++        key.strip_prefix(['\'', '"']).and_then(|k| k.strip_prefix(bare)).is_some_and(|k| k.starts_with(['\'', '"']))
++    });
++    declared.or_else(by_key).map(|(i, _)| i)
++}
++
 +/// `'name'`, `'A::name'` or `'A\name'`: the end of a quoted string.
-+pub(super) fn is_whole_string(text: &str, start: usize, end: usize) -> bool {
++pub(crate) fn is_whole_string(text: &str, start: usize, end: usize) -> bool {
 +    let Some(quote @ (b'\'' | b'"')) = text.as_bytes().get(end) else { return false };
 +    let before = &text.as_bytes()[..start];
 +    before.last() == Some(quote) || before.ends_with(b":") || before.ends_with(b"\\")
@@ -10495,7 +10906,7 @@ index 2f75cd0..ceef3ec 100644
                  uri,
                  content,
 diff --git a/src/definition/member/mod.rs b/src/definition/member/mod.rs
-index e8e827b..771ce57 100644
+index e8e827b..ee3ca4d 100644
 --- a/src/definition/member/mod.rs
 +++ b/src/definition/member/mod.rs
 @@ -38,6 +38,7 @@ use tower_lsp_server::gen_lsp_types::*;
@@ -10506,7 +10917,63 @@ index e8e827b..771ce57 100644
  use crate::class_lookup::{Fqn, ResolvedClassLoader};
  use crate::laravel::{
      extends_eloquent_model, is_accessor_or_mutator_method, where_property_method_to_column,
-@@ -617,6 +618,7 @@ impl Backend {
+@@ -387,6 +388,17 @@ impl Backend {
+             return Some(location);
+         }
+ 
++        // A property, a constant and a method may share a name, in PHP's eyes the more so as methods
++        // take any case: `self::FREE` is the interface's constant beside a method `free()`.
++        if !is_model
++            && let Some((kind, declaring, fqn)) =
++                Self::declaring_class_of_kind(lookup_class, &effective_name, lookup)
++            && let Some(location) =
++                self.declared_member_location(lookup, &fqn, &declaring, &effective_name, kind)
++        {
++            return Some(location);
++        }
++
+         let (search_name, declaring_class, declaring_fqn) = Self::resolve_search_name(
+             target_class,
+             lookup_class,
+@@ -460,6 +472,37 @@ impl Backend {
+         )
+     }
+ 
++    /// The class that declares the kind of member the access reads or calls, itself or above.
++    fn declaring_class_of_kind(
++        class: &ClassInfo,
++        name: &str,
++        lookup: &MemberLookup<'_>,
++    ) -> Option<(MemberKind, ClassInfo, String)> {
++        let kinds: &[MemberKind] = match lookup.access_hint {
++            MemberAccessHint::MethodCall => &[MemberKind::Method],
++            MemberAccessHint::PropertyAccess => &[MemberKind::Property, MemberKind::Constant],
++            MemberAccessHint::ConstantAccess => &[MemberKind::Constant],
++            MemberAccessHint::Unknown => return None,
++        };
++        kinds.iter().find_map(|&kind| {
++            let declares = |c: &ClassInfo| match kind {
++                MemberKind::Method => c.get_method(name).is_some_and(|m| !m.is_virtual),
++                MemberKind::Property => c.properties.iter().any(|p| !p.is_virtual && p.name == name),
++                MemberKind::Constant => c.constants.iter().any(|k| !k.is_virtual && k.name == name),
++            };
++            if declares(class) {
++                return Some((kind, class.clone(), class.fqn().to_string()));
++            }
++            let (fqn, declaring) = crate::inheritance::find_implementing_ancestor(
++                class,
++                lookup.class_loader,
++                name,
++                &declares,
++            )?;
++            Some((kind, std::sync::Arc::unwrap_or_clone(declaring), fqn.to_string()))
++        })
++    }
++
+     /// The fallback when no candidate declares the member: retry on the
+     /// first candidate without requiring the member to classify up front.
+     fn member_definition_fallback(
+@@ -617,6 +660,7 @@ impl Backend {
          let (class_uri, class_content) =
              self.find_class_file_content(declaring_fqn, uri, content)?;
          if crate::stubs::is_embedded_stub_uri(&class_uri) {
@@ -12798,7 +13265,7 @@ index 327a10b..b3a4a8e 100644
          let previous = self.external_stubs();
          if roots.is_empty() && previous.is_empty() {
 diff --git a/src/indexing/watch.rs b/src/indexing/watch.rs
-index ede1336..4390578 100644
+index ede1336..a0053cc 100644
 --- a/src/indexing/watch.rs
 +++ b/src/indexing/watch.rs
 @@ -111,6 +111,7 @@ impl Backend {
@@ -12825,7 +13292,16 @@ index ede1336..4390578 100644
          let mut batch = self.classify_watched_changes(&changes, root);
          if batch.is_empty() {
              if theme_hooks_changed {
-@@ -268,6 +278,26 @@ impl Backend {
+@@ -220,6 +230,8 @@ impl Backend {
+         if !batch.composer_changes.is_empty() {
+             tracing::info!("PHPantom: composer files changed, rescanning vendor");
+             self.rescan_composer_indexes(root, &batch.composer_changes);
++            // It may ask for another version of PHP.
++            self.refresh_php_version();
+             self.forget_vendor_twig_callables();
+             self.forget_symfony_bundle_declarations();
+             self.forget_yii_package_definitions();
+@@ -268,6 +280,26 @@ impl Backend {
          true
      }
  
@@ -12852,7 +13328,7 @@ index ede1336..4390578 100644
      /// Sort a watched-file batch into the work each event calls for,
      /// dropping the events that need none (see
      /// [`apply_watched_file_changes`](Self::apply_watched_file_changes)).
-@@ -368,7 +398,7 @@ impl Backend {
+@@ -368,7 +400,7 @@ impl Backend {
              // Any change under a stub path can add or remove a name the
              // stub index holds, parsed or not, open or not.  Rebuilding the
              // index drops what was parsed from the stub files as well.
@@ -16443,10 +16919,10 @@ index c759985..c6a05d8 100644
          }
      }
 diff --git a/src/rename/mod.rs b/src/rename/mod.rs
-index 3a930df..efe5748 100644
+index 3a930df..f723e41 100644
 --- a/src/rename/mod.rs
 +++ b/src/rename/mod.rs
-@@ -38,6 +38,7 @@
+@@ -38,10 +38,12 @@
  
  mod alias;
  mod class;
@@ -16454,11 +16930,16 @@ index 3a930df..efe5748 100644
  mod conflict;
  mod file_operations;
  mod namespace;
+ mod prepare;
++pub(crate) use prepare::{Note, take_rename_notes};
+ mod validate;
+ 
+ mod tests;
 diff --git a/src/rename/namespace/mod.rs b/src/rename/namespace/mod.rs
-index 7b21c98..6e59ff0 100644
+index 7b21c98..0ae4245 100644
 --- a/src/rename/namespace/mod.rs
 +++ b/src/rename/namespace/mod.rs
-@@ -5,22 +5,22 @@
+@@ -5,22 +5,23 @@
  //! across every workspace file.  The PSR-4 directory move that goes with
  //! it is planned in [`layout`].
  
@@ -16468,6 +16949,7 @@ index 7b21c98..6e59ff0 100644
  
  use tower_lsp_server::gen_lsp_types::*;
  
++use crate::text_position::offset_to_position;
  use crate::Backend;
  use crate::code_actions::{document_changes_edit, multi_file_edit};
 -use crate::names::resolve_to_fqn;
@@ -16487,7 +16969,7 @@ index 7b21c98..6e59ff0 100644
  
  impl Backend {
      /// Plan a namespace-prefix move without requiring an LSP cursor position.
-@@ -81,7 +81,7 @@ impl Backend {
+@@ -81,11 +82,21 @@ impl Backend {
              .flatten()
              .unwrap_or_default();
          let Some(changes) =
@@ -16496,7 +16978,21 @@ index 7b21c98..6e59ff0 100644
          else {
              return Ok(None);
          };
-@@ -139,10 +139,13 @@ impl Backend {
+ 
++        // semadex carries out the steps in order, so what changes comes before what moves.
++        if !psr4_rename_ops.is_empty() && self.serves_semadex() {
++            let mut edit = document_changes_edit([], changes);
++            let moves = psr4_rename_ops.into_iter().map(|(old_uri, new_uri)| {
++                DocumentChange::RenameFile(RenameFile { old_uri, new_uri, options: None, annotation_id: None })
++            });
++            edit.document_changes.get_or_insert_default().extend(moves);
++            return Ok(Some(edit));
++        }
++
+         // PSR-4 directory rename: if a mapping exists, emit RenameFile
+         // operations to move the directory.
+         if !psr4_rename_ops.is_empty() {
+@@ -139,10 +150,13 @@ impl Backend {
          old_prefix: &str,
          new_prefix: &str,
          directory_moves: &[(Uri, Uri)],
@@ -16512,7 +17008,7 @@ index 7b21c98..6e59ff0 100644
              return Err(conflict);
          }
  
-@@ -175,6 +178,12 @@ impl Backend {
+@@ -175,6 +189,12 @@ impl Backend {
              }
          }
  
@@ -16525,7 +17021,7 @@ index 7b21c98..6e59ff0 100644
          let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
  
          // Scan all known files. The live per-file maps only contain files
-@@ -236,32 +245,26 @@ impl Backend {
+@@ -236,32 +256,26 @@ impl Backend {
              let Some(parsed_uri) = super::parse_edit_target_uri(file_uri) else {
                  continue;
              };
@@ -16576,20 +17072,29 @@ index 7b21c98..6e59ff0 100644
  
              self.translate_template_edits(file_uri, &mut file_edits);
  
-@@ -300,215 +303,6 @@ impl Backend {
+@@ -297,220 +311,47 @@ impl Backend {
+         self.collect_framework_namespace_edits(old_prefix, new_prefix, &mut changes);
+ 
+         self.collect_framework_path_edits_for_directory_renames(directory_moves, &mut changes);
++        if self.serves_semadex() && only_under.is_none() && !changes.is_empty() {
++            self.collect_composer_namespace_edits(old_prefix, new_prefix, &mut changes);
++        }
  
          Ok((!changes.is_empty()).then_some(changes))
      }
--
+ 
 -    /// Collect text edits for `namespace` declaration lines where the
 -    /// namespace starts with `old_prefix`.
 -    fn collect_namespace_decl_edits(
--        &self,
++    /// composer.json names namespaces too, above all for the autoloader.
++    fn collect_composer_namespace_edits(
+         &self,
 -        content: &str,
--        old_prefix: &str,
--        new_prefix: &str,
+         old_prefix: &str,
+         new_prefix: &str,
 -        edits: &mut Vec<TextEdit>,
--    ) {
++        changes: &mut HashMap<Uri, Vec<TextEdit>>,
+     ) {
 -        for (line_idx, line) in content.lines().enumerate() {
 -            let trimmed = line.trim();
 -            let Some(rest) = trimmed.strip_prefix("namespace ") else {
@@ -16671,7 +17176,9 @@ index 7b21c98..6e59ff0 100644
 -            // No map means no offsets to mistrust: this file's namespace
 -            // and use-statement edits come from scanning `content`.
 -            return true;
--        };
++        let Some(path) = self.workspace_root().read().as_ref().map(|root| root.join("composer.json")) else {
++            return;
+         };
 -
 -        if !symbol_map.matches_source(content) {
 -            return false;
@@ -16759,18 +17266,36 @@ index 7b21c98..6e59ff0 100644
 -            }
 -
 -            edits.push(TextEdit {
--                range: Range {
++        let (Ok(content), Some(uri)) = (std::fs::read_to_string(&path), crate::util::path_to_url(&path)) else {
++            return;
++        };
++        let old = old_prefix.replace('\\', "\\\\");
++        let new = new_prefix.replace('\\', "\\\\");
++        let edits: Vec<TextEdit> = content
++            .match_indices(&format!("\"{old}\\\\"))
++            .map(|(at, _)| TextEdit {
+                 range: Range {
 -                    start: offset_to_position(content, span.start as usize),
 -                    end: offset_to_position(content, span.end as usize),
--                },
++                    start: offset_to_position(&content, at + 1),
++                    end: offset_to_position(&content, at + 1 + old.len()),
+                 },
 -                new_text,
 -            });
--        }
++                new_text: new.clone(),
++            })
++            .collect();
++        if !edits.is_empty() {
++            changes.insert(uri, edits);
++            crate::rename::prepare::add_rename_note(
++                "composer.json changed: run `composer dump-autoload`, so that the classes are found".to_string(),
++            );
+         }
 -
 -        true
--    }
--}
--
+     }
+ }
+ 
 -/// The edit that rewrites `name`, written at byte offset `start` of
 -/// `content`, onto the moved namespace prefix, or `None` when the move
 -/// does not carry it.
@@ -16789,10 +17314,12 @@ index 7b21c98..6e59ff0 100644
 -        },
 -        new_text,
 -    })
- }
- 
+-}
+-
  /// `name` with the moved namespace prefix substituted, or `None` when
-@@ -521,80 +315,11 @@ fn moved_name(name: &str, old_prefix: &str, new_prefix: &str) -> Option<String>
+ /// the move does not carry it.
+ fn moved_name(name: &str, old_prefix: &str, new_prefix: &str) -> Option<String> {
+@@ -521,80 +362,11 @@ fn moved_name(name: &str, old_prefix: &str, new_prefix: &str) -> Option<String>
      (rest.is_empty() || rest.starts_with('\\')).then(|| format!("{}{}", new_prefix, rest))
  }
  
@@ -17633,10 +18160,415 @@ index 0000000..8f56f29
 +    }
 +}
 diff --git a/src/rename/prepare.rs b/src/rename/prepare.rs
-index 34a3b70..5754d0d 100644
+index 34a3b70..0f42f00 100644
 --- a/src/rename/prepare.rs
 +++ b/src/rename/prepare.rs
-@@ -277,6 +277,10 @@ impl Backend {
+@@ -11,6 +11,7 @@ use std::collections::HashMap;
+ use tower_lsp_server::gen_lsp_types::*;
+ 
+ use crate::Backend;
++use crate::class_lookup::Fqn;
+ use crate::code_actions::multi_file_edit;
+ use crate::completion::builder::is_magic_method;
+ use crate::framework::{
+@@ -18,6 +19,7 @@ use crate::framework::{
+ };
+ use crate::symbol_map::{SymbolKind, SymbolSpan};
+ use crate::text_position::{offset_to_position, position_to_byte_offset};
++use crate::types::{ClassLikeKind, Visibility};
+ use crate::util::build_fqn;
+ 
+ use super::RenameOutcome;
+@@ -75,6 +77,30 @@ pub(super) fn import_aware_edit_text(
+     }
+ }
+ 
++thread_local! {
++    static RENAME_NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
++}
++
++/// What the last rename on this thread could not tell for sure.
++pub(crate) fn take_rename_notes() -> Vec<String> {
++    RENAME_NOTES.take()
++}
++
++pub(super) fn add_rename_note(note: String) {
++    RENAME_NOTES.with_borrow_mut(|notes| notes.push(note));
++}
++
++/// `semadex/note`: what the user should know about the answer that follows.
++pub(crate) enum Note {}
++
++impl tower_lsp_server::gen_lsp_types::Notification for Note {
++    type Params = serde_json::Value;
++    const METHOD: tower_lsp_server::gen_lsp_types::LspNotificationMethod<'static> =
++        tower_lsp_server::gen_lsp_types::LspNotificationMethod::new("semadex/note");
++    const MESSAGE_DIRECTION: tower_lsp_server::gen_lsp_types::MessageDirection =
++        tower_lsp_server::gen_lsp_types::MessageDirection::ServerToClient;
++}
++
+ impl Backend {
+     /// Handle `textDocument/prepareRename`.
+     ///
+@@ -116,6 +142,9 @@ impl Backend {
+         if let Some(alias) = self.alias_rename_at(uri, content, position) {
+             return Ok(Some(alias.prepare(content)));
+         }
++        if let Some(refusal) = self.not_own_refusal(uri, content, position) {
++            return Err(refusal);
++        }
+         let Some((span, response)) = self.prepare_rename_response(uri, content, position) else {
+             return Ok(None);
+         };
+@@ -217,6 +246,323 @@ impl Backend {
+         ))
+     }
+ 
++    /// Adds the usages of a member that the search for references leaves out, such as a call in other
++    /// letter case, and keeps a note for [`take_rename_notes`] about those that may be ones.
++    fn add_missed_usages(
++        &self,
++        uri: &str,
++        content: &str,
++        position: Position,
++        span: &SymbolSpan,
++        locations: &mut Vec<Location>,
++    ) {
++        let (SymbolKind::MemberDeclaration { name, .. } | SymbolKind::MemberAccess { member_name: name, .. }) = &span.kind else {
++            return;
++        };
++        let declared = self.member_declared_at(uri, content, position, span);
++        let Some((file, at)) = declared else { return };
++        let Some(class) = self.class_at_offset(&file, at) else { return };
++        if class.kind == ClassLikeKind::Enum && class.constants.iter().any(|c| c.name_offset == at && c.is_enum_case) {
++            self.note_case_names(&class.fqn(), name);
++        }
++        let is_method = class.get_method_ci(name).is_some()
++            && !matches!(&span.kind, SymbolKind::MemberAccess { is_method_call: false, .. });
++        let mut doubtful = Vec::new();
++        for missed in self.missed_usages(&class, name, is_method) {
++            let Some(text) = self.reference_file_content_arc(&missed.uri) else { continue };
++            let range = crate::text_position::byte_range_to_lsp_range(
++                &text,
++                missed.offset,
++                missed.offset + name.len(),
++            );
++            let Some(target) = crate::util::parse_url(&missed.uri) else { continue };
++            if locations.iter().any(|l| l.uri == target && l.range.start == range.start) {
++                continue;
++            }
++            if missed.certain {
++                locations.push(Location { uri: target, range });
++            } else {
++                let root = self.workspace_root().read().clone();
++                doubtful.push(crate::code_actions::semadex::shown_place(
++                    &missed.uri,
++                    &text,
++                    missed.offset,
++                    root.as_deref(),
++                ));
++            }
++        }
++        let shown = doubtful.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
++        let more = match doubtful.len().saturating_sub(5) {
++            0 => String::new(),
++            n => format!(" and {n} more"),
++        };
++        let note = (!doubtful.is_empty()).then(|| {
++            format!(
++                "may be uses of `{name}` too, on a value of unknown type or by a computed name, and were not changed: {shown}{more}"
++            )
++        });
++        note.into_iter().for_each(add_rename_note);
++    }
++
++    /// Where the member that `span` names is declared.
++    fn member_declared_at(&self, uri: &str, content: &str, position: Position, span: &SymbolSpan) -> Option<(String, u32)> {
++        if !matches!(span.kind, SymbolKind::MemberAccess { .. }) {
++            return Some((uri.to_string(), span.start));
++        }
++        let declared = self.resolve_definition(uri, content, position).into_iter().next()?;
++        let file = declared.uri.to_string();
++        let text = self.reference_file_content_arc(&file)?;
++        let at = crate::text_position::position_to_byte_offset(&text, declared.range.start);
++        Some((file, at as u32))
++    }
++
++    /// The topmost declaration that the member `span` names overrides, which has to be renamed with
++    /// it: its file and place, and `Class::member`.
++    fn overridden_declaration(
++        &self,
++        uri: &str,
++        content: &str,
++        position: Position,
++        span: &SymbolSpan,
++    ) -> Option<(String, u32, String)> {
++        let (name, is_property) = match &span.kind {
++            SymbolKind::MemberDeclaration { name, .. } => (name.as_str(), false),
++            SymbolKind::MemberAccess { member_name, .. } => (member_name.as_str(), false),
++            SymbolKind::Variable { name } if self.is_property_rename(&span.kind, uri, span) => (name.as_str(), true),
++            _ => return None,
++        };
++        let name = name.trim_start_matches('$');
++        let (file, at) = self.member_declared_at(uri, content, position, span)?;
++        let class = self.class_at_offset(&file, at)?;
++        // Which kind of member is declared there.
++        let is_method = !is_property && class.methods.iter().any(|m| m.name_offset == at);
++        let is_constant = !is_property && class.constants.iter().any(|c| c.name_offset == at);
++        let loader = |n: Fqn<'_>| self.find_or_load_class(&n);
++        let private = |v: Visibility| v == Visibility::Private;
++        let above = crate::inheritance::supertypes(&class, &loader);
++        above.iter().rev().find_map(|(_, c)| {
++            let is_interface = c.kind == ClassLikeKind::Interface;
++            let at = if is_method {
++                // What an interface asks for is told in `contract_rename_refusal`.
++                let m = c.methods.iter().find(|m| m.name.eq_ignore_ascii_case(name))?;
++                (!is_interface && !private(m.visibility)).then_some(m.name_offset)
++            } else if is_constant {
++                let k = c.constants.iter().find(|k| k.name == name)?;
++                (!private(k.visibility)).then_some(k.name_offset)
++            } else {
++                let p = c.properties.iter().find(|p| p.name.trim_start_matches('$') == name)?;
++                (!private(p.visibility)).then_some(p.name_offset)
++            }?;
++            let file = self.symbols.fqn_uri_index.read().get(c.fqn().as_str())?.to_string();
++            Some((file, at, format!("{}::{}{name}", c.fqn(), if is_method || is_constant { "" } else { "$" })))
++        })
++    }
++
++    /// Tells where `->name` is read from a case of `enumeration`: it gives another text once `case`
++    /// is renamed.
++    fn note_case_names(&self, enumeration: &str, case: &str) {
++        let mut places = Vec::new();
++        for (uri, map) in self.user_file_symbol_maps_matching(None) {
++            let accesses = map.member_access_indices("name");
++            if accesses.is_empty() {
++                continue;
++            }
++            let Some(text) = self.reference_file_content_arc(&uri) else { continue };
++            let Some(source) = map.source(&text) else { continue };
++            let ctx = self.file_context(&uri);
++            for &i in accesses {
++                let span = &map.spans[i];
++                if let SymbolKind::MemberAccess { subject_text, is_static: false, is_method_call: false, .. } = &span.kind
++                    && self
++                        .resolve_subject_to_fqns(subject_text.as_str(source), false, &ctx, span.start, &text)
++                        .iter()
++                        .any(|f| f.trim_start_matches('\\').eq_ignore_ascii_case(enumeration))
++                {
++                    places.push((uri.to_string(), offset_to_position(&text, span.start as usize).line + 1));
++                }
++            }
++        }
++        places.sort();
++        places.dedup();
++        if !places.is_empty() {
++            add_rename_note(format!("`->name` of the case `{case}` gives the new name now, and is read here: {}", self.listed(&places)));
++        }
++    }
++
++    /// Tells what a rename leaves as it is, or changes beside the name: the function or class may
++    /// stand in a string, and a variable in `compact()` is also the key of its array.
++    fn note_strings(&self, kind: &SymbolKind, locations: &[Location]) {
++        let name = match kind {
++            SymbolKind::FunctionCall { name, .. } => crate::util::short_name(name).to_string(),
++            SymbolKind::ClassDeclaration { name } => name.to_string(),
++            SymbolKind::Variable { name } | SymbolKind::CompactVariable { name } => {
++                let keys: Vec<String> = locations
++                    .iter()
++                    .filter_map(|l| {
++                        let text = self.reference_file_content_arc(l.uri.as_str())?;
++                        let at = crate::text_position::position_to_byte_offset(&text, l.range.start);
++                        let is_key = text[..at].ends_with(['\'', '"']) && !text[at..].starts_with('$');
++                        is_key.then(|| (l.range.start.line + 1).to_string())
++                    })
++                    .collect();
++                if !keys.is_empty() {
++                    add_rename_note(format!(
++                        "`compact()` on line {} now makes an array with another key: look at what reads `{}` from it",
++                        keys.join(", "),
++                        name.trim_start_matches('$')
++                    ));
++                }
++                return;
++            }
++            _ => return,
++        };
++        let mut places = Vec::new();
++        for uri in self.indexed_uris() {
++            let Some(text) = self.is_editable_uri(&uri).then(|| self.get_file_content_arc(&uri)).flatten() else { continue };
++            for (i, _) in text.match_indices(name.as_str()) {
++                let end = i + name.len();
++                if !crate::code_actions::semadex::is_whole_string(&text, i, end) {
++                    continue;
++                }
++                let at = offset_to_position(&text, i);
++                let changed = |l: &&Location| {
++                    l.uri.as_str() == uri && l.range.start.line == at.line && l.range.end.character == at.character + name.len() as u32
++                };
++                if locations.iter().find(changed).is_none() {
++                    places.push((uri.clone(), at.line + 1));
++                }
++            }
++        }
++        places.sort();
++        places.dedup();
++        if !places.is_empty() {
++            add_rename_note(format!(
++                "`{name}` also stands in strings, which were not changed and may mean it: {}",
++                self.listed(&places)
++            ));
++        }
++    }
++
++    /// Why a name can't be renamed that the project doesn't declare: it is PHP's own, an installed
++    /// package's, or nobody's that can be found. Only the use here would change.
++    fn not_own_refusal(&self, uri: &str, content: &str, position: Position) -> Option<String> {
++        if !self.serves_semadex() {
++            return None;
++        }
++        let span = self.lookup_symbol_at_position(uri, content, position)?;
++        let (name, is_member) = match &span.kind {
++            SymbolKind::ClassReference { .. } => (content.get(span.start as usize..span.end as usize)?, false),
++            SymbolKind::FunctionCall { name, .. } => (name.as_str(), false),
++            SymbolKind::ConstantReference { name, .. } => (name.as_str(), false),
++            SymbolKind::MemberAccess { member_name, .. } => (member_name.as_str(), true),
++            _ => return None,
++        };
++        let declared = self.resolve_definition(uri, content, position);
++        if declared.is_empty() {
++            let within = format!("{}\\", name.trim_start_matches('\\').to_ascii_lowercase());
++            let is_namespace = !is_member
++                && self.symbols.fqn_uri_index.read().iter().any(|(fqn, _)| fqn.to_ascii_lowercase().starts_with(&within));
++            if is_namespace {
++                return Some(format!("`{name}` is a namespace: rename it where a file declares it, at its `namespace` line"));
++            }
++            return Some(if is_member {
++                format!(
++                    "`{name}` was not renamed: where it is declared can't be told, because the type of the value is unknown, \
++                     PHP has it built in, or a magic method answers it"
++                )
++            } else {
++                format!(
++                    "`{name}` is not declared in this project (PHP has it built in, or its package isn't installed), \
++                     so it can't be renamed"
++                )
++            });
++        }
++        if declared.iter().all(|l| crate::stubs::is_stub_uri(l.uri.as_str())) {
++            return Some(format!("`{name}` is a part of PHP, so it can't be renamed"));
++        }
++        self.is_vendor_symbol(uri, content, position)
++            .then(|| format!("`{name}` belongs to an installed package, so it can't be renamed"))
++    }
++
++    /// Why a variable can't be renamed whose name matters beyond what is written as `$name`:
++    /// `$$x` and `get_defined_vars()` find it by its name, and `global $name` is about the one that
++    /// other files use.
++    fn used_by_its_name(&self, locations: &[Location]) -> Option<String> {
++        let mut seen: Vec<(&Uri, u32, u32)> = Vec::new();
++        for location in locations {
++            let uri = location.uri.as_str();
++            let content = self.reference_file_content_arc(uri)?;
++            let offset = crate::text_position::position_to_byte_offset(&content, location.range.start) as u32;
++            if seen.iter().any(|(u, from, to)| **u == location.uri && (*from..*to).contains(&offset)) {
++                continue;
++            }
++            let map = self.extraction_scope_map(uri, &content, offset);
++            let Some(access) = map.accesses.iter().find(|a| a.offset == offset) else {
++                continue;
++            };
++            let Some(frame) = map.enclosing_frame(offset) else {
++                continue;
++            };
++            seen.push((&location.uri, frame.start, frame.end));
++            let name = &access.name;
++            let line = |at: u32| crate::text_position::offset_to_position(&content, at as usize).line + 1;
++            if let Some(global) = map
++                .accesses_in_frame(name, frame)
++                .iter()
++                .find(|a| a.role == crate::scope_collector::AccessRole::GlobalDeclaration)
++            {
++                return Some(format!(
++                    "`{name}` is a global variable (line {}), which other functions and files use by this name, so it was not renamed",
++                    line(global.offset)
++                ));
++            }
++            if frame.kind == crate::scope_collector::FrameKind::TopLevel
++                && let Some(place) = self.taken_as_global(name)
++            {
++                return Some(format!(
++                    "{} takes `{name}` as a global variable, by this name, so it was not renamed",
++                    self.listed(&[place])
++                ));
++            }
++            let written = map.accesses_in_frame(name, frame).iter().any(|a| {
++                a.kind != crate::scope_collector::AccessKind::Read || a.role != crate::scope_collector::AccessRole::Expression
++            }) || frame.parameters.contains(name);
++            let extracted = map.dynamic_scope_accesses.iter().find(|d| {
++                d.name.is_none() && map.frame_owns(frame, d.offset) && content[d.offset as usize..].trim_start_matches('\\').starts_with("extract")
++            });
++            if let (false, Some(d)) = (written, extracted) {
++                return Some(format!(
++                    "`{name}` gets its value from `extract()` on line {}, by its name, so it was not renamed",
++                    line(d.offset)
++                ));
++            }
++            let by_name = map.dynamic_scope_accesses.iter().find(|d| {
++                let text = content[d.offset as usize..].trim_start_matches('\\').to_ascii_lowercase();
++                map.frame_owns(frame, d.offset)
++                    && match &d.name {
++                        // `compact('x')` is changed with it.
++                        Some(n) => n == name && text.starts_with('$'),
++                        // So is `"${x}"`.
++                        None => {
++                            let written = text.strip_prefix("${").and_then(|t| {
++                                t.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_')
++                                    .chars()
++                                    .next()
++                            });
++                            !text.starts_with("extract") && !matches!(written, Some('}' | '['))
++                        }
++                    }
++            });
++            if let Some(d) = by_name {
++                return Some(format!(
++                    "line {} can use `{name}` by its name, so it was not renamed",
++                    line(d.offset)
++                ));
++            }
++        }
++        None
++    }
++
+     /// Why renaming the method `span` names would break the code, when it
+     /// would: a class the rename reaches would no longer implement a method
+     /// an interface or abstract declaration outside the rename requires.
+@@ -226,8 +572,21 @@ impl Backend {
+         content: &str,
+         span: &SymbolSpan,
+     ) -> Option<String> {
+-        let conflict =
+-            self.method_rename_contract_conflict(uri, content, &span.kind, span.start)?;
++        let conflict = self
++            .method_rename_contract_conflict(uri, content, &span.kind, span.start)
++            .or_else(|| {
++                // A call on an anonymous class says nothing itself: the declaration does.
++                let is_call = matches!(span.kind, SymbolKind::MemberAccess { is_method_call: true, .. });
++                if !is_call || !self.serves_semadex() {
++                    return None;
++                }
++                let position = offset_to_position(content, span.start as usize);
++                let declared = self.resolve_definition(uri, content, position).into_iter().next()?;
++                let file = declared.uri.as_str();
++                let text = self.reference_file_content_arc(file)?;
++                let there = self.lookup_symbol_at_position(file, &text, declared.range.start)?;
++                self.method_rename_contract_conflict(file, &text, &there.kind, there.start)
++            })?;
+         let (class, contract) = (&conflict.class, &conflict.contract);
+         Some(if conflict.contract_renameable {
+             format!(
+@@ -277,6 +636,10 @@ impl Backend {
                      self.lookup_var_def_kind_at(uri, name, span.start),
                      Some(crate::symbol_map::VarDefKind::Property)
                  ) || self.is_promoted_property_param(uri, span.start)
@@ -17647,7 +18579,52 @@ index 34a3b70..5754d0d 100644
              }
              SymbolKind::SelfStaticParent(crate::symbol_map::SelfStaticParentKind::This) => false,
              _ => true,
-@@ -544,7 +548,7 @@ impl Backend {
+@@ -343,6 +706,9 @@ impl Backend {
+             return Ok(None);
+         }
+ 
++        if let Some(refusal) = self.not_own_refusal(uri, content, position) {
++            return Err(refusal);
++        }
+         if self.is_vendor_symbol(uri, content, position) {
+             return Ok(None);
+         }
+@@ -422,6 +788,22 @@ impl Backend {
+             return Ok(None);
+         }
+ 
++        if self.serves_semadex()
++            && let Some((file, at, declaration)) = self.overridden_declaration(uri, content, position, &span)
++        {
++            let vendor = self.workspace.vendor_uri_prefixes.lock().clone();
++            let text = self.reference_file_content_arc(&file);
++            let own = !crate::stubs::is_stub_uri(&file) && !self.is_installed_package_uri(&file, &vendor);
++            let (true, Some(text)) = (own && at != 0, text) else {
++                return Err(format!("this overrides `{declaration}`, which is not declared in this project, so it can't be renamed"));
++            };
++            let outcome = self.handle_rename(&file, &text, offset_to_position(&text, at as usize), new_name);
++            if matches!(outcome, Ok(Some(_))) {
++                add_rename_note(format!("it overrides `{declaration}`, so that and all that override it were renamed too"));
++            }
++            return outcome;
++        }
++
+         if let Some(refusal) = self.contract_rename_refusal(uri, content, &span) {
+             return Err(refusal);
+         }
+@@ -440,6 +822,11 @@ impl Backend {
+         if locations.is_empty() {
+             return Ok(None);
+         }
++        let mut locations = locations;
++        if self.serves_semadex() {
++            self.add_missed_usages(uri, content, position, &span, &mut locations);
++            self.note_strings(&span.kind, &locations);
++        }
+ 
+         // A scope or an accessor is also used under a name the model derives
+         // from the method's (`active` for `scopeActive`), and those uses
+@@ -544,7 +931,7 @@ impl Backend {
              let refusal = self
                  .variable_name_conflict(&locations, new_name)
                  .or_else(|| {
@@ -17656,6 +18633,18 @@ index 34a3b70..5754d0d 100644
                          .then(|| self.promoted_property_conflict(&locations, new_name))
                          .flatten()
                  });
+@@ -552,6 +939,11 @@ impl Backend {
+                 return Err(refusal);
+             }
+         }
++        if is_variable && self.serves_semadex()
++            && let Some(refusal) = self.used_by_its_name(&locations)
++        {
++            return Err(refusal);
++        }
+ 
+         // For class renames, delegate to the specialised handler that
+         // understands `use` statements, aliases, and collisions.
 diff --git a/src/rename/validate.rs b/src/rename/validate.rs
 index bf830ba..77834c5 100644
 --- a/src/rename/validate.rs
@@ -18442,10 +19431,43 @@ index a723490..c449487 100644
                          if !is_blade {
                              continue;
 diff --git a/src/server.rs b/src/server.rs
-index 6340b2a..ce0d783 100644
+index 6340b2a..0874b9c 100644
 --- a/src/server.rs
 +++ b/src/server.rs
-@@ -1017,15 +1017,13 @@ impl LanguageServer for Backend {
+@@ -960,7 +960,7 @@ impl LanguageServer for Backend {
+ 
+         let backend = self.clone_for_blocking();
+         let uri_clone = uri.clone();
+-        let outcome = run_blocking_cancel_safe("rename", move || {
++        let (outcome, notes) = run_blocking_cancel_safe("rename", move || {
+             // The initial index can rewrite a template's virtual PHP, so
+             // wait for it before reading the file. A local variable is
+             // file-scoped and does not pay the refresh that discovers a
+@@ -978,12 +978,20 @@ impl LanguageServer for Backend {
+             if needs_refresh {
+                 backend.ensure_workspace_indexed_for_request();
+             }
+-            backend.handle_with_position("rename", &uri_clone, position, |content, pos| {
++            crate::rename::take_rename_notes();
++            let outcome = backend.handle_with_position("rename", &uri_clone, position, |content, pos| {
+                 Some(backend.handle_rename(&uri_clone, content, pos, &new_name))
+-            })
++            });
++            outcome.map(|edit| (edit, crate::rename::take_rename_notes()))
+         })
+         .await
+-        .unwrap_or(Ok(None))?;
++        .unwrap_or(Ok((None, Vec::new())))?;
++        for message in notes {
++            let Some(client) = &self.client else { break };
++            client
++                .send_notification::<crate::rename::Note>(serde_json::json!({ "message": message }))
++                .await;
++        }
+ 
+         // A refusal carries a reason the user has to see (the move's
+         // destination is taken), and an error response is the only part
+@@ -1017,15 +1025,13 @@ impl LanguageServer for Backend {
          let Some(outcome) = outcome else {
              return Ok(None);
          };
@@ -18468,7 +19490,7 @@ index 6340b2a..ce0d783 100644
          }
          Ok(outcome.edit)
      }
-@@ -1054,10 +1052,14 @@ impl LanguageServer for Backend {
+@@ -1054,10 +1060,14 @@ impl LanguageServer for Backend {
          params: WorkspaceSymbolParams,
      ) -> Result<Option<WorkspaceSymbolResponse>> {
          // The query is matched against every symbol of every parsed file, so
@@ -18709,10 +19731,38 @@ index f411a32..8cde54d 100644
              ctx.spans.push(SymbolSpan {
                  start: ident.span.start.offset,
 diff --git a/src/symbol_map/extraction/expressions/calls.rs b/src/symbol_map/extraction/expressions/calls.rs
-index a020809..46b1b58 100644
+index a020809..bf0c818 100644
 --- a/src/symbol_map/extraction/expressions/calls.rs
 +++ b/src/symbol_map/extraction/expressions/calls.rs
-@@ -356,6 +356,9 @@ fn extract_function_call<'a>(
+@@ -29,6 +29,13 @@ pub(super) fn extract_instantiation_expr<'a>(
+                 &mut ctx.spans,
+             );
+         }
++        emit_member_named_in_arguments(
++            class_text.trim_start_matches('\\'),
++            args,
++            ctx.content,
++            &mut ctx.spans,
++            &mut ctx.string_callables,
++        );
+         extract_from_arguments(&args.arguments, ctx, scope_start);
+     }
+ }
+@@ -340,6 +347,13 @@ fn extract_function_call<'a>(
+                     &mut ctx.spans,
+                 );
+             }
++            emit_member_named_in_arguments(
++                name_clean,
++                &func_call.argument_list,
++                ctx.content,
++                &mut ctx.spans,
++                &mut ctx.string_callables,
++            );
+             if name_clean.eq_ignore_ascii_case("define") {
+                 try_emit_constant_name_span(
+                     &func_call.argument_list,
+@@ -356,6 +370,9 @@ fn extract_function_call<'a>(
                      false,
                      &mut ctx.spans,
                  );
@@ -18722,6 +19772,21 @@ index a020809..46b1b58 100644
              }
              emit_clone_with_spans(func_call, ctx);
              crate::tempest::record_function_call(func_call, ident, ctx);
+@@ -451,6 +468,14 @@ fn extract_method_call<'a>(
+         record_yii_css_class_sites(&member_name, argument_list, ctx);
+         emit_yii_form_property_spans(&member_name, argument_list, ctx);
+         emit_mock_method_spans(object, &member_name, argument_list, ctx);
++        emit_member_of_a_reflection(
++            object,
++            &member_name,
++            argument_list,
++            ctx.content,
++            &mut ctx.spans,
++            &mut ctx.string_callables,
++        );
+         emit_entity_field_spans(object, &member_name, argument_list, ctx);
+         emit_yii_active_record_spans(object, &member_name, argument_list, ctx);
+         record_dql_call(
 diff --git a/src/symbol_map/extraction/expressions/mod.rs b/src/symbol_map/extraction/expressions/mod.rs
 index c35e257..af8fc30 100644
 --- a/src/symbol_map/extraction/expressions/mod.rs
@@ -18735,10 +19800,116 @@ index c35e257..af8fc30 100644
          }
  
 diff --git a/src/symbol_map/extraction/expressions/string_names.rs b/src/symbol_map/extraction/expressions/string_names.rs
-index f72f0db..53c66d9 100644
+index f72f0db..35bf402 100644
 --- a/src/symbol_map/extraction/expressions/string_names.rs
 +++ b/src/symbol_map/extraction/expressions/string_names.rs
-@@ -112,6 +112,45 @@ pub(super) fn try_emit_array_callable_span(
+@@ -47,6 +47,86 @@ pub(super) fn try_emit_array_callable_span(
+         return;
+     }
+ 
++    emit_named_member(first, second, NamedMember::Method, content, spans, string_callables);
++}
++
++/// What a string names next to the class or object that has it.
++#[derive(Clone, Copy, PartialEq)]
++pub(super) enum NamedMember {
++    Method,
++    Property,
++    Constant,
++}
++
++/// The member that `method_exists($object, 'name')`, `new ReflectionProperty(A::class, 'name')`
++/// and the like name.
++pub(super) fn emit_member_named_in_arguments(
++    function: &str,
++    arguments: &ArgumentList<'_>,
++    content: &str,
++    spans: &mut Vec<SymbolSpan>,
++    string_callables: &mut Vec<(SymbolSpan, (u32, u32))>,
++) {
++    let member = match function.to_ascii_lowercase().as_str() {
++        "method_exists" | "reflectionmethod" => NamedMember::Method,
++        "property_exists" | "reflectionproperty" => NamedMember::Property,
++        "reflectionclassconstant" | "reflectionenumunitcase" | "reflectionenumbackedcase" => {
++            NamedMember::Constant
++        }
++        _ => return,
++    };
++    let mut values = arguments.arguments.iter().map(|a| a.value());
++    if let (Some(first), Some(second)) = (values.next(), values.next()) {
++        emit_named_member(first, second, member, content, spans, string_callables);
++    }
++}
++
++/// The same for `(new ReflectionClass(A::class))->getMethod('name')`.
++pub(super) fn emit_member_of_a_reflection(
++    object: &Expression<'_>,
++    method: &str,
++    arguments: &ArgumentList<'_>,
++    content: &str,
++    spans: &mut Vec<SymbolSpan>,
++    string_callables: &mut Vec<(SymbolSpan, (u32, u32))>,
++) {
++    let member = match method.to_ascii_lowercase().as_str() {
++        "getmethod" | "hasmethod" => NamedMember::Method,
++        "getproperty" | "hasproperty" => NamedMember::Property,
++        "getconstant" | "hasconstant" | "getreflectionconstant" | "getcase" => {
++            NamedMember::Constant
++        }
++        _ => return,
++    };
++    let mut object = object;
++    while let Expression::Parenthesized(inner) = object {
++        object = inner.expression;
++    }
++    let Expression::Instantiation(new) = object else {
++        return;
++    };
++    let class = expr_to_subject_text(new.class);
++    let is_reflection = ["ReflectionClass", "ReflectionObject", "ReflectionEnum"]
++        .iter()
++        .any(|name| class.trim_start_matches('\\').eq_ignore_ascii_case(name));
++    let given = new.argument_list.as_ref();
++    if is_reflection
++        && let Some(first) = given.and_then(|list| list.arguments.first())
++        && let Some(second) = arguments.arguments.first()
++    {
++        let (first, second) = (first.value(), second.value());
++        emit_named_member(first, second, member, content, spans, string_callables);
++    }
++}
++
++fn emit_named_member(
++    first: &Expression<'_>,
++    second: &Expression<'_>,
++    member: NamedMember,
++    content: &str,
++    spans: &mut Vec<SymbolSpan>,
++    string_callables: &mut Vec<(SymbolSpan, (u32, u32))>,
++) {
+     // Second element must be a plain string literal naming a method;
+     // anything else (`[$a, 'some text']`) is data, not a callable.
+     let Some((member_name, _, inner_end)) = resolved_string_literal(second, content) else {
+@@ -100,18 +180,63 @@ pub(super) fn try_emit_array_callable_span(
+     }
+     let subject_text = SubjectText::new(text, start, end, content);
+ 
+-    let span = array_callable_span(
++    let mut span = array_callable_span(
+         subject_text,
+         member_name,
+         inner_end - member_name.len(),
+         is_static,
+     );
++    if let SymbolKind::MemberAccess { is_method_call, is_static, .. } = &mut span.kind
++        && member != NamedMember::Method
++    {
++        *is_method_call = false;
++        *is_static = member == NamedMember::Constant;
++    }
+     match held_back_from {
+         Some(array_start) => string_callables.push((span, (array_start, inner_end as u32))),
+         None => spans.push(span),
      }
  }
  
@@ -18784,7 +19955,7 @@ index f72f0db..53c66d9 100644
  /// Detect a callable string naming a static method — `'Class::method'`,
  /// as `is_callable()`, `call_user_func()`, `array_map()` and
  /// `Closure::fromCallable()` accept it — and record a span over the method
-@@ -141,6 +180,7 @@ pub(super) fn try_emit_string_callable_span(
+@@ -141,6 +266,7 @@ pub(super) fn try_emit_string_callable_span(
      let method_start = end - method.len();
      // The class half is spelled as written unless an escape changed it.
      let class_end = method_start - 2;
@@ -18792,7 +19963,7 @@ index f72f0db..53c66d9 100644
      let subject = SubjectText::new(subject, start as u32, class_end as u32, content);
      string_callables.push((
          array_callable_span(subject, method, method_start, true),
-@@ -148,6 +188,23 @@ pub(super) fn try_emit_string_callable_span(
+@@ -148,6 +274,23 @@ pub(super) fn try_emit_string_callable_span(
      ));
  }
  
@@ -18913,6 +20084,37 @@ index c7277f5..ae70036 100644
  /// The call a partial application `pa` makes when it is invoked, given the
  /// arguments the wrapped call receives as `args_text`.
  fn lower_invoked_callable(pa: &PartialApplication<'_>, args_text: String) -> Option<SubjectExpr> {
+diff --git a/src/symbol_map/map.rs b/src/symbol_map/map.rs
+index 935727b..da97862 100644
+--- a/src/symbol_map/map.rs
++++ b/src/symbol_map/map.rs
+@@ -634,8 +634,16 @@ impl SymbolMap {
+     pub(crate) fn declaring_variable_scope(&self, var_name: &str, offset: u32) -> u32 {
+         let scope_start = self.find_variable_scope(var_name, offset);
+         let mut cur = scope_start;
++        // Whether the last closure left takes the variable from outside.
++        let mut captured = false;
+         while cur != 0 {
+-            let has_def = self.var_def_run(cur, var_name).iter().any(|&index| {
++            // `use ($x)` is the outer variable's, also when the body assigns it again.
++            let by_use = self
++                .var_def_run(cur, var_name)
++                .iter()
++                .any(|&index| self.var_defs[index as usize].kind == VarDefKind::ClosureCapture);
++            captured = by_use || self.is_arrow_fn_scope(cur);
++            let has_def = !by_use && self.var_def_run(cur, var_name).iter().any(|&index| {
+                 !matches!(
+                     self.var_defs[index as usize].kind,
+                     VarDefKind::ClosureCapture
+@@ -654,7 +662,7 @@ impl SymbolMap {
+             }
+             cur = parent;
+         }
+-        scope_start
++        if captured { cur } else { scope_start }
+     }
+ 
+     /// The name token offset of the named function-like that declares the
 diff --git a/src/symbol_map/span.rs b/src/symbol_map/span.rs
 index 83043d3..406b7ca 100644
 --- a/src/symbol_map/span.rs
@@ -18961,7 +20163,7 @@ index 139ace2..e98c7a5 100644
  }
  
 diff --git a/src/text_position.rs b/src/text_position.rs
-index 9748fdf..7d41b6e 100644
+index 9748fdf..cec19f4 100644
 --- a/src/text_position.rs
 +++ b/src/text_position.rs
 @@ -31,29 +31,28 @@ pub(crate) fn ranges_overlap(a: &Range, b: &Range) -> bool {
@@ -19006,6 +20208,32 @@ index 9748fdf..7d41b6e 100644
  /// Whether the byte at `i` is the last byte of a line terminator.
  ///
  /// The LSP specification ends a line at `\n`, `\r\n` or a bare `\r`. The
+@@ -315,6 +314,25 @@ pub(crate) fn find_line_end(content: &str, offset: usize) -> usize {
+         .map_or(bytes.len(), |i| i + 1)
+ }
+ 
++/// Where something can be inserted below what ends at `end`: the next line, or right there if more
++/// code follows on the same one.
++pub(crate) fn below(content: &str, end: usize) -> usize {
++    let line_end = find_line_end(content, end);
++    let rest = content[end..line_end].trim();
++    if rest.is_empty() || rest.starts_with("//") { line_end } else { end }
++}
++
++/// The lines of the code from `start` to `end` if nothing else is on them, or only that code.
++pub(crate) fn own_lines(content: &str, start: usize, end: usize) -> (usize, usize) {
++    let (line_start, line_end) = (find_line_start(content, start), find_line_end(content, end));
++    let after = content[end..line_end].trim();
++    if content[line_start..start].trim().is_empty() && (after.is_empty() || after.starts_with("//")) {
++        (line_start, line_end)
++    } else {
++        (start, end)
++    }
++}
++
+ /// Convert an LSP `Position` (line, character) to a byte offset in
+ /// `content`.
+ ///
 diff --git a/src/toposort.rs b/src/toposort.rs
 index 181425f..20580b6 100644
 --- a/src/toposort.rs

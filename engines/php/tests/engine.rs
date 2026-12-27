@@ -14,6 +14,8 @@ struct Engine {
     from: BufReader<ChildStdout>,
     root: PathBuf,
     next: u64,
+    /// What the engine told beside its answers.
+    notes: Vec<String>,
 }
 
 impl Engine {
@@ -34,7 +36,7 @@ impl Engine {
             .spawn()
             .unwrap();
         let (to, from) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
-        let mut e = Engine { child, to, from, root, next: 0 };
+        let mut e = Engine { child, to, from, root, next: 0, notes: Vec::new() };
         let uri = e.uri("");
         e.ask("initialize", json!({"processId": null, "clientInfo": {"name": "semadex"}, "rootUri": uri, "workspaceFolders": [{"uri": uri, "name": "x"}],
             "capabilities": {"workspace": {"workspaceEdit": {"documentChanges": true, "resourceOperations": ["create", "rename", "delete"]}}, "window": {"workDoneProgress": true}, "textDocument": {"diagnostic": {},
@@ -81,6 +83,9 @@ impl Engine {
                     Some(e) => Err(e.to_owned()),
                     None => Ok(v["result"].clone()),
                 };
+            }
+            if v["method"] == "semadex/note" {
+                self.notes.push(v["params"]["message"].as_str().unwrap().to_owned());
             }
             // The engine asks for settings and for progress tokens.
             if v.get("method").is_some() && v.get("id").is_some() {
@@ -2397,6 +2402,73 @@ fn small_refactorings_keep_what_the_code_does() {
 }
 
 #[test]
+fn a_variable_that_is_used_by_its_name_keeps_it() {
+    let code = r#"<?php
+function a() { $abc = 1; return compact('abc') + ["${abc}"]; }
+function b() { $abc = 1; $b = 'abc'; return $$b; }
+function c() { $abc = 1; return ${'abc'}; }
+function d() { $abc = 1; return get_defined_vars(); }
+function e() { global $abc; return $abc; }
+function f(array $r) { $abc = 1; extract($r); return $abc; }
+function g() { $abc = 1; $f = function () { $b = 'x'; return $$b; }; return $f() . $abc; }
+"#;
+    let mut e = Engine::new("byname", &[COMPOSER, ("src/a.php", code)]);
+    e.open("src/a.php");
+    let uri = e.uri("src/a.php");
+    let mut told = Vec::new();
+    for line in 1..8 {
+        let at = code.lines().nth(line).unwrap().find("$abc").unwrap() + 1;
+        let given = e.try_ask("textDocument/rename", json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": at}, "newName": "$new"}));
+        told.push(given.map_or_else(|why| why, |edits| edits.to_string().matches("newText").count().to_string()));
+    }
+    for (line, why) in [(1, "line 3 can use `$abc`"), (2, "line 4 can use `$abc`"), (3, "line 5 can use `$abc`"), (4, "`$abc` is a global variable (line 6)")] {
+        assert!(told[line].contains(why), "{told:#?}");
+    }
+    assert_eq!([&told[0], &told[5], &told[6]], ["3", "2", "2"], "{told:#?}");
+}
+
+#[test]
+fn a_variable_becomes_a_property_wherever_it_is_named() {
+    let code = r#"<?php
+class Shop {
+    public function a(): string {
+        $x = 'strlen';
+        $n = $x('a');
+        return "$x and {$x}" . $n . $this->$x() . self::$x();
+    }
+    public static function b(): string {
+        $y = 'strlen';
+        return $y('a') . new $y();
+    }
+    public static function c(): string {
+        $z = 'text';
+        return "a $z";
+    }
+}
+class Lost extends \Exception {
+    protected $message = 'lost';
+    protected $where = 'here'; private $p = 'where';
+    private function d() { $n = $this->p; return $this->$n; }
+}
+"#;
+    let mut e = Engine::new("property", &[COMPOSER, ("src/a.php", code)]);
+    e.open("src/a.php");
+    let mut edits = refactor(&mut e, "src/a.php", (3, 9), "Convert $x to instance", None).unwrap();
+    edits.retain(|t| !t.contains("private"));
+    assert_eq!(edits, ["a.php:4: $this->x", "a.php:5: ($this->x)", "a.php:6: $this->x", "a.php:6: {$this->x}", "a.php:6: {$this->x}", "a.php:6: {$this->x}"]);
+    let mut edits = refactor(&mut e, "src/a.php", (8, 9), "Convert $y to static", None).unwrap();
+    edits.retain(|t| !t.contains("private"));
+    assert_eq!(edits, ["a.php:10: (self::$y)", "a.php:10: self::$y", "a.php:9: self::$y"]);
+    assert!(!offers(&mut e, "src/a.php", (12, 9), (12, 9), "Convert $z to static"));
+    let edits = refactor(&mut e, "src/a.php", (19, 28), "Inline variable $n", None).unwrap();
+    assert!(edits.contains(&"a.php:20: {$this->p}".to_owned()), "{edits:?}");
+    // The final one of `Exception`.
+    assert!(!offers(&mut e, "src/a.php", (17, 16), (17, 16), "Generate getter"));
+    assert!(offers(&mut e, "src/a.php", (17, 16), (17, 16), "Generate setter"));
+    assert!(offers(&mut e, "src/a.php", (18, 16), (18, 16), "Generate getter"));
+}
+
+#[test]
 fn a_change_in_one_file_reaches_the_others() {
     let class = |body: &str| format!("<?php\nnamespace App;\nclass Box {{\n    {body}\n}}\n");
     let user = "<?php\nnamespace App;\nclass User { function go(Box $b) { $b->make()->open(); } }\nclass Lid { function open() {} }\n";
@@ -2521,6 +2593,31 @@ call_user_func('App\Mail\Mailer::send');
         assert!(edit.contains(&format!("\"newText\":\"{new}\"")), "{new}: {edit}");
     }
     assert!(!edit.contains("Nope"));
+}
+
+#[test]
+fn a_member_named_for_reflection_is_a_usage() {
+    let code = r#"<?php
+class Box {
+    private array $list = [];
+    const TOP = 1;
+    public function open() {}
+}
+function look(Box $b) {
+    method_exists($b, 'open'); method_exists('Box', 'open'); new ReflectionMethod(Box::class, 'open'); new \ReflectionMethod('Box::open');
+    (new ReflectionClass($b))->getMethod('open'); (new ReflectionClass(Box::class))->hasMethod('open'); method_exists($b, 'shut');
+    property_exists($b, 'list'); property_exists(Box::class, 'list'); new ReflectionProperty(Box::class, 'list'); (new ReflectionClass(Box::class))->getProperty('list');
+    new ReflectionClassConstant(Box::class, 'TOP'); (new ReflectionClass(Box::class))->getConstant('TOP');
+}
+"#;
+    let mut e = Engine::new("reflection", &[COMPOSER, ("src/a.php", code)]);
+    assert_eq!(e.errors("src/a.php"), Vec::<String>::new());
+    let uri = e.uri("src/a.php");
+    for (line, name, new, count) in [(4, "open", "begin", 7), (2, "list", "rows", 5), (3, "TOP", "MAX", 3)] {
+        let at = json!({"line": line, "character": code.lines().nth(line).unwrap().find(name).unwrap()});
+        let edits = e.ask("textDocument/rename", json!({"textDocument": {"uri": uri}, "position": at, "newName": new}));
+        assert_eq!(edits.to_string().matches(new).count(), count, "{name}: {edits:#}");
+    }
 }
 
 /// It is a variable of the constructor and a property at once.
@@ -3553,4 +3650,128 @@ fn what_php_brings_can_be_asked_for_by_name() {
     let told = e.try_ask("textDocument/rename", json!({"textDocument": {"uri": place["uri"]}, "position": place["range"]["start"], "newName": "Other"})).unwrap_err();
     assert!(told.contains("a part of PHP"), "{told}");
     assert!(e.errors("src/a.php").is_empty());
+}
+
+#[test]
+fn what_the_project_does_not_declare_keeps_its_name() {
+    let code = r#"<?php
+interface Shown { public function show(): string; }
+class Magic { public function __call($n, $a) { return $n; } }
+function own(Magic $m, $any): string { return strtoupper('a') . PHP_EOL . $m->ghost() . $any->show(); }
+echo (new ArrayObject([]))->count(), \Gone\f(), Gone::X;
+echo (new class implements Shown { public function show(): string { return 'a'; } })->SHOW();
+$all = 0; $by = 2;
+$add = function (int $i) use (&$all, $by) { $all += $i * $by; $by = 1; };
+$add(3); echo $all, (fn() => $by)();
+"#;
+    let mut e = Engine::new("notown", &[COMPOSER, ("src/a.php", code)]);
+    e.open("src/a.php");
+    let uri = e.uri("src/a.php");
+    let mut rename = |line: usize, word: &str, to: &str| {
+        let at = code.lines().nth(line).unwrap().find(word).unwrap() + 1;
+        let place = json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": at}, "newName": to});
+        let given = e.try_ask("textDocument/rename", place);
+        given.map_or_else(|why| why, |edits| edits.to_string().matches("newText").count().to_string())
+    };
+    for (line, word, why) in [
+        (3, "strtoupper", "PHP has it built in"),
+        (3, "PHP_EOL", "PHP has it built in"),
+        (3, "ghost", "was not renamed"),
+        (4, "ArrayObject", "PHP has it built in"),
+        (4, "count", "PHP has it built in"),
+        (4, "f()", "not declared in this project"),
+        (4, "X", "was not renamed"),
+    ] {
+        let told = rename(line, word, "zz");
+        assert!(told.contains(why), "{word}: {told}");
+    }
+    // A closure's variable is the one outside, wherever the rename starts.
+    let last = |line: usize, word: &str| code.lines().nth(line).unwrap()[..].find(word).unwrap();
+    assert!(last(7, "$by") > 0);
+    for (line, word, count) in [(6, "$all", "4"), (7, "$all", "4"), (6, "$by", "5"), (7, "$by;", "5"), (7, "$by)", "5"), (8, "$by", "5")] {
+        assert_eq!(rename(line, word, "$new"), count, "{line} {word}");
+    }
+    assert_eq!(rename(1, "show", "zz"), "3", "the call in other letters too");
+    let notes = e.notes.join("\n");
+    assert!(notes.contains("may be uses of `show` too") && notes.contains("src/a.php:4"), "{notes}");
+}
+
+#[test]
+fn a_rename_of_what_overrides_starts_at_the_top() {
+    let code = r#"<?php
+class A { const K = 1; public $p = 1; public static $s = 1; function m() { return static::K . static::$s . $this->p; } }
+class B extends A { const K = 2; public $p = 2; public static $s = 2; function m() { return parent::m() . self::K . $this->p; } }
+class C extends A { const K = 3; public $p = 3; public static $s = 3; function m() { return 5; } }
+function f(A $a, B $b, C $c) { return $a->m() . $b->m() . $c->m() . $a->p . $b->p . B::K . C::K . B::$s; }
+class E extends Exception { protected $message = 'x'; }
+function tag($x) { return compact('x'); }
+echo array_map('tag', [1]), tag(2);
+function g($l) { extract($l); return $found; }
+"#;
+    let mut e = Engine::new("toprename", &[COMPOSER, ("src/a.php", code)]);
+    e.open("src/a.php");
+    let uri = e.uri("src/a.php");
+    let mut rename = |line: usize, word: &str, to: &str| {
+        let at = code.lines().nth(line).unwrap().find(word).unwrap() + word.len() - 1;
+        let place = json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": at}, "newName": to});
+        e.try_ask("textDocument/rename", place).map(|edits| edits.to_string().matches("newText").count())
+    };
+    for (word, count) in [("const K", 7), ("public $p", 7), ("static $s", 5), ("function m", 7)] {
+        let to = if word.contains('$') { "$zz" } else { "zz" };
+        assert_eq!([1, 2, 3].map(|line| rename(line, word, to)), [Ok(count), Ok(count), Ok(count)], "{word}");
+    }
+    assert!(rename(5, "$message", "$zz").unwrap_err().contains("overrides `Exception::$message`"));
+    assert!(rename(8, "$found", "$zz").unwrap_err().contains("`extract()` on line 9"));
+    assert_eq!(rename(6, "$x", "$zz"), Ok(2));
+    assert_eq!(rename(6, "function tag", "zz"), Ok(2));
+    let notes = e.notes.join("\n");
+    for told in ["it overrides `A::K`", "`compact()` on line 7 now makes an array with another key", "`tag` also stands in strings, which were not changed and may mean it: src/a.php:8"] {
+        assert!(notes.contains(told), "{told}: {notes}");
+    }
+}
+
+#[test]
+fn a_namespace_moves_its_folder_and_composer_json() {
+    let price = "<?php\nnamespace Shop\\Model;\ninterface Priced { const FREE = 0; }\n";
+    let book = "<?php
+namespace Shop\\Model;
+class Book implements Priced {
+    public function __construct(private int $price = self::FREE) {}
+    public static function free(): static { return new static(); }
+    public function kind(Kind $k): string { return $k->name . $this->price; }
+    public function price(): int { return $this->price; }
+}
+enum Kind { case Paper; }
+class Note extends Book { public function a(): int { return $this->price() + self::FREE; } }
+";
+    let mut e = Engine::new("spaces", &[
+        ("composer.json", r#"{"autoload": {"psr-4": {"Shop\\": "src/"}}, "scripts": {"x": "Shop\\Model\\Book::free"}}"#),
+        ("src/Model/Priced.php", price),
+        ("src/Model/Book.php", book),
+        ("main.php", "<?php\nuse Shop\\Model\\Book;\n$log = [];\n$one = Book::free();\necho count($log);\nfunction f() { global $log; $log[] = 1; }\n"),
+    ]);
+    let file = e.uri("src/Model/Book.php");
+    e.open("src/Model/Book.php");
+    let at = |line: usize, word: &str| json!({"line": line, "character": book.lines().nth(line).unwrap().find(word).unwrap()});
+    // `self::FREE` is the constant of the interface, not the method `free()`.
+    let declared = e.ask("textDocument/definition", json!({"textDocument": {"uri": file}, "position": at(3, "FREE")}));
+    assert!(declared.to_string().contains("Priced.php"), "{declared}");
+    let mut rename = |place: Value, to: &str| {
+        let edit = e.ask("textDocument/rename", json!({"textDocument": {"uri": file}, "position": place, "newName": to}));
+        edit["documentChanges"].as_array().cloned().unwrap_or_default()
+    };
+    let steps = rename(at(1, "Model"), "Item");
+    assert_eq!(steps.last().unwrap()["kind"], "rename", "{steps:?}");
+    assert!(steps[..steps.len() - 1].iter().all(|s| s["edits"].is_array() && !s.to_string().contains("src/Item")), "{steps:?}");
+    let steps = rename(at(1, "Shop"), "Store");
+    let composer = steps.iter().find(|s| s.to_string().contains("composer.json")).expect("composer.json changes");
+    assert_eq!(composer["edits"].as_array().unwrap().len(), 2, "{composer}");
+    rename(at(8, "Paper"), "Print");
+    let notes = e.notes.join("\n");
+    assert!(notes.contains("run `composer dump-autoload`") && notes.contains("read here: src/Model/Book.php:6"), "{notes}");
+    // A function takes this one by `global`, so its value can't stand in its place.
+    e.open("main.php");
+    let (at, uri) = (json!({"line": 2, "character": 0}), e.uri("main.php"));
+    let offered = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": uri}, "range": {"start": at, "end": at}, "context": {"diagnostics": []}}));
+    assert!(!offered.to_string().contains("Inline variable"), "{offered}");
 }

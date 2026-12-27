@@ -73,6 +73,12 @@ List every change to engine code here, so upstream fixes can still be merged.
   unchanged only gets its parse back, and whatever goes through all files (`Backend::indexed_uris`) sees sleeping
   ones too.
   A class named in a string (`ClassRefContext::InString`) is a usage of it, and a rename changes it.
+  Members named for `method_exists` and Reflection are usages (`symbol_map/extraction/expressions/string_names.rs`), and a
+  variable that is used by its name isn't renamed (`used_by_its_name` in `rename/prepare.rs`).
+  `not_own_refusal` there refuses what the project doesn't declare, `overridden_declaration` starts at the member that the others
+  override, and `semadex/note` tells the usages that nobody can be sure of. A namespace renamed at its line changes the files before
+  its folder moves, and `composer.json` (`rename/namespace/mod.rs`). `declaring_class_of_kind` in `definition/member/mod.rs` keeps a
+  constant and a method of the same letters apart. A closure's `use ($x)` is the outer variable (`declaring_variable_scope`).
   Time and memory have limits where a file could use any amount: how many statements the types inside one expression may
   read (`INFERENCE_STATEMENTS` in `type_engine/mod.rs`), how many array keys and written-out values a type keeps
   (`php_type/normalize.rs`), and how long a constant expression may be (`rhs_resolution/scalar_fold.rs`). An answer that hit one
