@@ -1,5 +1,6 @@
 # Runs inside GDB: what `calls.py` needs from it.
 import struct as semadex_struct
+import sys as semadex_sys
 from itertools import islice as semadex_first
 
 
@@ -7,6 +8,7 @@ class SemadexGdb:
     def __init__(self):
         self.results = 0
         self.known = {}
+        self.busy = False
         # Memory of the program that is ours: where it starts, and how much is left.
         self.room = (0, 0)
         gdb.events.new_objfile.connect(lambda _: self.forget())
@@ -16,7 +18,9 @@ class SemadexGdb:
         self.room = (0, 0)
 
     def name(self, t):
-        return str(t.strip_typedefs()).replace("*const ", "*mut ")
+        # To GDB `usize` is another word for `u64`.
+        own = t if t.name in ("usize", "isize") else t.strip_typedefs()
+        return str(own).replace("*const ", "*mut ")
 
     def size(self, t):
         return 0 if t.code == gdb.TYPE_CODE_VOID else t.sizeof
@@ -51,10 +55,11 @@ class SemadexGdb:
 
     def data(self, v):
         t = v.type.strip_typedefs()
-        if v.address is not None:
-            return bytes(gdb.selected_inferior().read_memory(int(v.address), t.sizeof))
         if hasattr(v, "bytes"):
             return bytes(v.bytes)
+        # An array that is not in memory would be put there to have an address.
+        if t.code != gdb.TYPE_CODE_ARRAY and v.address is not None:
+            return bytes(gdb.selected_inferior().read_memory(int(v.address), t.sizeof))
         if t.code == gdb.TYPE_CODE_FLT:
             return semadex_struct.pack("<f" if t.sizeof == 4 else "<d", float(v))
         if t.code == gdb.TYPE_CODE_ARRAY:
@@ -73,9 +78,8 @@ class SemadexGdb:
 
     def address(self, v):
         """Where a value is. One that a function returned gets a place that is never freed."""
-        if v.address is not None:
-            return int(v.address)
-        return self.place(self.data(v))
+        at = self.alone(lambda: v.address) if v.type.strip_typedefs().code == gdb.TYPE_CODE_ARRAY else v.address
+        return int(at) if at is not None else self.place(self.data(v))
 
     def place(self, data):
         size = max(len(data), 1) + 15 & ~15
@@ -129,27 +133,75 @@ class SemadexGdb:
             text = format(number, ".17g") if kind == "f" else str(number % (1 << 64))
             given.append(text if kind != "f" or semadex_re.search(r"[.e]", text) else text + ".0")
         code = "(%d as fn(%s) -> %s)(%s)" % (address, ", ".join(takes), gives, ", ".join(given))
-        on = [b for b in gdb.breakpoints() if b.enabled]
-        before = gdb.parameter("unwind-on-signal")
-        try:
-            # A stop inside of it would leave the program there.
-            for b in on:
-                b.enabled = False
-            gdb.execute("set unwind-on-signal on")
-            got = gdb.parse_and_eval(code)
-        except gdb.error as e:
-            said = str(e)
-            if "signal" in said or "exited" in said:
-                said = "the function panicked or crashed; the program is back where it stopped"
-            raise SemadexRefused(said) from None
-        finally:
-            gdb.execute("set unwind-on-signal %s" % ("on" if before else "off"))
-            for b in on:
-                b.enabled = True
+        got = self.alone(lambda: gdb.parse_and_eval(code))
         if not returned:
             return []
         data = self.data(got)
         return [data] if len(returned) == 1 else [data[:8], data[8:]]
+
+    def alone(self, run):
+        """Runs a function of the program while nothing else happens in it."""
+        # A stop inside of it would leave the program there.
+        on = [b for b in gdb.breakpoints() if b.enabled]
+        heard = self.listeners()
+        wanted = {"unwind-on-signal": "on", "schedule-multiple": "off"}
+        if self.has("direct-call-timeout") and self.has("unwind-on-timeout"):
+            # The others stand still. What waits for one of them is given up.
+            wanted.update({"direct-call-timeout": "10", "unwind-on-timeout": "on", "scheduler-locking": "on"})
+        shown = lambda v: {True: "on", False: "off", None: "unlimited"}.get(v, v)
+        before = {k: shown(gdb.parameter(k)) for k in wanted}
+        gone = []
+        self.busy = True
+        try:
+            for registry, f in heard:
+                registry.disconnect(f)
+                gone.append((registry, f))
+            for b in on:
+                b.enabled = False
+            for k, v in wanted.items():
+                gdb.execute("set %s %s" % (k, v), to_string=True)
+            return run()
+        except gdb.error as e:
+            said = str(e)
+            if "imeout" in said or "timed out" in said:
+                said = "the function took longer than 10 seconds and was given up; perhaps it waits for another thread, and all others stand still"
+            elif "signal" in said or "exited" in said:
+                said = "the function panicked or crashed; the program is back where it stopped"
+            raise SemadexRefused(said) from None
+        finally:
+            for k, v in before.items():
+                gdb.execute("set %s %s" % (k, v), to_string=True)
+            for b in on:
+                b.enabled = True
+            for registry, f in gone:
+                registry.connect(f)
+            self.busy = False
+
+    def has(self, parameter):
+        try:
+            gdb.parameter(parameter)
+            return True
+        except RuntimeError:
+            return False
+
+    def listeners(self):
+        """What GDB's side of the protocol does when a program runs on: it forgets all frames and values, and tells the
+        client. With several threads it does so for a call too."""
+        out = []
+        e = gdb.events
+        for module, registry, name in (
+            ("frames", e.cont, "_clear_frame_ids"),
+            ("scopes", e.cont, "clear_scopes"),
+            ("varref", e.cont, "clear_vars"),
+            ("events", e.cont, "_cont"),
+            ("events", e.stop, "_on_stop"),
+            ("events", e.inferior_call, "_on_inferior_call"),
+        ):
+            f = getattr(semadex_sys.modules.get("gdb.dap." + module), name, None)
+            # That one has another in its place while programs that this one starts are followed.
+            if f is not None and not (name == "_on_stop" and semadex_kids["on"]):
+                out.append((registry, f))
+        return out
 
     def functions(self, name):
         """The functions of the program that end so."""
@@ -194,6 +246,12 @@ class SemadexGdb:
         t = v.type.strip_typedefs()
         if t.code == gdb.TYPE_CODE_PTR:
             return v.dereference() if int(v) and t.target().sizeof else None
+        if t.code == gdb.TYPE_CODE_STRUCT:
+            # Of an enum GDB shows only the variant that it is.
+            name = self.name(t) + "::"
+            chosen = [f for f in t.fields() if f.name and self.name(f.type).startswith(name)]
+            if len(chosen) == 1:
+                return v[chosen[0].name]
         p = gdb.default_visualizer(v)
         if p is None or not hasattr(p, "children") or getattr(p, "display_hint", lambda: None)() in ("array", "map", "string"):
             return None
@@ -232,6 +290,14 @@ class SemadexGdb:
 
     def read(self, way):
         """The value that a way into a variable leads to."""
+        if way.startswith('"') and SEMADEX_QUOTED.fullmatch(way):
+            # GDB would have the program make room for it while other threads run on.
+            data = semadex_json.loads(way).encode()
+            words = self.place(data).to_bytes(8, "little") + len(data).to_bytes(8, "little")
+            try:
+                return gdb.Value(words, gdb.lookup_type("&str"))
+            except gdb.error:
+                raise SemadexRefused("this program has no strings") from None
         try:
             return gdb.parse_and_eval(way)
         except gdb.error as e:

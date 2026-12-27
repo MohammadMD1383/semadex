@@ -10,6 +10,9 @@ import re as semadex_re
 
 SEMADEX_ASKED = {"len", "is_empty", "is_some", "is_none", "is_ok", "is_err"}
 SEMADEX_PASSED = {"unwrap", "borrow", "borrow_mut", "as_ref", "as_mut", "as_str", "as_slice", "iter", "clone", "lock", "read", "write", "deref", "get_mut"}
+# With another type than the standard library's these can be anything.
+SEMADEX_LOCKS = {"lock", "read", "write", "borrow", "borrow_mut", "get_mut", "unwrap"}
+SEMADEX_LOCK = semadex_re.compile(r"(Mutex|RwLock|Lock|Cell|Guard)[^:]*$")
 SEMADEX_LIBRARY = semadex_re.compile(r"(&|\[|\(|\*|(alloc|core|std|hashbrown)::)")
 SEMADEX_WORD = semadex_re.compile(r"\$?[^\W\d]\w*")
 SEMADEX_QUOTED = semadex_re.compile(r"\"(\\.|[^\"\\])*\"|'(\\.[^']*|[^'\\])'")
@@ -161,14 +164,15 @@ def semadex_invoke(f, given):
 
 def semadex_method(v, name, given, quiet=False):
     """Calls a method the way Rust looks for it: on the value, then on what it leads to."""
-    side, first, found = semadex_side, v, None
+    side, first, found, foreign = semadex_side, v, None, False
     for _ in range(12):
         if v is None:
             break
         t = side.name(side.type(v))
-        if quiet and SEMADEX_LIBRARY.match(t):
+        if quiet and (SEMADEX_LIBRARY.match(t) or name in SEMADEX_LOCKS and SEMADEX_LOCK.search(semadex_re.sub(r"<.*", "", t))):
             v = side.inner(v)
             continue
+        foreign = not SEMADEX_LIBRARY.match(t)
         if found is None:
             found = [f for f in side.functions(name) if f.takes]
         fits = []
@@ -195,7 +199,7 @@ def semadex_method(v, name, given, quiet=False):
             f, by_pointer = fits[0]
             return semadex_invoke(f, [side.pointer(side.address(v), f.takes[0]) if by_pointer else v] + given)
         v = side.inner(v)
-    if quiet:
+    if quiet and not (foreign and name in ("as_str", "as_slice", "iter", "len", "is_empty", "read", "write", "get_mut")):
         return NotImplemented
     raise SemadexRefused("`%s` has no method `%s` in this program. %s" % (side.name(side.type(first)), name, SEMADEX_LEFT_OUT))
 
@@ -269,13 +273,20 @@ def semadex_calls(code):
     out, i = "", 0
     while i < len(code):
         c = code[i]
-        text = SEMADEX_QUOTED.match(code, i) or semadex_re.compile(r"\d[\w.]*").match(code, i)
+        text = SEMADEX_QUOTED.match(code, i)
+        way = None
+        if text and c == '"' and code.startswith(".", text.end()):
+            way, i = semadex_side.keep(semadex_side.read(text.group())), text.end()
+            text = None
+        text = text or way is None and semadex_re.compile(r"\d[\w.]*").match(code, i)
         if text:
             out += text.group()
             i = text.end()
             continue
         m = SEMADEX_WORD.match(code, i)
-        if m:
+        if way is not None:
+            pass
+        elif m:
             way = m.group()
             i = m.end()
             while code.startswith("::", i):
@@ -328,12 +339,7 @@ def semadex_calls(code):
             inside = code[i + 1 : end].strip()
             i = end + 1
             known = not inside and (name in SEMADEX_ASKED or name in SEMADEX_PASSED)
-            try:
-                r = semadex_method(semadex_side.read(way), name, semadex_arguments(inside), known)
-            except SemadexRefused:
-                if not known:
-                    raise
-                r = NotImplemented
+            r = semadex_method(semadex_side.read(way), name, semadex_arguments(inside), known)
             if r is NotImplemented:
                 way += ".%s()" % name
             else:

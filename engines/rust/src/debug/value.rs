@@ -331,7 +331,11 @@ pub fn furthest(code: &str) -> Option<usize> {
 /// `ask` is the debugger's own evaluation. Without `parts` it follows ways into variables by itself.
 pub fn evaluate(code: &str, ask: &dyn Fn(&str) -> Result<Value, String>, parts: Option<&Parts>) -> Result<Value, String> {
     let code = code.trim();
-    let first = ask(code);
+    if code.starts_with('"') && serde_json::from_str::<String>(code).is_ok() {
+        return Ok(json!({"value": code, "type": "&str", "variablesReference": 0}));
+    }
+    // GDB has the program make room for a string, and other threads run on meanwhile.
+    let first = if code.contains('"') { Err(String::new()) } else { ask(code) };
     if first.is_ok() {
         return first;
     }
@@ -384,7 +388,11 @@ pub fn evaluate(code: &str, ask: &dyn Fn(&str) -> Result<Value, String>, parts: 
     if strings && let Some(same) = compare(&out) {
         return Ok(json!({"value": same.to_string(), "type": "bool", "variablesReference": 0}));
     }
-    if out == code { first } else { ask(&out).map_err(|_| first.err().unwrap_or_default()) }
+    match first {
+        Err(why) if !why.is_empty() && out == code => Err(why),
+        Err(why) => ask(&out).map_err(|e| if why.is_empty() { e } else { why }),
+        ok => ok,
+    }
 }
 
 /// `"a" == "b"`.

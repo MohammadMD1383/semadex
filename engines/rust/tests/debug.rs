@@ -52,7 +52,11 @@ impl Adapter {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir(root.join("src")).unwrap();
-        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"shop\"\nversion = \"0.1.0\"\nedition = \"2024\"\n").unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"shop\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
         std::fs::write(root.join("src/lib.rs"), lib).unwrap();
         std::fs::write(
             root.join("src/main.rs"),
@@ -473,6 +477,10 @@ fn gdb_shows_values_as_rust_writes_them() {
 
 fn values_look_like_rust(lldb: bool) {
     let mut a = Adapter::with(VALUES, lldb);
+    // Many projects save time so, and then there would be no variables.
+    let manifest = a.root.join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(manifest, text + "[profile.dev]\ndebug = \"line-tables-only\"\n").unwrap();
     let line = VALUES.lines().position(|l| l.ends_with("// here")).unwrap() + 1;
     a.start(&["cargo", "test", "looks"], json!([{"line": line}]));
     let s = a.event("stopped");
