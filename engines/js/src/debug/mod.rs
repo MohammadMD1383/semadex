@@ -7,6 +7,7 @@
 //! process that runs already, a signal opens it. Deno opens its own.
 
 mod browser;
+mod exceptions;
 mod running;
 pub mod source_map;
 mod websocket;
@@ -128,6 +129,8 @@ struct Process {
     socket: Option<TcpStream>,
     next: i64,
     scripts: HashMap<String, Script>,
+    /// Selected Node internal scripts (`module_job`, `task_queues`) by scriptId.
+    internal: HashMap<String, String>,
     /// V8's breakpoint ids, and ours.
     set: HashMap<String, u64>,
     /// The ones among them set in compiled files before those were loaded.
@@ -140,6 +143,8 @@ struct Process {
     pausing: bool,
     /// It stops at its first line because it was started so.
     waits: bool,
+    /// It is Deno.
+    deno: bool,
     /// It is Bun, which tells of its scripts, but does not stop before they run.
     bun: bool,
     /// Where it stops all the same, at the first line of a file, so that breakpoints can be set.
@@ -346,7 +351,8 @@ impl Adapter {
                 let has = |f: &str| p["filters"].as_array().is_some_and(|a| a.iter().any(|x| x == f));
                 self.exceptions = if has("all") { "all" } else if has("uncaught") { "uncaught" } else { "none" };
                 for i in 0..self.processes.len() {
-                    let _ = self.ask(i, "Debugger.setPauseOnExceptions", json!({"state": self.exceptions}));
+                    let state = self.exception_state(i);
+                    let _ = self.ask(i, "Debugger.setPauseOnExceptions", json!({"state": state}));
                 }
                 Ok(Value::Null)
             }
@@ -660,18 +666,33 @@ impl Adapter {
             socket: Some(socket),
             next: 1,
             scripts: HashMap::new(),
+            internal: HashMap::new(),
             set: HashMap::new(),
             early: HashSet::new(),
             frames: Vec::new(),
             step: None,
             pausing: false,
             waits: false,
+            deno: false,
             bun: false,
             firsts: HashSet::new(),
             loading: false,
             frame_id: None,
         });
         self.processes.len() - 1
+    }
+
+    /// What pause-on-exceptions mode to tell V8 for process `i`.
+    /// Node evaluates ES modules inside `ModuleJob.run`'s `try/catch`, so V8 treats uncaught ESM
+    /// throws as caught. Listening to `"all"` on Node (with `node:` and `/node_modules/` blackboxed)
+    /// lets `paused` stop on uncaught ESM throws while resuming real user catches.
+    fn exception_state(&self, i: usize) -> &'static str {
+        let p = &self.processes[i];
+        if self.exceptions == "uncaught" && p.kind == Kind::Node && !p.bun && !p.deno {
+            "all"
+        } else {
+            self.exceptions
+        }
     }
 
     fn attach(&mut self, p: &Value) {
@@ -708,6 +729,7 @@ impl Adapter {
         let name = if deno { "deno".into() } else { format!("{} {} (process {}{worker})", if bun { "bun" } else { "node" }, argv.join(" "), p["pid"]) };
         let i = self.add(Kind::Node, name, link, None, socket);
         self.processes[i].waits = deno;
+        self.processes[i].deno = deno;
         self.processes[i].bun = bun;
         self.begin(i);
         if self.guest.is_some() && !deno && !bun {
@@ -720,12 +742,13 @@ impl Adapter {
     fn begin(&mut self, i: usize) {
         let (deno, bun) = (self.processes[i].waits, self.processes[i].bun);
         self.event("thread", json!({"reason": "started", "threadId": i + 1}));
+        let state = self.exception_state(i);
         let first = [
             ("Runtime.enable", json!({})),
             ("Runtime.addBinding", json!({"name": "__semadexLog"})),
             ("Debugger.enable", json!({})),
             ("Debugger.setAsyncCallStackDepth", json!({"maxDepth": 8})),
-            ("Debugger.setPauseOnExceptions", json!({"state": self.exceptions})),
+            ("Debugger.setPauseOnExceptions", json!({"state": state})),
             // Steps go over Node's own code and that of packages.
             ("Debugger.setBlackboxPatterns", json!({"patterns": ["^node:", "/node_modules/"]})),
             ("Debugger.setInstrumentationBreakpoint", json!({"instrumentation": "beforeScriptWithSourceMapExecution"})),
@@ -814,6 +837,11 @@ impl Adapter {
 
     fn parsed(&mut self, i: usize, p: &Value) {
         let url = p["url"].as_str().unwrap_or("");
+        if url == "node:internal/modules/esm/module_job" || url == "node:internal/process/task_queues" {
+            let id = p["scriptId"].as_str().unwrap_or("").to_owned();
+            self.processes[i].internal.insert(id, url.to_owned());
+            return;
+        }
         if url.is_empty() || url.starts_with("node:") || url.starts_with("bun:") {
             return;
         }
@@ -1216,6 +1244,14 @@ impl Adapter {
             let _ = self.ask(i, "Debugger.resume", json!({}));
             return;
         }
+        if matches!(reason, "exception" | "promiseRejection")
+            && self.exceptions == "uncaught"
+            && p["data"]["uncaught"] != true
+            && !self.is_esm_uncaught(i, reason, p)
+        {
+            let _ = self.ask(i, "Debugger.resume", json!({}));
+            return;
+        }
         let mut frames = Vec::new();
         for f in p["callFrames"].as_array().into_iter().flatten() {
             let (source, line, column) = self.original(i, &f["location"]);
@@ -1293,6 +1329,84 @@ impl Adapter {
             body["hitBreakpointIds"] = json!(hit);
         }
         self.event("stopped", body);
+    }
+
+    /// Whether an exception V8 marked as caught is actually uncaught in user code and only
+    /// caught by Node's ES module loader (`ModuleJob.run`).
+    fn is_esm_uncaught(&self, i: usize, reason: &str, p: &Value) -> bool {
+        let proc = &self.processes[i];
+        let script_of = |loc: &Value| proc.scripts.get(loc["scriptId"].as_str().unwrap_or(""));
+        let internal_of = |loc: &Value| proc.internal.get(loc["scriptId"].as_str().unwrap_or("")).map(String::as_str);
+        let is_user = |s: &Script| s.path.is_some() && !s.url.contains("/node_modules/") && !s.url.ends_with("/boot.cjs");
+
+        let call_frames = p["callFrames"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let mut sync_user: Vec<(&Path, u32, u32)> = Vec::new();
+        let mut next_after_user: Option<usize> = None;
+        for (idx, f) in call_frames.iter().enumerate() {
+            let loc = &f["location"];
+            match script_of(loc) {
+                Some(s) if is_user(s) => {
+                    if let Some(path) = &s.path {
+                        sync_user.push((path.as_path(), number(&loc["lineNumber"]), number(&loc["columnNumber"])));
+                    }
+                }
+                _ if sync_user.is_empty() => continue,
+                _ => {
+                    next_after_user = Some(idx);
+                    break;
+                }
+            }
+        }
+        if sync_user.is_empty() {
+            return false;
+        }
+        let after_url = next_after_user.and_then(|idx| internal_of(&call_frames[idx]["location"]));
+        let esm_direct = after_url == Some("node:internal/modules/esm/module_job");
+        let esm_async = !esm_direct
+            && call_frames[next_after_user.unwrap_or(call_frames.len())..]
+                .iter()
+                .all(|f| internal_of(&f["location"]) == Some("node:internal/process/task_queues"))
+            && {
+                let mut found_esm = false;
+                let mut parent = &p["asyncStackTrace"];
+                'walk: while parent.is_object() {
+                    for f in parent["callFrames"].as_array().into_iter().flatten() {
+                        if internal_of(f) == Some("node:internal/modules/esm/module_job") {
+                            found_esm = true;
+                            break 'walk;
+                        }
+                        if internal_of(f) == Some("node:internal/process/task_queues") || script_of(f).is_some_and(is_user) {
+                            continue;
+                        }
+                        break 'walk;
+                    }
+                    parent = &parent["parent"];
+                }
+                found_esm
+            };
+        if !esm_direct && !esm_async {
+            return false;
+        }
+        let check_promise = reason == "promiseRejection";
+        for (path, line, col) in sync_user {
+            if exceptions::is_caught(path, line, col, check_promise) {
+                return false;
+            }
+        }
+        let mut parent = &p["asyncStackTrace"];
+        while parent.is_object() {
+            for f in parent["callFrames"].as_array().into_iter().flatten() {
+                if let Some(s) = script_of(f)
+                    && is_user(s)
+                    && let Some(path) = &s.path
+                    && exceptions::is_caught(path, number(&f["lineNumber"]), number(&f["columnNumber"]), true)
+                {
+                    return false;
+                }
+            }
+            parent = &parent["parent"];
+        }
+        true
     }
 
     /// A CommonJS module with a source map is about to run.
