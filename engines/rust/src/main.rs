@@ -604,7 +604,7 @@ impl Engine {
                     "nothing is known of this file, because Cargo does not compile it: it is no target, and no `mod` includes it",
                 ));
             }
-            if self.is_switched_off(&f, &p) {
+            if self.is_switched_off(&f, &p) || self.is_only_text(ridx, &f, &p) {
                 return Err(failure(format!("nothing is known of this place, because `cfg` switches it off.{}", builds::COVER)));
             }
         }
@@ -757,6 +757,7 @@ impl Engine {
                     && builds::names(t, &module).iter().any(|at| t[..*at].trim_end_matches("r#").trim_end().ends_with("mod"))
         };
         file.extension().is_some_and(|e| e == "rs")
+            && !self.is_opened(file)
             && !text::files_below(self.root())
                 .filter(|f| f != file && f.extension().is_some_and(|e| e == "rs"))
                 .any(|f| self.content(&f).is_ok_and(|t| includes(&t)))
@@ -780,6 +781,9 @@ impl Engine {
         let uri = d["uri"].as_str().or(d["targetUri"].as_str()).unwrap_or("").to_owned();
         let to = [&d["targetSelectionRange"], &d["range"]].into_iter().find(|r| r.is_object()).cloned().unwrap_or_default();
         let Some(other) = text::path_of(&uri) else {
+            if self.is_switched_off(&file, p) || self.is_only_text(ridx, &file, p) {
+                return Err(failure(format!("what `{name}` is here isn't known, because `cfg` switches it off.{}", builds::COVER)));
+            }
             return Err(failure(format!("what `{name}` is here isn't known, so its usages aren't either")));
         };
         if other == file && to["start"]["line"] == p["position"]["line"] {

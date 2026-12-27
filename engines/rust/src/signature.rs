@@ -414,6 +414,19 @@ pub fn edits(text: &str, places: &[usize], plan: &Plan, shown: impl Fn(usize) ->
                         return Err(format!("the argument `{gone}` at {} may do more than give a value, and would be gone", shown(at)));
                     }
                 }
+                let kept: Vec<usize> = plan.from.iter().filter_map(|f| f.as_ref().ok().copied()).collect();
+                for (n, &i) in kept.iter().enumerate() {
+                    for &j in kept[n + 1..].iter().filter(|j| **j < i) {
+                        let (one, two) = (&text[args[j + first].clone()], &text[args[i + first].clone()]);
+                        if crate::keeps::order_matters(one, two) {
+                            return Err(format!(
+                                "the arguments `{one}` and `{two}` at {} would be computed in another order, which can change what the \
+                                 program does; put the first one into a variable before the call",
+                                shown(at)
+                            ));
+                        }
+                    }
+                }
                 let mut pieces: Vec<Piece> = args[..first].iter().cloned().map(Piece::Old).collect();
                 for f in &plan.from {
                     pieces.push(match f {
@@ -665,6 +678,20 @@ fn main() {
         let call = "fn run(a: u8) {}\nfn f() { run(next()); }";
         assert!(apply(call, &all(call), "").unwrap_err().contains("may do more than give a value"));
         assert_eq!(apply("fn run(a: u8) {}\nfn f() { run(b.len()); }", &[3, 26], "").unwrap(), "fn run() {}\nfn f() { run(); }");
+        for (a, b, fine) in [
+            ("x()", "y()", false),
+            ("x()?", "y", true),
+            ("v.pop()", "v.len()", false),
+            ("next(&mut n)", "n", false),
+            ("v.pop()", "w.len()", true),
+            ("&a.b", "c.clone()", true),
+            ("|| x()", "y()", true),
+            ("{ n += 1; n }", "n", false),
+        ] {
+            let code = format!("fn run(a: u8, b: u8) {{}}\nfn f() {{ run({a}, {b}); }}");
+            let new = apply(&code, &[3, 34], "b, a");
+            assert_eq!(new.is_ok(), fine, "{a}, {b}: {new:?}");
+        }
         let types = "fn run(a: u8) {}\ncheck!(run(_): Send);";
         assert_eq!(apply(types, &all(types), "a, b: u8 = 1").unwrap_err(), "a macro reads its arguments in its own way, at line 2");
         assert_eq!(
