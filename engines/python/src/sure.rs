@@ -137,6 +137,15 @@ fn is_surely_of(v: &Value, above: &[AnyNodeRef], range: TextRange) -> bool {
     })
 }
 
+/// Whether the function's name is given something else further on: `fetch = coroutine(fetch)`. ty
+/// takes it for the function all the same.
+pub fn is_wrapped(db: &ProjectDatabase, model: &SemanticModel<'_>, func: &Expr) -> bool {
+    let Some((file, name, _)) = certainty::definition(model, func) else { return false };
+    let source = ruff_db::source::source_text(db, file);
+    let name = &source.as_str()[name];
+    source.as_str().lines().any(|l| l.trim_start().strip_prefix(name).is_some_and(|rest| rest.trim_start().strip_prefix('=').is_some_and(|r| !r.starts_with('='))))
+}
+
 fn has_star(call: &ast::ExprCall) -> bool {
     call.arguments.args.iter().any(Expr::is_starred_expr) || call.arguments.keywords.iter().any(|k| k.arg.is_none())
 }
@@ -213,7 +222,7 @@ impl<'a> Value<'a> {
     fn gives_exactly(&self, whole: &Expr, c: &ast::ExprCall, steps: usize) -> bool {
         let Some(gives) = certainty::gives(self.model, c) else { return false };
         // A method can be another one in a subclass.
-        let is_fixed = || match &*c.func {
+        let is_fixed = || !is_wrapped(self.db, self.model, &c.func) && match &*c.func {
             Expr::Attribute(a) => certainty::module(self.model, &a.value).is_some() || self.is_exact(&a.value, steps) || !certain::is_defined_again(self.db, a.attr.as_str()),
             _ => true,
         };

@@ -761,6 +761,9 @@ fn is_missing_everywhere(db: &ProjectDatabase, file: File, range: TextRange) -> 
     if says_other_than_it_gives(&model, parsed.syntax(), &attribute.value) || certainty::is_kept_by_descriptor(&model, &attribute.value, name) {
         return false;
     }
+    if matches!(&*attribute.value, Expr::Call(c) if sure::is_wrapped(db, &model, &c.func)) {
+        return false;
+    }
     // A function whose call was forgotten: nothing in the project gives anything this name.
     if certainty::is_function(&model, &attribute.value) {
         return attribute.ctx.is_load() && !name.starts_with("__") && !together(db).given.contains(name);
