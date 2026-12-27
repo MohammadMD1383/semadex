@@ -7369,3 +7369,118 @@ fn a_method_that_names_its_type_parameter_is_not_inlined() {
     );
     assert!(assist(&fx, "inline_method").is_none());
 }
+
+/// semadex: `file` after "Inline method", or why it isn't possible.
+fn inlined_statements(file: &str) -> Result<String, String> {
+    let fx = fixture(file);
+    let (_, file_id, offset) = fx.position();
+    let range = crate::FileRange {
+        file_id,
+        range: TextRange::empty(offset),
+    };
+    let refused = crate::assists::assists_and_refused(&fx.db, range).1;
+    assist(&fx, "inline_method").ok_or_else(|| {
+        refused
+            .into_iter()
+            .find(|it| it.label.contains("nline") || it.label.contains("内联"))
+            .map_or_else(|| "nothing said".to_owned(), |it| it.reason)
+    })
+}
+
+#[test]
+fn the_statements_of_a_method_go_before_its_calls() {
+    let text = inlined_statements(
+        r#"
+import java.util.List;
+
+class Main {
+    private int total;
+    private static int calls;
+
+    private int $0sum(List<Integer> values, int start) {
+        // Adds them up.
+        int total = start; // from here
+        for (int value : values) {
+            total += value;
+        }
+        calls++;
+
+        return total + this.total;
+    }
+
+    int one(List<Integer> list) {
+        int found = sum(list, 0);
+        return found;
+    }
+
+    int two(List<Integer> list, int total) {
+        if (total > 0)
+            return sum(list, total * 2) * 3;
+        for (int value : list) {
+            System.out.println(sum(list, value));
+        }
+        sum(list, 1);
+        return 0;
+    }
+}
+"#,
+    );
+    assert_eq!(text.as_deref(), Ok(""));
+    let text = inlined_statements(
+        r#"
+class Main {
+    int size;
+
+    static void $0show(String text, long count) {
+        String shown = text.trim();
+        Runnable later = () -> System.out.println(shown + count);
+        later.run();
+    }
+
+    void f(String s, int size) {
+        String shown = "";
+        show(s, size);
+        while (size-- > 0) show(s + shown, 1);
+    }
+
+    static { show("a", 2L); }
+}
+"#,
+    );
+    assert_eq!(text.as_deref(), Ok(""));
+}
+
+#[test]
+fn why_a_method_cannot_be_inlined_is_said() {
+    let reason = |method: &str, user: &str| {
+        inlined_statements(&format!(
+            "class Main {{
+    int size;
+    {method}
+    {user}
+}}
+"
+        ))
+        .unwrap_or_else(|why| why)
+    };
+    let two = "private int $0m(int a) { int b = a + 1; size = b; return b; }";
+    let all = [
+        reason("private int $0m(int a) { if (a > 1) return 1; return 2; }", "int f() { return m(1); }"),
+        reason("int $0m(int a) { int b = a; return b; }", "int f() { return m(1); }"),
+        reason("private int $0m(int a) { int b = a; return b > 1 ? m(b) : 1; }", "int f() { return m(1); }"),
+        reason("private int $0m(int... a) { int b = a.length; return b; }", "int f() { return m(1); }"),
+        reason(two, "int f() { return size + m(1); }"),
+        reason(two, "boolean f(boolean c) { return c && m(1) > 0; }"),
+        reason(two, "void f() { while (m(1) > 0) { } }"),
+        reason(two, "java.util.function.IntSupplier f() { return () -> m(1); }"),
+        reason(two, "java.util.function.IntUnaryOperator f() { return this::m; }"),
+        reason(two, "int f(Main other) { return other.m(1); }"),
+        reason(two, "int g = m(1);"),
+        reason(two, "int f() { return m(1) + m(2); }"),
+        reason(two, ""),
+        reason("private <T> T $0m(T a) { T b = a; return b; }", "String f() { return m(null); }"),
+        reason("private void $0m() { size++; throw new IllegalStateException(); }", "int f() { m(); return 1; }"),
+    ];
+    expect![[r#""#]].assert_eq(&all.join("
+"));
+}

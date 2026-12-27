@@ -28,6 +28,7 @@ mod exceptions;
 mod extract_interface;
 mod fields;
 mod fixes;
+mod inline_statements;
 mod intentions;
 mod introduce;
 mod invert_boolean;
