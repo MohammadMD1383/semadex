@@ -95,11 +95,14 @@ fn is_member(ws: &Workspace, file: &Path, start: (u64, u64), name: &str) -> Resu
     s.open(file)?;
     let tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(file)}}))?;
     let Some(d) = workspace::declaration_at(&tree, start) else { return Ok(false) };
-    let extension = || matches!(file.extension().and_then(|e| e.to_str()), Some("kt" | "kts"));
+    let is = |all: &[&str]| file.extension().and_then(|e| e.to_str()).is_some_and(|e| all.contains(&e));
+    // Whatever a module of Python declares is used behind the module's name.
+    let of_module = || is(&["py", "pyi"]) && tree.as_array().is_some_and(|all| all.iter().any(|t| t == d));
     // Methods, properties, fields, and Kotlin's extensions, which are functions.
     let fits = match d["kind"].as_u64() {
         Some(6..=8) => true,
-        Some(12) => extension(),
+        Some(12) if is(&["kt", "kts"]) => true,
+        Some(5 | 12..=14) => of_module(),
         _ => false,
     };
     Ok(fits && workspace::last_part(workspace::name_of(d)).trim_matches('`').trim_start_matches('$') == name)
