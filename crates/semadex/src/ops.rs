@@ -1528,8 +1528,14 @@ impl Call<'_> {
         if !declaration.is_null() {
             self.refuse_foreign_uses(&s, &path, &declaration)?;
         }
-        // Calls that no engine knows for sure keep the old arguments. Known ones may be right as they are.
-        if start == end && a["title"].as_str().is_some_and(|t| t.starts_with("Change the parameters") || t.starts_with("Change") && t.contains("signature")) {
+        // Usages that no engine knows for sure stay as they are when a declaration changes or goes. Those that it does
+        // know may be right as they are.
+        let changes_usages = |title: &str| {
+            let title = title.to_lowercase();
+            const WORDS: [&str; 10] = ["signature", "parameters", "delete", "inline", "static", "into a", "push ", "pull ", "private", "protected"];
+            !title.starts_with("extract") && WORDS.iter().any(|w| title.contains(w))
+        };
+        if start == end && a["kind"].as_str().is_some_and(|k| k.starts_with("refactor")) && a["title"].as_str().is_some_and(changes_usages) {
             self.missed(self.lines_changed(&a["edit"]), "changed");
         }
         let parts = a["data"]["java"].as_array().cloned().unwrap_or_default();
