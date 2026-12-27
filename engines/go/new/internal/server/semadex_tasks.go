@@ -20,7 +20,9 @@ import (
 	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/golang"
 	"golang.org/x/tools/gopls/internal/protocol"
+	"golang.org/x/tools/gopls/internal/util/pathutil"
 	"golang.org/x/tools/internal/jsonrpc2"
+	"golang.org/x/tools/internal/moremaps"
 )
 
 type taskAnswer struct {
@@ -51,6 +53,7 @@ func SemadexTasks(svr protocol.Server, next jsonrpc2.Handler) jsonrpc2.Handler {
 			"tests":          s.testsTask,
 			"coverage":       s.coverageTask,
 			"api-diff":       s.apiTask,
+			"package-api":    s.packageTask,
 			"profile":        s.profileTask,
 			"find":           s.findTask,
 			"replace":        s.replaceTask,
@@ -59,7 +62,7 @@ func SemadexTasks(svr protocol.Server, next jsonrpc2.Handler) jsonrpc2.Handler {
 		if task == nil {
 			return reply(ctx, nil, fmt.Errorf("unknown task %q", p.Task))
 		}
-		if views := s.session.Views(); slices.Contains([]string{"tests", "coverage", "api-diff", "profile"}, p.Task) && len(views) > 0 &&
+		if views := s.session.Views(); slices.Contains([]string{"tests", "coverage", "api-diff", "package-api", "profile"}, p.Task) && len(views) > 0 &&
 			!slices.ContainsFunc(views, func(v *cache.View) bool { return v.Type() != cache.GoPackagesDriverView }) {
 			return reply(ctx, nil, refusal(s, errors.New("this needs the go command, and only Bazel knows this project; `run test -- //lib/...` runs its tests")))
 		}
@@ -71,24 +74,43 @@ func SemadexTasks(svr protocol.Server, next jsonrpc2.Handler) jsonrpc2.Handler {
 	}
 }
 
-// inGraphs calls do with the graph of each view.
-func (s *server) inGraphs(ctx context.Context, do func(root string, g *golang.SemadexGraph)) error {
-	if len(s.session.Views()) == 0 {
-		return errors.New("no Go project is open")
+// graph returns the graph of all modules of the project, and the folder of the project.
+func (s *server) graph(ctx context.Context) (root string, _ *golang.SemadexGraph, _ error) {
+	views := s.usualViews()
+	if len(views) == 0 {
+		return "", nil, errors.New("no Go project is open")
 	}
-	for _, v := range s.usualViews() {
-		snapshot, release, err := v.Snapshot()
-		if err != nil {
-			return err
+	root = views[0].Folder().Dir.Path()
+	roots := []string{root}
+	for _, v := range views {
+		if r := v.Root().Path(); !pathutil.InDir(root, r) {
+			roots = append(roots, r)
 		}
-		g, err := golang.SemadexUses(ctx, snapshot)
-		release()
-		if err != nil {
-			return err
-		}
-		do(v.Root().Path(), g)
 	}
-	return nil
+	g, err := golang.SemadexUses(ctx, roots, func(add func(*cache.Snapshot) error) error {
+		for _, v := range views {
+			snapshot, release, err := v.Snapshot()
+			if err != nil {
+				return err
+			}
+			err = add(snapshot)
+			release()
+			if err != nil {
+				return err
+			}
+			modules, err := s.session.SemadexOtherModules(ctx, v, views)
+			if err != nil {
+				return err
+			}
+			for _, m := range modules {
+				if err := s.session.SemadexIn(ctx, m, add); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	return root, g, err
 }
 
 func relative(root, path string) string {
@@ -131,30 +153,29 @@ func (s *server) unusedTask(ctx context.Context, cwd string, args []string) (*ta
 	}
 	data := map[string][]unusedItem{"unused": {}, "tests_only": {}}
 	kept := 0
-	err := s.inGraphs(ctx, func(root string, g *golang.SemadexGraph) {
-		items := func(key string, ds []*golang.SemadexDecl) {
-			slices.SortFunc(ds, byPlace)
-			for _, d := range ds {
-				if len(below) > 0 && !slices.ContainsFunc(below, func(b string) bool { return d.Path == b || strings.HasPrefix(d.Path, b+string(filepath.Separator)) }) {
-					continue
-				}
-				name := d.Name
-				if d.Owner >= 0 {
-					name = g.Decls[d.Owner].Name + "." + name
-				}
-				data[key] = append(data[key], unusedItem{relative(root, d.Path), d.Line, d.Kind, name})
-			}
-		}
-		nothing, tests := g.Unused(public)
-		items("unused", nothing)
-		items("tests_only", tests)
-		if public {
-			more, others := g.Unused(false)
-			kept += len(more) + len(others) - len(nothing) - len(tests)
-		}
-	})
+	root, g, err := s.graph(ctx)
 	if err != nil {
 		return nil, err
+	}
+	items := func(key string, ds []*golang.SemadexDecl) {
+		slices.SortFunc(ds, byPlace)
+		for _, d := range ds {
+			if len(below) > 0 && !slices.ContainsFunc(below, func(b string) bool { return d.Path == b || strings.HasPrefix(d.Path, b+string(filepath.Separator)) }) {
+				continue
+			}
+			name := d.Name
+			if d.Owner >= 0 {
+				name = g.Decls[d.Owner].Name + "." + name
+			}
+			data[key] = append(data[key], unusedItem{relative(root, d.Path), d.Line, d.Kind, name})
+		}
+	}
+	nothing, tests := g.Unused(public)
+	items("unused", nothing)
+	items("tests_only", tests)
+	if public {
+		more, others := g.Unused(false)
+		kept += len(more) + len(others) - len(nothing) - len(tests)
 	}
 	var text strings.Builder
 	for _, group := range []struct{ title, key string }{{"Nothing uses", "unused"}, {"Only tests use", "tests_only"}} {
@@ -194,6 +215,14 @@ type affectedItem struct {
 	All     bool     `json:"all"`
 	Command string   `json:"command"`
 	dir     string
+	goTest  string // the command, with the folder of its module
+}
+
+// inWork reports whether a go.work file makes a folder part of the project.
+func (s *server) inWork(dir string) bool {
+	return slices.ContainsFunc(s.usualViews(), func(v *cache.View) bool {
+		return v.Type() == cache.GoWorkView && slices.ContainsFunc(v.ModFiles(), func(mod protocol.DocumentURI) bool { return mod.DirPath() == moduleOf(dir) })
+	})
 }
 
 // placeOf splits FILE:LINE. The line is 0 if there is none.
@@ -272,43 +301,49 @@ func (s *server) affectedTask(ctx context.Context, cwd string, args []string) (*
 	var items []affectedItem
 	var unknown []string
 	total, affected := 0, 0
-	err := s.inGraphs(ctx, func(root string, g *golang.SemadexGraph) {
-		all := make(map[string]int)
-		for _, d := range g.Decls {
-			if d.IsTest() {
-				all[filepath.Dir(d.Path)]++
-				total++
-			}
-		}
-		tests, not := g.Affected(changes, len(settings) > 0)
-		for _, path := range not {
-			unknown = append(unknown, relative(root, path))
-		}
-		slices.SortFunc(tests, byPlace)
-		affected += len(tests)
-		for len(tests) > 0 {
-			dir := filepath.Dir(tests[0].Path)
-			n := slices.IndexFunc(tests, func(d *golang.SemadexDecl) bool { return filepath.Dir(d.Path) != dir })
-			if n < 0 {
-				n = len(tests)
-			}
-			item := affectedItem{Package: "./" + relative(root, dir), All: n == all[dir], dir: dir}
-			if item.Package == "./." {
-				item.Package = "."
-			}
-			for _, d := range tests[:n] {
-				item.Tests = append(item.Tests, d.Name)
-			}
-			item.Command = "go test " + item.Package
-			if !item.All {
-				item.Command += " -run '^(" + strings.Join(item.Tests, "|") + ")$'"
-			}
-			items = append(items, item)
-			tests = tests[n:]
-		}
-	})
+	root, g, err := s.graph(ctx)
 	if err != nil {
 		return nil, err
+	}
+	all := make(map[string]int)
+	for _, d := range g.Decls {
+		if d.IsTest() {
+			all[filepath.Dir(d.Path)]++
+			total++
+		}
+	}
+	tests, not := g.Affected(changes, len(settings) > 0)
+	for _, path := range not {
+		unknown = append(unknown, relative(root, path))
+	}
+	slices.SortFunc(tests, byPlace)
+	affected += len(tests)
+	for len(tests) > 0 {
+		dir := filepath.Dir(tests[0].Path)
+		n := slices.IndexFunc(tests, func(d *golang.SemadexDecl) bool { return filepath.Dir(d.Path) != dir })
+		if n < 0 {
+			n = len(tests)
+		}
+		at := root
+		if !s.inWork(dir) {
+			at = moduleOf(dir)
+		}
+		item := affectedItem{Package: "./" + relative(at, dir), All: n == all[dir], dir: dir, goTest: "go test"}
+		if item.Package == "./." {
+			item.Package = "."
+		}
+		if at != root {
+			item.goTest += " -C " + relative(root, at)
+		}
+		for _, d := range tests[:n] {
+			item.Tests = append(item.Tests, d.Name)
+		}
+		item.Command = item.goTest + " " + item.Package
+		if !item.All {
+			item.Command += " -run '^(" + strings.Join(item.Tests, "|") + ")$'"
+		}
+		items = append(items, item)
+		tests = tests[n:]
 	}
 	var text strings.Builder
 	fmt.Fprintf(&text, "%s of %d can notice %s", plural(affected, "test", "tests"), total, what)
@@ -317,18 +352,18 @@ func (s *server) affectedTask(ctx context.Context, cwd string, args []string) (*
 	} else {
 		text.WriteString(":\n")
 	}
-	var whole []string
+	whole := make(map[string][]string)
 	for _, i := range items {
 		if i.All {
-			whole = append(whole, i.Package)
+			whole[i.goTest] = append(whole[i.goTest], i.Package)
 		} else if len(i.Tests) > mostNamed {
-			fmt.Fprintf(&text, "  go test %s  (for %d of its tests)\n", i.Package, len(i.Tests))
+			fmt.Fprintf(&text, "  %s %s  (for %d of its tests)\n", i.goTest, i.Package, len(i.Tests))
 		} else {
 			fmt.Fprintf(&text, "  %s\n", i.Command)
 		}
 	}
-	if len(whole) > 0 {
-		fmt.Fprintf(&text, "  go test %s\n", strings.Join(whole, " "))
+	for goTest, packages := range moremaps.Sorted(whole) {
+		fmt.Fprintf(&text, "  %s %s\n", goTest, strings.Join(packages, " "))
 	}
 	if len(settings) > 0 {
 		fmt.Fprintf(&text, "Dependencies can change every test: %s\n", strings.Join(settings, ", "))

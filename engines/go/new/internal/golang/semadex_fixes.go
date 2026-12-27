@@ -5,18 +5,29 @@ package golang
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
+	"go/scanner"
 	"go/token"
 	"go/types"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
+	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ast/edge"
 	"golang.org/x/tools/go/ast/inspector"
 	"golang.org/x/tools/gopls/internal/cache"
+	"golang.org/x/tools/gopls/internal/cache/metadata"
+	"golang.org/x/tools/gopls/internal/cache/parsego"
+	"golang.org/x/tools/gopls/internal/util/safetoken"
 	"golang.org/x/tools/gopls/internal/util/typesutil"
+	"golang.org/x/tools/internal/cursorutil"
+	"golang.org/x/tools/internal/stdlib"
 	"golang.org/x/tools/internal/typesinternal"
+	"golang.org/x/tools/internal/versions"
 )
 
 // semadexFixes adds quick fixes for type errors that gopls has none for.
@@ -38,6 +49,9 @@ func semadexFixes(ctx context.Context, req *codeActionsRequest, terr types.Error
 	title := ""
 	if strings.HasPrefix(terr.Msg, "undefined: ") || strings.Contains(terr.Msg, " undefined (type ") {
 		fixName(req, start, end, fix)
+	}
+	if strings.HasPrefix(terr.Msg, "could not import ") {
+		fixImport(req, start, end, fix)
 	}
 	switch {
 	case strings.Contains(terr.Msg, "has no field or method"):
@@ -390,6 +404,48 @@ func semadexOwn(snapshot *cache.Snapshot, pkg *types.Package) bool {
 	return false
 }
 
+// fixImport offers the paths that are nearly the one of a package that isn't there.
+func fixImport(req *codeActionsRequest, start, end token.Pos, fix func(string, func(*changeSet, *changeFile, inspector.Cursor) bool)) {
+	cur, ok := req.pgf.Cursor().FindByPos(start, end)
+	if !ok {
+		return
+	}
+	spec, _ := cursorutil.FirstEnclosing[*ast.ImportSpec](cur)
+	if spec == nil {
+		return
+	}
+	path, err := strconv.Unquote(spec.Path.Value)
+	if err != nil {
+		return
+	}
+	known := make(map[string]bool)
+	for p := range stdlib.PackageSymbols {
+		known[p] = !strings.HasPrefix(p, "internal/") && !strings.Contains(p, "/internal/")
+	}
+	for p := range req.snapshot.MetadataGraph().ForPackagePath {
+		known[string(p)] = known[string(p)] || metadata.IsValidImport(req.pkg.Metadata().PkgPath, p, true) && !strings.Contains(string(p), "vendor/") && string(p) != string(req.pkg.Metadata().PkgPath)
+	}
+	best, far := []string(nil), min(len(path)/3, 3)
+	for p, ok := range known {
+		if d := distance(p, path); ok && p != path && d <= far && d > 0 {
+			if d < far {
+				best = nil
+			}
+			best, far = append(best, p), d
+		}
+	}
+	slices.Sort(best)
+	for i, p := range best {
+		if i == 2 {
+			break
+		}
+		fix("Change the import to "+p, func(_ *changeSet, f *changeFile, _ inspector.Cursor) bool {
+			f.replace(spec.Path.Pos(), spec.Path.End(), strconv.Quote(p))
+			return true
+		})
+	}
+}
+
 // fixName offers the names that are nearly the unknown one.
 func fixName(req *codeActionsRequest, start, end token.Pos, fix func(string, func(*changeSet, *changeFile, inspector.Cursor) bool)) {
 	info := req.pkg.TypesInfo()
@@ -408,7 +464,18 @@ func fixName(req *codeActionsRequest, start, end token.Pos, fix func(string, fun
 		return
 	}
 	call, inside := false, false
+	written := cur.ParentEdgeKind() == edge.AssignStmt_Lhs || cur.ParentEdgeKind() == edge.IncDecStmt_X
+	spec, _ := cursorutil.FirstEnclosing[*ast.ValueSpec](cur)
 	add := func(o types.Object) {
+		if written && !is[*types.Var](o) {
+			return
+		}
+		if spec != nil && slices.ContainsFunc(spec.Names, func(id *ast.Ident) bool { return info.Defs[id] == o }) {
+			return // what is being declared
+		}
+		if !written && !fits(info, cur, o) {
+			return
+		}
 		if !o.Exported() && o.Pkg() != nil && o.Pkg() != req.pkg.Types() {
 			return
 		}
@@ -454,6 +521,13 @@ func fixName(req *codeActionsRequest, start, end token.Pos, fix func(string, fun
 		}
 	} else {
 		if cur.ParentEdgeKind() == edge.KeyValueExpr_Key {
+			return
+		}
+		if word := keywordFor(cur, name.Name); word != "" {
+			fix("Change "+name.Name+" to "+word, func(_ *changeSet, f *changeFile, _ inspector.Cursor) bool {
+				f.replace(name.Pos(), name.End(), word)
+				return true
+			})
 			return
 		}
 		here := info.Scopes[req.pgf.File].Innermost(name.Pos())
@@ -588,6 +662,9 @@ func fixField(req *codeActionsRequest, start, end token.Pos, fix func(string, fu
 			typ = types.Universe.Lookup("any").Type()
 		}
 		typ = types.Default(typ)
+		if indexed(info, c) && !hasElements(typ) {
+			return // no type to be sure of
+		}
 		write := func(g *changeFile, s *ast.StructType) {
 			g.replace(s.Fields.Closing, s.Fields.Closing, "\n"+sel.Sel.Name+" "+types.TypeString(typ, g.qualifier(s.Pos()))+"\n")
 		}
@@ -606,4 +683,111 @@ func fixField(req *codeActionsRequest, start, end token.Pos, fix func(string, fu
 		})
 		return
 	}
+}
+
+// semadexTorn reports whether there is a syntax error in the line, so that what the type checker says
+// about it comes from a misunderstanding.
+func semadexTorn(pgf *parsego.File, pos token.Pos) bool {
+	line := safetoken.Line(pgf.Tok, pos)
+	return slices.ContainsFunc(pgf.ParseErr, func(e *scanner.Error) bool { return e.Pos.Line == line })
+}
+
+// semadexCreates reports whether a variable or function can be made for the unknown name.
+func semadexCreates(pkg *cache.Package, pgf *parsego.File, cur inspector.Cursor) bool {
+	if cur.ParentEdgeKind() == edge.CallExpr_Fun {
+		return true
+	}
+	_, _, err := semadexDeclare(pkg, pgf, cur)
+	return err == nil
+}
+
+// semadexDeclare declares an unknown variable where all its uses in the function see it.
+func semadexDeclare(pkg *cache.Package, pgf *parsego.File, cur inspector.Cursor) (*token.FileSet, *analysis.SuggestedFix, error) {
+	info, name := pkg.TypesInfo(), cur.Node().(*ast.Ident).Name
+	outer, _ := cursorutil.FirstEnclosing[*ast.FuncDecl](cur)
+	if outer == nil {
+		return nil, nil, errors.New("there is no function around it")
+	}
+	var uses []inspector.Cursor
+	for c := range pgf.Cursor().Preorder((*ast.Ident)(nil)) {
+		if n := c.Node().(*ast.Ident); n.Name == name && outer.Pos() <= n.Pos() && n.End() <= outer.End() && info.ObjectOf(n) == nil && c.ParentEdgeKind() != edge.SelectorExpr_Sel && c.ParentEdgeKind() != edge.KeyValueExpr_Key {
+			uses = append(uses, c)
+		}
+	}
+	if len(uses) == 0 {
+		return nil, nil, errors.New("no use of it found")
+	}
+	for _, c := range uses {
+		only, _ := typePlace(info, c)
+		if only || c.ParentEdgeKind() == edge.ExprStmt_X {
+			return nil, nil, fmt.Errorf("%s is no variable where it is used", name)
+		}
+	}
+	// The innermost list of statements around all uses, and the one of them with the first use.
+	var stmt inspector.Cursor
+	for c := range uses[0].Enclosing() {
+		list := is[*ast.BlockStmt](c.Parent().Node()) || is[*ast.CaseClause](c.Parent().Node()) && c.ParentEdgeKind() == edge.CaseClause_Body || is[*ast.CommClause](c.Parent().Node()) && c.ParentEdgeKind() == edge.CommClause_Body
+		if around := c.Parent().Node(); list && around.Pos() <= uses[0].Node().Pos() && uses[len(uses)-1].Node().End() <= around.End() && !is[*ast.CaseClause](c.Node()) && !is[*ast.CommClause](c.Node()) {
+			stmt = c
+			break
+		}
+	}
+	if !stmt.Valid() {
+		return nil, nil, errors.New("there is no place for a variable that all uses see")
+	}
+	var typ types.Type
+	first := uses[0]
+	if first.ParentEdgeKind() == edge.AssignStmt_Lhs {
+		assign := first.Parent().Node().(*ast.AssignStmt)
+		if _, i := first.ParentEdge(); assign.Tok == token.ASSIGN && len(assign.Lhs) == len(assign.Rhs) {
+			if !slices.ContainsFunc(assign.Rhs, func(e ast.Expr) bool { return mentions(e, name) }) && first.Parent() == stmt && len(assign.Lhs) == 1 && info.TypeOf(assign.Rhs[i]) != types.Typ[types.UntypedNil] {
+				return pkg.FileSet(), &analysis.SuggestedFix{TextEdits: []analysis.TextEdit{{Pos: assign.TokPos, End: assign.TokPos, NewText: []byte(":")}}}, nil
+			}
+			typ = info.TypeOf(assign.Rhs[i])
+		} else if t, ok := info.TypeOf(assign.Rhs[0]).(*types.Tuple); ok && i < t.Len() {
+			typ = t.At(i).Type()
+		}
+	}
+	if typ == types.Typ[types.UntypedNil] || typ == types.Typ[types.Invalid] {
+		typ = nil
+	}
+	for _, c := range append([]inspector.Cursor{cur}, uses...) {
+		if typ == nil {
+			typ = typesutil.FromContext(info, c)
+		}
+	}
+	unknown := typ == nil
+	if tuple, ok := typ.(*types.Tuple); ok {
+		typ = tuple.At(0).Type()
+	} else if unknown {
+		typ = types.Typ[types.Int]
+	}
+	if (types.IsInterface(typ) || unknown) && strings.HasPrefix(strings.ToLower(name), "err") {
+		typ = types.Universe.Lookup("error").Type() // as in `if err != nil`
+	}
+	if i := slices.IndexFunc(uses, func(c inspector.Cursor) bool { return indexed(info, c) }); i >= 0 && !hasElements(typ) {
+		return nil, nil, fmt.Errorf("the type of %s is not known, and code takes elements of it", name)
+	}
+	text := types.TypeString(types.Default(typ), typesinternal.FileQualifier(pgf.File, pkg.Types()))
+	if v := pkg.TypesInfo().FileVersions[pgf.File]; v != "" && versions.Before(v, "go1.18") {
+		text = anyName.ReplaceAllString(text, "interface{}")
+	}
+	indent, err := pgf.Indentation(stmt.Node().Pos())
+	if err != nil {
+		return nil, nil, err
+	}
+	pos := stmt.Node().Pos()
+	return pkg.FileSet(), &analysis.SuggestedFix{TextEdits: []analysis.TextEdit{{Pos: pos, End: pos, NewText: fmt.Appendf(nil, "var %s %s\n%s", name, text, indent)}}}, nil
+}
+
+var anyName = regexp.MustCompile(`\bany\b`)
+
+// mentions reports whether a name is in an expression.
+func mentions(e ast.Expr, name string) bool {
+	for n := range ast.Preorder(e) {
+		if id, ok := n.(*ast.Ident); ok && id.Name == name {
+			return true
+		}
+	}
+	return false
 }

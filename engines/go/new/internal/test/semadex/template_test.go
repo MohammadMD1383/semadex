@@ -167,3 +167,79 @@ func TestTemplates(t *testing.T) {
 		}
 	})
 }
+
+// A method with a pointer receiver that is called on a value gets its address.
+func TestTemplateReceiver(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- main.go --
+package main
+
+import (
+	"os"
+	"text/template"
+)
+
+type T struct{}
+
+func (t *T) Ok() bool { return true }
+
+var tmpl = template.Must(template.New("").Parse("{{.Ok}} {{.No}}"))
+
+func (t *T) write() { tmpl.Execute(os.Stdout, t) }
+
+func (t T) copy() { tmpl.Execute(os.Stdout, t) }
+
+func main() {
+	v := T{}
+	v.write()
+	(&v).write()
+}
+`
+	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
+		compare(t, checkAll(t, env), `main.go:12 *main.T has no field or method No
+main.go:12 main.T has no field or method No
+main.go:12 method Ok needs a pointer, and the template gets a main.T`)
+	})
+}
+
+// A template looks for fields and methods apart, so one of each at the same depth is no problem.
+func TestTemplateFieldBesideMethod(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- a.go --
+package m
+
+import (
+	"io"
+	"text/template"
+)
+
+type Index struct{ Models, Both []string }
+
+type Other struct{ Both int }
+
+type Renderer struct{}
+
+func (*Renderer) Models(int) error { return nil }
+
+var t = template.Must(template.New("").Parse("{{range .Models}}{{.}}{{end}} {{.Both}}"))
+
+func render(w io.Writer, i *Index, r *Renderer) error {
+	return t.Execute(w, &struct {
+		*Index
+		*Renderer
+		Other
+	}{i, r, Other{}})
+}
+`
+	Run(t, files, func(t *testing.T, env *Env) {
+		compare(t, checkAll(t, env), "a.go:16 *struct{*m.Index; *m.Renderer; m.Other} has no field or method Both")
+	})
+}
