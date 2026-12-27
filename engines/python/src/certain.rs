@@ -429,10 +429,13 @@ fn is_written_later(db: &ProjectDatabase, file: File, range: TextRange) -> bool 
         },
     );
     let Some(path) = path.map(|p| SystemPathBuf::from(format!("{p}.py"))) else { return false };
-    if path.as_std_path().exists() || !path.starts_with(db.project().root(db)) {
+    let root = db.project().root(db);
+    if path.as_std_path().exists() || !path.starts_with(root) {
         return false;
     }
-    for folder in path.ancestors().skip(1) {
+    // A project may itself live under an ignored directory of an unrelated
+    // checkout, for example a generated test fixture inside target/.
+    for folder in path.ancestors().skip(1).take_while(|folder| folder.starts_with(root)) {
         let says = |name: &str| std::fs::read_to_string(folder.join(name).as_std_path()).ok();
         let own = path.strip_prefix(folder).map(|p| p.as_str().to_string()).unwrap_or_default();
         if ["pyproject.toml", "setup.cfg", "setup.py"].iter().filter_map(|n| says(n)).any(|t| own.contains('/') && t.contains(&own)) {

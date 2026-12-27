@@ -1524,7 +1524,11 @@ fn what_hasattr_denies_is_still_run() {
 fn what_the_build_writes_is_no_error() {
     let settings = "[project]\nname = \"p\"\nversion = \"1\"\nrequires-python = \">=3.10\"\n[tool.setuptools_scm]\nwrite_to = \"p/_made.py\"\n";
     let a = "from p._version import v\nfrom ._version import v as w\nfrom . import _version, _other\nfrom p import _version as x\nimport p._made\nimport p._gone\n";
-    let mut e = Engine::new("written_later", &[("pyproject.toml", settings), (".gitignore", "_version.py\n"), ("p/__init__.py", ""), ("p/a.py", a)]);
+    // A gitignore outside the analysis root must not suppress ordinary missing imports.
+    let outer = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("written_later");
+    std::fs::create_dir_all(&outer).unwrap();
+    std::fs::write(outer.join(".gitignore"), "project/\n").unwrap();
+    let mut e = Engine::new("written_later/project", &[("pyproject.toml", settings), (".gitignore", "_version.py\n"), ("p/__init__.py", ""), ("p/a.py", a)]);
     let found = e.found(&["p/a.py"], 1);
     assert_eq!(found.len(), 2, "{found:#?}");
     assert!(found[0].contains("_other") && found[1].contains("_gone"), "{found:#?}");
@@ -2802,4 +2806,27 @@ fn names_mistakes_in_settings() {
         assert_eq!((found["range"]["start"]["line"].as_u64(), found["severity"].as_u64()), (Some(line), Some(level)), "{text}: {all}");
         assert!(found["message"].as_str().unwrap().contains(message), "{all}");
     }
+}
+
+#[test]
+fn a_folder_rename_is_seen_without_restarting_the_engine() {
+    let code = "from pkg.old.deep.module import value\nfrom pkg.new.deep.module import value\n";
+    let files = [("pyproject.toml", PROJECT), ("app.py", code), ("pkg/__init__.py", ""),
+        ("pkg/old/__init__.py", ""), ("pkg/old/deep/__init__.py", ""), ("pkg/old/deep/module.py", "value = 1\n")];
+    let mut e = Engine::new("renamed_folder", &files);
+    let before = e.found(&["app.py"], 1);
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert!(before[0].contains("pkg.new"), "{before:?}");
+    std::fs::rename(e.root.join("pkg/old"), e.root.join("pkg/new")).unwrap();
+    // The client may report only the files, not the renamed directories.
+    let changes: Vec<_> = ["__init__.py", "deep/__init__.py", "deep/module.py"].into_iter().flat_map(|file| {
+        [json!({"uri": e.uri(&format!("pkg/old/{file}")), "type": 3}), json!({"uri": e.uri(&format!("pkg/new/{file}")), "type": 1})]
+    }).collect();
+    e.send(json!({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": {"changes": changes}}));
+    let after = e.found(&["app.py"], 1);
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert!(after[0].contains("pkg.old"), "{after:?}");
+    let mut fresh = Engine::new("renamed_folder_fresh", &[("pyproject.toml", PROJECT), ("app.py", code), ("pkg/__init__.py", ""),
+        ("pkg/new/__init__.py", ""), ("pkg/new/deep/__init__.py", ""), ("pkg/new/deep/module.py", "value = 1\n")]);
+    assert_eq!(after, fresh.found(&["app.py"], 1));
 }
