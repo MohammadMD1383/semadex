@@ -463,7 +463,10 @@ fn debug(v: &Value, o: &mut String) {
         }
         "" => {
             if v.get("value").is_some() {
-                let _ = writeln!(o, "{}", s(v, "value"));
+                // An assignment has no value in Python.
+                let _ = writeln!(o, "{}", if s(v, "value").is_empty() { "done" } else { s(v, "value") });
+            } else if v["breakpoints"].as_array().is_some_and(|b| b.is_empty()) {
+                o.push_str("no breakpoints are left\n");
             }
         }
         other => {

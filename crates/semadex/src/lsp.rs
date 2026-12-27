@@ -2,17 +2,19 @@
 
 use crate::error::{Error, Result};
 use crate::plugin::EngineSpec;
-use crate::text;
+use crate::{text, worktrees};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// An engine that is still reading files can say for seconds that its data moved.
+const KEEP_ASKING: Duration = Duration::from_secs(15);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// An engine is ready once it has been quiet this long after its last progress report.
 const SETTLE: Duration = Duration::from_millis(150);
@@ -47,6 +49,7 @@ pub struct Client {
     next: AtomicI64,
     pub capabilities: Value,
     name: String,
+    root: PathBuf,
     load_timeout: Duration,
     started: Instant,
     /// Requests that took too long, and since when they are given up.
@@ -210,6 +213,7 @@ impl Client {
             next: AtomicI64::new(1),
             capabilities: Value::Null,
             name: spec.id.clone(),
+            root: root.to_owned(),
             load_timeout: Duration::from_secs(spec.load_timeout),
             started: Instant::now(),
             late: Default::default(),
@@ -263,11 +267,15 @@ impl Client {
     }
 
     pub fn request_within(&self, method: &str, params: Value, limit: Duration) -> Result<Value> {
-        for attempt in 0..6u64 {
+        let begin = Instant::now();
+        for attempt in 0.. {
             match self.once(method, &params, limit)? {
-                Ok(v) => return Ok(v),
-                Err(e) if matches!(e["code"].as_i64(), Some(-32802..=-32800)) && attempt < 5 => {
-                    std::thread::sleep(Duration::from_millis(50 << attempt));
+                Ok(mut v) => {
+                    worktrees::leave_out(&mut v, &worktrees::inside(&self.root), &params);
+                    return Ok(v);
+                }
+                Err(e) if matches!(e["code"].as_i64(), Some(-32802..=-32800)) && begin.elapsed() < KEEP_ASKING => {
+                    std::thread::sleep(Duration::from_millis(50 << attempt.min(4)));
                 }
                 Err(e) => {
                     let m = e["message"].as_str().unwrap_or("no message");
@@ -278,7 +286,7 @@ impl Client {
                 }
             }
         }
-        unreachable!("the last attempt returns")
+        unreachable!("the last answer returns")
     }
 
     fn once(&self, method: &str, params: &Value, limit: Duration) -> Result<std::result::Result<Value, Value>> {

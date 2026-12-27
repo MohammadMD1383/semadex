@@ -1,7 +1,7 @@
 //! A project folder: which engines apply to it, and how names and positions are resolved.
 
 use crate::error::{Error, Kind, Result};
-use crate::memory::Use;
+use crate::memory::{self, Use};
 use crate::plugin::{EngineSpec, Plugin, TaskSpec};
 use crate::session::{self, Session};
 use crate::text;
@@ -103,25 +103,29 @@ impl Workspace {
         }
     }
 
-    /// Stops engines while all of them together use more than `limit` MB.
-    pub fn save_memory(&self, limit: u64) {
+    /// Stops engines while all of them together use more than `limit` MB, or those of all projects do. `note` is where
+    /// this process tells the others what its engines use.
+    pub fn save_memory(&self, limit: u64, note: &Path) {
         let mut all = self.sessions.lock().unwrap();
+        let others = memory::other_notes(note);
         loop {
             let used: Vec<Use> = all
                 .iter()
                 .map(|s| {
                     // More than one owner means a query is running on it.
                     let busy = Arc::strong_count(s) > 1 || s.client.loading().is_some();
-                    let mb = crate::memory::of_tree(s.client.pid());
+                    let mb = memory::of_tree(s.client.pid());
                     if !busy {
                         let _ = s.loaded_mb.compare_exchange(0, mb, Relaxed, Relaxed);
                     }
                     Use { mb, loaded_mb: s.loaded_mb.load(Relaxed), idle_secs: s.used.lock().unwrap().elapsed().as_secs(), busy }
                 })
                 .collect();
-            let Some(i) = crate::memory::to_stop(&used, limit) else { return };
+            let (own, shared) = (memory::to_stop(&used, limit), memory::to_yield(&used, &others, limit));
+            let Some(i) = own.or(shared) else { return memory::write_note(note, &used) };
             let s = all.remove(i);
-            eprintln!("stopped the engine `{}`, which used {} MB: the limit for all is {limit} MB", s.spec.id, used[i].mb);
+            let of = if own.is_some() { "for all" } else { "for the engines of all projects" };
+            eprintln!("stopped the engine `{}`, which used {} MB: the limit {of} is {limit} MB", s.spec.id, used[i].mb);
         }
     }
 
@@ -140,10 +144,13 @@ impl Workspace {
     pub fn resolve_path(&self, given: &str, cwd: &Path) -> Result<PathBuf> {
         let g = Path::new(given);
         let tries = if g.is_absolute() { vec![g.to_owned()] } else { vec![cwd.join(g), self.root.join(g)] };
-        tries
-            .iter()
-            .find_map(|t| t.canonicalize().ok().filter(|c| c.is_file()))
-            .ok_or_else(|| Error::not_found(format!("no such file: {given}")))
+        let found = tries.iter().find_map(|t| t.canonicalize().ok().filter(|c| c.is_file()));
+        let path = found.ok_or_else(|| Error::not_found(format!("no such file: {given}")))?;
+        // What is asked here would be answered for the files of this one.
+        match crate::worktrees::inside(&self.root).into_iter().filter(|w| path.starts_with(w)).max() {
+            Some(w) => Err(Error::usage(format!("{given} is in another worktree of this repository; ask in that one: `-C {}`, or `project` through MCP", w.display()))),
+            None => Ok(path),
+        }
     }
 
     fn engine_root(&self, spec: &EngineSpec, file: &Path) -> PathBuf {
@@ -442,7 +449,9 @@ impl Workspace {
             }
         }
         if wanted.is_empty() {
-            return Err(Error::new(Kind::NoEngine, "no file here belongs to an installed plugin"));
+            let known: Vec<&str> = self.plugins.iter().filter(|p| !p.engines.is_empty()).map(|p| p.name.as_str()).collect();
+            let of = if known.is_empty() { "a language that is installed".to_owned() } else { known.join(", ") };
+            return Err(Error::new(Kind::NoEngine, format!("there is no source file here of {of}; the folder is {}", self.root.display())));
         }
         let mut failures = Vec::new();
         let mut out = Vec::new();
@@ -689,7 +698,7 @@ impl Workspace {
         // Candidates carry their signature after two spaces; pasted back whole they still work.
         let given = given.split("  ").next().unwrap_or(given);
         // `src/cart.py:total` is meant as `src/cart.py#total`.
-        let in_file = given.rsplit_once(':').filter(|(file, name)| !file.ends_with(':') && name.starts_with(|c: char| c.is_alphabetic() || c == '_') && self.resolve_path(file, cwd).is_ok_and(|p| p.is_file()));
+        let in_file = given.rsplit_once(':').filter(|(file, name)| !file.ends_with(':') && name.starts_with(|c: char| c.is_alphabetic() || c == '_') && self.resolve_path(file, cwd).map_or_else(|e| e.kind == Kind::Usage, |p| p.is_file()));
         let as_member = in_file.filter(|_| split_position(given).is_none()).map(|(file, name)| format!("{file}#{name}"));
         let given = as_member.as_deref().unwrap_or(given);
         // `package.json:9:test:unit` has a name with a colon.
@@ -705,7 +714,9 @@ impl Workspace {
             let col = match last.parse::<usize>() {
                 Ok(0) => return Err(Error::usage("columns count from 1")),
                 Ok(c) => c,
+                // A shell may have taken the `$` of a variable away.
                 Err(_) => text::find_word(l, last)
+                    .or_else(|| text::find_word(l, &format!("${last}")))
                     .ok_or_else(|| Error::not_found(format!("`{last}` is not on {}:{line}", self.shown(&path))))?,
             };
             return Ok(Place { path, line: line - 1, character: text::to_utf16(l, col) });
@@ -713,6 +724,7 @@ impl Workspace {
         // `src/a.ts#Foo.bar`: a symbol of one file, for languages without qualified names.
         let (file, name) = match given.split_once('#').map(|(f, n)| (self.resolve_path(f, cwd), n)) {
             Some((Ok(path), name)) => (Some(path), name),
+            Some((Err(e), _)) if e.kind == Kind::Usage => return Err(e),
             _ => (None, given),
         };
         let mut found = match &file {
@@ -1299,7 +1311,7 @@ pub fn declaration_at(tree: &Value, at: (u64, u64)) -> Option<&Value> {
 }
 
 /// The symbols around a place, outermost first.
-fn declarations_at(tree: &Value, at: (u64, u64)) -> Vec<&Value> {
+pub fn declarations_at(tree: &Value, at: (u64, u64)) -> Vec<&Value> {
     let pos = |p: &Value| (p["line"].as_u64().unwrap_or(0), p["character"].as_u64().unwrap_or(0));
     let around = |s: &&Value| {
         let r = s.get("range").unwrap_or(&s["location"]["range"]);
