@@ -65,6 +65,10 @@ pub fn refuse(ws: &Workspace, s: &Session, edit: &Value, to: &str) -> Result<()>
     let mut files: HashMap<PathBuf, (String, Changes)> = HashMap::new();
     let mut places: Vec<(PathBuf, At)> = Vec::new();
     let mut taken = false;
+    // The file of a module that is renamed as well can't be asked about before it is there.
+    if edit["documentChanges"].as_array().is_some_and(|all| all.iter().any(|c| c.get("kind").is_some())) {
+        return Ok(());
+    }
     for (uri, edits) in text_edits(edit) {
         let Some(path) = uri.as_str().and_then(text::path_of) else { return Ok(()) };
         let (Ok(content), Some(changes)) = (session::read(&path), Changes::read(edits)) else { return Ok(()) };
@@ -100,19 +104,27 @@ pub fn refuse(ws: &Workspace, s: &Session, edit: &Value, to: &str) -> Result<()>
         Some((_, changes)) => changes.after(*place, to).map(|p| (path.clone(), p)),
         None => Some((path.clone(), *place)),
     };
+    // `import "x"` that becomes `import y "x"` is declared where it was, or behind the new name.
+    let inserted = |(path, place): &(PathBuf, At)| {
+        let new = &files.get(path)?.1.0.iter().find(|(start, end, _)| start == end && start == place)?.2;
+        let (path, end) = moved(&(path.clone(), *place))?;
+        Some((path, (end.0, end.1 - width(new) as u64)))
+    };
     // What each place leads to now, told as it is after the changes.
     let mut before = Vec::new();
     for (path, place) in &places {
         s.open(path)?;
         let Some(now) = leads_to(path, *place) else { continue };
         let (Some((_, new)), Some(should)) = (moved(&(path.clone(), *place)), now.iter().map(moved).collect::<Option<Places>>()) else { continue };
+        let should = should.into_iter().chain(now.iter().filter_map(inserted)).collect();
         before.push((path, *place, new, should));
     }
     let drafts: Vec<(&Path, &str)> = files.iter().map(|(p, (t, _))| (p.as_path(), t.as_str())).collect();
     let other = s.with_drafts(&drafts, || {
         let differs = |(path, place, new, should): &(&PathBuf, At, At, Places)| {
             let does = leads_to(path, *new)?;
-            let wrong = does.iter().find(|d| !should.contains(*d)).or_else(|| should.iter().find(|d| !does.contains(*d)))?;
+            // To lead to less than before is no other meaning: `{ p: limit }` has parted the two that `{ p }` stood for.
+            let wrong = does.iter().find(|d| !should.contains(*d))?;
             Some((path.to_path_buf(), *place, wrong.clone()))
         };
         Ok(before.iter().find_map(differs))
