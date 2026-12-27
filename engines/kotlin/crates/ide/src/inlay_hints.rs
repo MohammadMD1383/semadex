@@ -63,6 +63,7 @@ pub(crate) fn inlay_hints(
                 local.kind,
                 LocalKind::Value
                     | LocalKind::Variable
+                    | LocalKind::MemberVariable
                     | LocalKind::LambdaParameter
                     | LocalKind::ImplicitIt
             )

@@ -169,6 +169,11 @@ class CompositeExportTest(unittest.TestCase):
         coordinates = {library["coordinates"] for library in self.main_source_set(":app")["libraries"]}
         self.assertNotIn("composite:lib:1.0", coordinates)
 
+    def test_a_source_set_sees_the_one_it_is_compiled_with(self) -> None:
+        source_sets = {entry["name"]: entry for entry in self.module(":shared:lib")["sourceSets"]}
+        self.assertIn({"module": ":shared:lib", "sourceSet": "main"}, source_sets["java16"]["moduleDependencies"])
+        self.assertNotIn({"module": ":shared:lib", "sourceSet": "java16"}, source_sets["main"]["moduleDependencies"])
+
     def test_file_dependencies_are_libraries_without_coordinates(self) -> None:
         jars = {Path(library["jar"]).name: library["coordinates"] for library in self.main_source_set(":app")["libraries"]}
         self.assertIn("local.jar", jars)

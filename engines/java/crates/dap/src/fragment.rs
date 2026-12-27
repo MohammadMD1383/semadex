@@ -138,7 +138,7 @@ enum Flow {
 // ---------------------------------------------------------------
 
 /// 把文本解析成片段并检查。`expression_error` 是当作一个表达式解析时的错误：文本不像语句时原样返回。
-fn parse(text: &str, expression_error: String) -> Result<Vec<ast::Stmt>, String> {
+fn parse(text: &str, expression_error: String, assigns: bool) -> Result<Vec<ast::Stmt>, String> {
     let (body, error) = match parse_block(text, "") {
         (body, None) => (body, None),
         // 最后一个表达式可以不写分号
@@ -186,6 +186,7 @@ fn parse(text: &str, expression_error: String) -> Result<Vec<ast::Stmt>, String>
     };
     Checker {
         is_last: true,
+        assigns,
         ..Checker::default()
     }
     .block(&body)?;
@@ -235,6 +236,8 @@ struct Checker {
     in_loop: bool,
     /// 正在检查的语句的值可能是片段的结果
     is_last: bool,
+    /// semadex: whether variables of the program may be changed
+    assigns: bool,
 }
 
 impl Checker {
@@ -495,6 +498,7 @@ impl Checker {
                     "Cannot assign a value to the final variable `{}`",
                     target.syntax().text()
                 )),
+                None if self.assigns && crate::assign::can_be_assigned(&target) => Ok(None),
                 None => Err(tr!(
                     "不支持给 `{}` 赋值：只能修改片段里声明的变量",
                     "Assignment to `{}` is not supported: only variables declared in the fragment can be changed",
@@ -578,7 +582,7 @@ fn variable_name(expr: &ast::Expr) -> Option<String> {
 }
 
 /// 复合赋值运算符对应的二元运算符。
-fn compound_operator(op: SyntaxKind) -> Option<SyntaxKind> {
+pub(crate) fn compound_operator(op: SyntaxKind) -> Option<SyntaxKind> {
     use SyntaxKind::*;
     Some(match op {
         PLUS_EQ => PLUS,
@@ -628,6 +632,9 @@ impl Session {
             return self.eval_text(cx, text);
         }
         if needs_compiler(text) {
+            if let Some(value) = self.assign_compiled(cx, text)? {
+                return Ok(value);
+            }
             return self.eval_compiled(cx, text);
         }
         let error = match eval::parse(text) {
@@ -644,7 +651,7 @@ impl Session {
             Ok(_) => return self.eval_text(cx, text),
             Err(error) => error,
         };
-        let statements = parse(text, error).map_err(anyhow::Error::msg)?;
+        let statements = parse(text, error, cx.assigns).map_err(anyhow::Error::msg)?;
         cx.fragment = Some(Fragment {
             scopes: Vec::new(),
             deadline,
@@ -1080,6 +1087,9 @@ impl Session {
         let lhs = assignment.lhs().context(incomplete())?;
         let rhs = assignment.rhs().context(incomplete())?;
         let op = assignment.op_token().context(incomplete())?.kind();
+        if !is_own_variable(cx, &lhs) {
+            return self.assign_in_program(cx, &lhs, op, &rhs);
+        }
         let name = variable_name(&lhs).context(incomplete())?;
         if let Some(fragment) = &cx.fragment {
             fragment.check_assignable(&name)?;
@@ -1122,6 +1132,9 @@ impl Session {
         postfix: bool,
     ) -> anyhow::Result<Val> {
         let operand = operand.context(incomplete())?;
+        if !is_own_variable(cx, &operand) {
+            return self.increment_in_program(cx, &operand, op, postfix);
+        }
         let name = variable_name(&operand).context(incomplete())?;
         if let Some(fragment) = &cx.fragment {
             fragment.check_assignable(&name)?;
@@ -1171,7 +1184,13 @@ impl Session {
     }
 }
 
-fn is_constant(cx: &Cx, expr: &ast::Expr) -> bool {
+/// semadex: whether the text declares the variable itself.
+fn is_own_variable(cx: &Cx, expr: &ast::Expr) -> bool {
+    let fragment = cx.fragment.as_ref();
+    fragment.is_some_and(|f| variable_name(expr).is_some_and(|name| f.local(&name).is_some()))
+}
+
+pub(crate) fn is_constant(cx: &Cx, expr: &ast::Expr) -> bool {
     cx.fragment.as_ref().is_some_and(|f| f.is_constant(expr))
 }
 
@@ -1180,7 +1199,7 @@ fn iterated(cx: &mut Cx) -> &mut Vec<u64> {
 }
 
 /// 包装类型的值是 null 时不能拆箱。
-fn check_unboxing(value: &Val, expr: &ast::Expr) -> anyhow::Result<()> {
+pub(crate) fn check_unboxing(value: &Val, expr: &ast::Expr) -> anyhow::Result<()> {
     if let Val::Jdwp(value, Some(declared)) = value {
         anyhow::ensure!(
             !value.is_null() || eval::unboxed_tag(declared).is_none(),

@@ -377,6 +377,32 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `java/crates/ide-diagnostics/src/lib.rs` (`import_out_of_reach`): imports of private classes and members, of those that only their
   package sees, and of a class by the name of a subclass. `java/crates/hir-ty/src/infer/expr.rs`: a type or a package that is used as a value.
 - `java/crates/ide-db/src/search.rs`: `C::new` is a usage of the constructor. `ide/src/hierarchy.rs`: callers of a class with several constructors.
+- `java/crates/ide-db/src/overrides.rs` (`likely`): a method whose parameters are of a library that wasn't found overrides one with the same
+  types as they are written, for renames. `java/crates/ide/src/assists.rs`, `ide-completion/src/item.rs`: no imports of what can't be imported.
+- `kotlin/crates/ide/src/references.rs`: a member with overrides in Java can be renamed, the Java engine changes the Java files; a refusal
+  names the library's class. `kotlin/crates/project-model/src/lib.rs`: a build without the standard library gets the one of this machine.
+
+- `java/crates/ide/src/change_signature.rs`, `java-analyzer/src/handlers.rs`: which Kotlin calls a changed Java signature changes, for the Kotlin
+  engine. `kotlin/crates/ide/src/assists/signature.rs`, `java.rs`, `hierarchy.rs`: the Kotlin code follows it; lambdas of functional interfaces
+  are changed too, and arguments stay computed in the same order. `hir-ty/src/infer/implicit_calls.rs`, `fit.rs`: which interface a lambda is of.
+- `kotlin/crates/hir-ty/src/infer/declarations.rs`, `call.rs`, `expressions.rs`, `flow.rs`: the members of classes in a function and of
+  anonymous objects. New `infer/builders.rs`: `buildList { add(x) }` has a type, from what the lambda gives to its receiver.
+- New in `kotlin/crates/ide/src/`: `type_parameters.rs` (definition, usages and rename of `T`) and `labels.rs` (`this@Outer` and `return@f`
+  belong to what they name). `goto_definition.rs`: `Alias()` names the type alias.
+- New `kotlin/crates/kotlin-analyzer/src/server/notes.rs`, `ide/src/references.rs` (`unsure_uses`): the notification `semadex/note` tells the
+  places that may be usages too, after a value whose type isn't known. A member of a class in a function isn't renamed then.
+- `kotlin/editors/gradle/kotlin-analyzer.init.gradle`: a source set sees those it is associated or compiled with.
+- `kotlin/crates/ide/src/assists/inline.rs`: the type parameters that an inlined function names are written as what they are for each call.
+  `members.rs`: bounds of missing members are Kotlin's types, several of them are in a `where`. `intern/src/lib.rs`: a name has no backticks.
+- `kotlin/crates/syntax/src/lib.rs` (`without_leading_parentheses`): `(name).member` and `(name)(1)` where a statement starts.
+- `java/crates/hir-ty/src/infer/expr.rs` (`retarget_args`), `method_resolution.rs`: a lambda inside two generic calls takes its types from what
+  is expected of the outer one. `ide/src/assists/refactor.rs`: a method whose body names its own type parameter isn't inlined.
+- `java/crates/dap/src/assign.rs` (new), `evaluator.rs`, `fragment.rs`, `variables.rs`: `evaluate` in the context `repl` changes variables,
+  fields and elements of arrays of the program: `=`, `+=` and the like, `++`, `--`. In other contexts it still refuses.
+- `kotlin/crates/ide/src/completion.rs`, `hir-ty/src/infer/completion.rs`, `member_scope.rs`: completion knows what stands before the name after
+  `::`, in types, in imports, after a value that captures or is smart cast, in assignments, and offers extensions of the class around and
+  of imported objects. At most 2,000 entries instead of 200.
+- `kotlin/crates/ide/src/assists/restructure.rs`: inverting a boolean changes its uses by a type of Java too.
 
 ## Not a fork: `js/`
 

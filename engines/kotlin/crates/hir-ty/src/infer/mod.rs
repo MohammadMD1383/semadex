@@ -23,6 +23,7 @@ mod declarations;
 mod exhaustiveness;
 mod expressions;
 pub(crate) use declarations::initializer_of;
+mod builders;
 pub(crate) mod fit;
 mod flow;
 mod implicit_calls;
@@ -73,6 +74,10 @@ pub struct Local {
 pub enum LocalKind {
     Value,
     Variable,
+    /// semadex: a property of a class in a body, or of an anonymous object, that may
+    /// have another value each time it is read. One that has only one is a
+    /// `Value`.
+    MemberVariable,
     Parameter,
     /// A `val`/`var` parameter of a primary constructor: one declaration
     /// that is the parameter in the class's initializers and defaults, and
@@ -88,6 +93,8 @@ pub enum LocalKind {
     /// name as a value (`Case(…)`, `::Case`) means it, not a namesake
     /// outside. Its members aren't modelled.
     Class,
+    /// semadex: `T` of `<T>`: never one of inference's, the `ide` crate finds them.
+    TypeParameter,
 }
 
 impl LocalKind {
@@ -353,6 +360,8 @@ pub struct InferenceResult {
     local_overrides: Vec<(TextRange, Box<[ItemLocation]>)>,
     /// semadex: by the start and the end of the sign, and the function's name.
     implicit_calls: FxHashMap<(u32, u32, Name), Box<[ItemLocation]>>,
+    /// semadex: the lambdas and function references that are the one function of an interface.
+    converted: FxHashMap<(u32, u32), ItemLocation>,
 }
 
 impl InferenceResult {
@@ -455,6 +464,16 @@ impl InferenceResult {
             .collect();
         found.sort_by_key(|call| (call.range.start, call.range.end, call.name.as_str()));
         found
+    }
+
+    /// semadex: the lambdas and function references that stand for an object of an interface, with
+    /// its function, in text order.
+    pub fn converted_functions(&self) -> Vec<(TextRange, ItemLocation)> {
+        let place = |(start, end): (u32, u32)| TextRange { start, end };
+        let all = self.converted.iter();
+        let mut all: Vec<_> = all.map(|(key, method)| (place(*key), *method)).collect();
+        all.sort_by_key(|(range, _)| (range.start, range.end));
+        all
     }
 
     pub fn missing_operators(&self) -> Vec<&MissingOperator> {

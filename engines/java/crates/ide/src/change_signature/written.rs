@@ -56,6 +56,58 @@ pub(crate) fn change_to(
     change_signature_edit_with(db, position, &request, None, true)
 }
 
+/// The parameters of a method, for code in another language that calls it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureElsewhere {
+    pub old: Vec<super::ChangeSignatureParameter>,
+    pub new: Vec<ParameterElsewhere>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParameterElsewhere {
+    pub name: String,
+    /// Which of the old ones it is.
+    pub old: Option<usize>,
+    /// Of a new one, or where it's another than before.
+    pub ty: Option<String>,
+    /// What callers pass for a new one.
+    pub value: Option<String>,
+}
+
+/// What code in another language has to know of the signature `text`. `None` if more than the
+/// parameters is another one.
+pub(crate) fn elsewhere(
+    db: &dyn Db,
+    position: FilePosition,
+    text: &str,
+) -> Option<SignatureElsewhere> {
+    let info = change_signature_info(db, position)?;
+    let request = requested(&info, text).ok()?;
+    let is_same = request.method_name == info.method_name
+        && request.modifier == info.modifier
+        && request.return_type == info.return_type
+        && request.exceptions == info.exceptions;
+    if !is_same {
+        return None;
+    }
+    let parameters = request.parameters.into_iter();
+    let new = parameters.map(|p| {
+        let old = info.parameters.iter().position(|o| o.name == p.name);
+        ParameterElsewhere {
+            ty: old
+                .is_none_or(|i| info.parameters[i].ty != p.ty)
+                .then_some(p.ty),
+            name: p.name,
+            old,
+            value: p.default_value,
+        }
+    });
+    Some(SignatureElsewhere {
+        new: new.collect(),
+        old: info.parameters,
+    })
+}
+
 fn example(info: &ChangeSignatureInfo) -> String {
     let mut names: Vec<&str> = info.parameters.iter().map(|p| p.name.as_str()).collect();
     names.push("int count = 1");

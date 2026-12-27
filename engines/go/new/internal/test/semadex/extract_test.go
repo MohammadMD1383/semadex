@@ -142,7 +142,65 @@ func builder() string {
 	return b.String()
 }
 
+type queue[T any, K comparable] struct {
+	items []T
+	seen  map[K]bool
+}
+
+// The new function has the type parameters it needs, given in the call where nothing else tells them.
+func (q *queue[T, K]) last(n int) (out T) {
+	//<
+	var none T
+	if n > len(q.items) {
+		return none
+	}
+	//>
+	return q.items[len(q.items)-n]
+}
+
+func empty[S ~[]E, E, V any](n int, _ V) int {
+	total := n
+	//<
+	list := make(S, 0, n)
+	for range n {
+		var e E
+		list = append(list, e)
+	}
+	total += len(list)
+	//>
+	return total
+}
+
+func isLast[T interface{ ~int | ~int64 }](n T, list []T) bool {
+	//<
+	n++
+	//>
+	return n == list[len(list)-1]
+}
+
+func constants() string {
+	const third, r, name, n = 1.0 / 3, 'a', "x\\y", 4
+	var a [n]int
+	//<
+	b := [n]int{1}
+	a = b
+	s := fmt.Sprintf("%T %v %T %v", third*3, third*3 == 1, r, r) + name
+	//>
+	return fmt.Sprint(s, a)
+}
+
+func most[E int | string](list []E) E {
+	best := list[0]
+	//<
+	for _, e := range list {
+		best = max(best, e)
+	}
+	//>
+	return best
+}
+
 func main() {
+	fmt.Println((&queue[int, string]{items: []int{1, 2}}).last(1), empty[[]string](3, 1), most([]string{"a", "c", "b"}), isLast(1, []int{2}), constants())
 	fmt.Println(rounds(), rounds2(), parts(), over(), named(), before(), shares(), goesOn(), builder())
 	fmt.Println(bare())
 }

@@ -436,9 +436,26 @@ pub(crate) fn types_named(
             {
                 return None;
             }
+            // semadex: nor what an import can't name.
+            if ide_completion::is_internal_to_jdk(db, platform, visible)
+                || !is_importable(db, visible, hir::file_scope(db, file).package())
+            {
+                return None;
+            }
             Some((ide_db::imports::importable_name(db, *class)?, Some(visible)))
         })
         .collect()
+}
+
+/// semadex: whether files of `package` can import `class`.
+fn is_importable(db: &dyn Db, class: ClassId, package: &str) -> bool {
+    std::iter::successors(Some(class), |class| hir::outer_class(db, *class)).all(|class| {
+        hir::class_header(db, class).is_none_or(|data| match data.flags.visibility() {
+            hir::Visibility::Public => true,
+            hir::Visibility::Private => false,
+            _ => data.package() == package,
+        })
+    })
 }
 
 /// 光标在一个无法解析的简单类型名上：为每个同名的类提供"导入"。

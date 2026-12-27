@@ -654,6 +654,18 @@ impl Call {
         }
     }
 
+    /// semadex: forgets the type parameters of which only a part is known.
+    pub fn forget_unknown(&mut self) {
+        let owner = GenericOwner::Method(self.method);
+        for idx in 0..self.sig.n_type_params {
+            let param = TypeParamId { owner, idx };
+            let bound = self.inference.bindings.get(param);
+            if bound.is_some_and(Ty::contains_unknown) && !self.inference.fixed.contains(&param) {
+                self.inference.forget(param);
+            }
+        }
+    }
+
     /// 返回类型。`expected` 用来确定只出现在返回类型里的类型参数；仍未确定的变成 `Unknown`。
     pub fn return_ty(
         &mut self,

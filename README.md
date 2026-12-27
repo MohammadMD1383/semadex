@@ -171,9 +171,10 @@ To have a check only in some folders, turn it off in `[checks]` and on in a `[[f
 
 The first query in a project starts a background process that keeps the language engines warm;
 later ones take milliseconds. Engines stop after 5 idle minutes and the process after 15.
-Together the engines of a project may use half of the machine's memory, or `SEMADEX_MEMORY_MB`.
-Above that, one that has grown since it loaded the project or that was unused for longest stops,
-and starts again when it is needed. `semadex status` shows what each uses.
+Together the engines may use half of the machine's memory, or `SEMADEX_MEMORY_MB`. Above that, one
+that has grown since it loaded the project or that was unused for longest stops, and starts again
+when it is needed. This counts the engines of all open projects and git worktrees. `semadex status`
+shows what each uses.
 Languages are plugins: a manifest and a native engine that speaks LSP. See
 [docs/plugins.md](docs/plugins.md).
 

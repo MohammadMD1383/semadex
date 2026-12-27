@@ -111,7 +111,7 @@ pub use crate::{
     change_signature::{
         ChangeSignatureInfo, ChangeSignatureParameter, ChangeSignatureParameterEdit,
         ChangeSignatureRequest, IntroduceParameterObjectKind, IntroduceParameterObjectRequest,
-        ParameterObjectInfo, SignatureUpdate,
+        ParameterElsewhere, ParameterObjectInfo, SignatureElsewhere, SignatureUpdate,
     },
     code_lens::{CodeLens, CodeLensKind},
     event_markers::{EventMarker, EventMarkerDirection, EventMarkerTarget},
@@ -1096,6 +1096,16 @@ impl Analysis {
         self.with_db(|db| named_refactorings::offered(db, position))
     }
 
+    /// semadex: what Kotlin code has to know of a new signature.
+    pub fn signature_elsewhere(
+        &self,
+        position: FilePosition,
+        signature: &str,
+    ) -> Cancellable<Option<SignatureElsewhere>> {
+        self.with_db(|db| change_signature::elsewhere(db, position, signature))
+    }
+
+    /// semadex: what one of them changes, or why it can't.
     pub fn named_change(
         &self,
         position: FilePosition,

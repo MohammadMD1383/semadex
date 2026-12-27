@@ -80,6 +80,16 @@ struct Candidate {
     dispatch: Option<Ty>,
 }
 
+/// semadex: what a call was found to call, and the value it is called on.
+pub(super) struct Chosen<'call> {
+    pub(super) location: ItemLocation,
+    pub(super) signature: &'call CallableSignature,
+    pub(super) on: Option<&'call Ty>,
+}
+
+/// semadex: which parameter each argument is for, and its type.
+pub(super) type ArgumentTypes = Vec<(usize, Ty)>;
+
 /// A call being resolved: the name it calls (written at `name_node`), its
 /// explicit type arguments and the type its value is expected to have.
 struct CallSite<'tree, 'call> {
@@ -275,6 +285,28 @@ impl<'db> Inferrer<'db> {
         result
     }
 
+    fn call_local(
+        &mut self,
+        callee: SyntaxNode<'_>,
+        local: LocalId,
+        arguments: &mut [Argument<'_>],
+    ) -> Ty {
+        let local_type = self.local_type(local);
+        if let Ty::Function(function) = &local_type {
+            let function = (**function).clone();
+            let result = self.invoke(Some(function.clone()), arguments);
+            self.record(callee, Reference::Local(local), result.clone());
+            self.check_invoked(callee, local, &function, arguments);
+            return result;
+        }
+        self.call_value(
+            callee,
+            Some(Reference::Local(local)),
+            &local_type,
+            arguments,
+        )
+    }
+
     /// `name(…)`: a local function value, or what the scope levels have.
     fn simple_call(
         &mut self,
@@ -342,20 +374,7 @@ impl<'db> Inferrer<'db> {
             local = None;
         }
         if let Some(local) = local {
-            let local_type = self.local_type(local);
-            if let Ty::Function(function) = &local_type {
-                let function = (**function).clone();
-                let result = self.invoke(Some(function.clone()), arguments);
-                self.record(callee, Reference::Local(local), result.clone());
-                self.check_invoked(callee, local, &function, arguments);
-                return result;
-            }
-            return self.call_value(
-                callee,
-                Some(Reference::Local(local)),
-                &local_type,
-                arguments,
-            );
+            return self.call_local(callee, local, arguments);
         }
         let levels = self.simple_levels(name, callee.start_byte());
         // A function and a property of function type may share the name
@@ -553,7 +572,33 @@ impl<'db> Inferrer<'db> {
         };
         let name_node = named_children(suffix).find(|child| child.kind() == "simple_identifier");
         let member = name_node.map(|name| self.name(name));
-        let receiver = self.member_receiver(receiver_node, member);
+        // semadex: `this.name(…)` of a class in a body.
+        if let (Some(name_node), Some(member)) = (name_node, member)
+            && let Some(local) = self.local_member_of(receiver_node, member)
+        {
+            self.expression(receiver_node, None);
+            return self.call_local(name_node, local, arguments);
+        }
+        let mut receiver = self.member_receiver(receiver_node, member);
+        // semadex: what a class in a body inherits is called as what has it, but an
+        // extension gets the class itself.
+        let mut is_inherited = false;
+        if let (Some(member), true) = (member, self.is_of_local_class(receiver_node))
+            && let Typed::Value(Ty::Class(_)) = &receiver
+        {
+            let levels = self.qualified_levels(&receiver, false, member);
+            let members = levels.unwrap_or_default().into_iter();
+            let members: Vec<Level> = members
+                .filter(|level| matches!(level, Level::Members(_)))
+                .collect();
+            is_inherited = self.any_shape_fits(&members, member, arguments);
+            if !is_inherited {
+                receiver = Typed::Value(Ty::Unknown);
+            }
+        }
+        if is_inherited {
+            self.enter_uncertain_scope();
+        }
         let safe = has_token(suffix, "?.");
         // `x?.let { … x … }`: past the receiver, the call runs only when
         // `x` isn't null.
@@ -575,6 +620,9 @@ impl<'db> Inferrer<'db> {
             expected,
         );
         self.certain_receiver = outer;
+        if is_inherited {
+            self.leave_uncertain_scope();
+        }
         if let Some(null_way) = null_way {
             let call_way = std::mem::take(&mut self.flow);
             self.flow = self.merge(vec![null_way, call_way]);
@@ -1786,6 +1834,12 @@ impl<'db> Inferrer<'db> {
             return Some(result);
         }
         self.check_ambiguity(call, &best, arguments);
+        for shaped in &best {
+            let candidate = &shaped.candidate;
+            if let Some(on) = candidate.receiver.as_ref().or(candidate.dispatch.as_ref()) {
+                self.unclear_builder_call(call.name_node, on);
+            }
+        }
         let result = self.ambiguous(
             &best,
             arguments,
@@ -2052,6 +2106,21 @@ impl<'db> Inferrer<'db> {
         result: &Ty,
     ) {
         self.record_labels(chosen, arguments);
+        let candidate = &chosen.candidate;
+        let known = Chosen {
+            location: candidate.callable.location(),
+            signature: &candidate.signature,
+            on: candidate.receiver.as_ref().or(candidate.dispatch.as_ref()),
+        };
+        let types: ArgumentTypes = arguments
+            .iter()
+            .zip(&chosen.parameter_of)
+            .map(|(argument, index)| match &argument.value {
+                ArgumentValue::Typed { ty, .. } if !argument.spread => (*index, ty.clone()),
+                _ => (*index, Ty::Unknown),
+            })
+            .collect();
+        self.note_builder_call(call.name_node, call.name, &known, &types);
         self.record_callee(
             call.name_node,
             Reference::Declaration(chosen.candidate.callable.location()),
@@ -2387,8 +2456,12 @@ impl<'db> Inferrer<'db> {
                         && !self.is_multiplatform(candidate.callable.location())
                 })
                 .map(|result| Requirement::new(super::MismatchSite::Return, result));
+            let is_builder = self.begin_builder(&declared, &expected_lambda, parameters);
             let ty = self.function_value(node, Some(&expected_lambda), label);
             self.lambda_requirement = None;
+            if is_builder {
+                self.end_builder(&mut substitution);
+            }
             // Against the declared `() -> T`, not `() -> X` with `T` already
             // bound: a lambda giving `X?` makes `T` nullable.
             self.types
@@ -3117,6 +3190,10 @@ impl<'db> Inferrer<'db> {
             })
         });
         let names_type = !is_value && receiver.is_some_and(|node| self.names_type(node));
+        if self.probed(name_node) {
+            let before = receiver_type.clone();
+            self.capture_after(before.map(|ty| super::Qualifier::Reference(ty, names_type)));
+        }
         let mut is_static = false;
         let declarations: Vec<ItemLocation> = match &receiver_type {
             Some(receiver_type) => {

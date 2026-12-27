@@ -374,3 +374,73 @@ func recovers() {
 		}
 	})
 }
+
+// The fix of an analyzer is offered only if the code compiles with it, less the imports it no longer needs.
+func TestFixOfAdvice(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- a.go --
+package m
+
+import "fmt"
+
+var s = fmt.Sprintf("a")
+
+func f() int {
+	for {
+	}
+	n := 1
+	return n
+}
+
+func g() {
+	n := 1
+	return
+	println(n)
+}
+
+func h() {
+	return
+	Println()
+}
+
+func Println() {}
+`
+	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
+		env.OpenFile("a.go")
+		for at, want := range map[string]string{"fmt.Sprintf": "[Replace with string literal Delete var \"s\"]", "n := 1\n\treturn n": "[]", "Println": "[Remove]", "println.n.": "[]"} {
+			report, err := env.Editor.Server.Diagnostic(env.Ctx, &protocol.DocumentDiagnosticParams{TextDocument: env.Editor.TextDocumentIdentifier("a.go")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rng := env.RegexpSearch("a.go", at).Range
+			titles := []string{}
+			for _, d := range report.Value.(protocol.RelatedFullDocumentDiagnosticReport).Items {
+				if d.Range.Start.Line != rng.Start.Line {
+					continue
+				}
+				actions, err := env.Editor.Server.CodeAction(env.Ctx, &protocol.CodeActionParams{
+					TextDocument: env.Editor.TextDocumentIdentifier("a.go"), Range: d.Range,
+					Context: protocol.CodeActionContext{Diagnostics: []protocol.Diagnostic{d}, Only: []protocol.CodeActionKind{protocol.QuickFix}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, a := range actions {
+					titles = append(titles, a.Title)
+					if strings.HasPrefix(a.Title, "Replace") {
+						if text := a.Edit.DocumentChanges[0].TextDocumentEdit.Edits; protocol.AsTextEdits(text)[0].Range.Start.Line != 2 {
+							t.Errorf("the import stays: %v", text)
+						}
+					}
+				}
+			}
+			if got := fmt.Sprint(titles); got != want {
+				t.Errorf("%s: %s, want %s", at, got, want)
+			}
+		}
+	})
+}

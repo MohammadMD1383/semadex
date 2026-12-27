@@ -284,6 +284,10 @@ title. These help an agent:
 - With `experimental.newErrors` announced, the core sends `semadex/newErrors` with a `textDocument` after it
   wrote a fix, and shows what comes back in `{items: [{uri, items: [diagnostic]}]}`: the errors that were not
   there before. Return null when that is not known. It is for refactorings that can break code.
+- After `textDocument/rename`, and for a name that the agent chose, the core looks whether the name is taken: it shows
+  the engine the changed files with `textDocument/didChange`, writes nothing, and asks for `textDocument/definition` at
+  each place with that name. If one leads elsewhere than before, the change is refused. An engine that finds such
+  clashes by itself can say more about them, and is asked first.
 - With `only: ["quickfix"]` the core asks about one problem. Leave refactorings out then.
 
 ## Diagnostics

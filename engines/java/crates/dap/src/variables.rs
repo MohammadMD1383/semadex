@@ -962,6 +962,8 @@ impl Session {
         // 悬停时只读：不调用方法、不新建对象，也不执行代码片段
         let allow_invoke = args.get("context").and_then(Json::as_str) != Some("hover");
         let mut cx = Cx::new(vm.clone(), frame, allow_invoke);
+        // semadex: only who asks on purpose changes something, not a watch.
+        cx.assigns = args.get("context").and_then(Json::as_str) == Some("repl") && !cx.kotlin;
         let val = if allow_invoke {
             self.eval_source(&mut cx, expression)?
         } else {

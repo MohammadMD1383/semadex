@@ -10,6 +10,7 @@
 
 use rustc_hash::FxHashMap;
 
+use super::LocalKind;
 use super::declarations::Inferrer;
 use super::fit::Fit;
 use super::narrowing::Narrowed;
@@ -101,6 +102,9 @@ impl Inferrer<'_> {
     pub(super) fn narrow(&mut self, narrowings: &[(Narrowed, Ty)]) {
         let implied = self.implied_not_null(narrowings);
         for (subject, ty) in narrowings.iter().chain(implied.iter()) {
+            if self.may_change_anytime(*subject) {
+                continue;
+            }
             let fact = match ty {
                 // semadex: how `join_narrowings` says that it is unsure.
                 Ty::Error => Fact::Unsure,
@@ -131,7 +135,14 @@ impl Inferrer<'_> {
 
     /// From here on, nothing is judged of `subject`.
     pub(super) fn make_unsure(&mut self, subject: Narrowed) {
-        self.flow.set(subject, Fact::Unsure);
+        if !self.may_change_anytime(subject) {
+            self.flow.set(subject, Fact::Unsure);
+        }
+    }
+
+    /// semadex: a `var` of a class in a body, whose other functions change it too.
+    fn may_change_anytime(&self, subject: Narrowed) -> bool {
+        matches!(subject, Narrowed::Local(local) if self.local_kind(local) == LocalKind::MemberVariable)
     }
 
     /// From here on, `subject` is as declared.

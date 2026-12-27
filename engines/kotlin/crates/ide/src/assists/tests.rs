@@ -1436,6 +1436,173 @@ class Front implements Door {
 }
 
 #[test]
+fn members_in_one_line_and_of_an_objects_class_move_right() {
+    let code = "open class Shape(val w: Int) { fun area(): Int = 1; private fun half() = 2 }\nobject Single { fun go(): Int = 1; @JvmField val x = 2 }\n";
+    let files = format!("//- /app/a/Main.kt\npackage a\n{code}");
+    let text = after(&files, "Shape", "extract.superclass", Some("Base"));
+    assert!(
+        text.contains("open class Shape(override val w: Int) : Base() { private fun half() = 2 }"),
+        "{text}"
+    );
+    let text = after(&files, "Single", "extract.superclass", Some("Base"));
+    assert!(
+        text.contains("object Single : Base() { @JvmField val x = 2 }"),
+        "{text}"
+    );
+    let text = after(&files, "Single", "extract.superclass", Some("Base(x)"));
+    assert!(text.starts_with("refused: `JvmField` makes it"), "{text}");
+}
+
+#[test]
+fn calls_among_the_arguments_of_a_changed_call_are_changed_too() {
+    let code = "fun first(a: Int, b: Int) = a + b\nfun second(done: () -> Int, n: Int) = done() + n\nval x = first(first(1, 2), first(3, first(4, 5)))\nval y = second({ second({ 1 }, 2) }, 3)\n";
+    let files = format!("//- /app/a/Main.kt\npackage a\n{code}");
+    let text = after(&files, "first", "signature", Some("b, a, c: Int = 0"));
+    assert!(
+        text.contains("val x = first(a = first(2, 1, 0), b = first(first(5, 4, 0), 3, 0), c = 0)"),
+        "{text}"
+    );
+    let text = after(&files, "second", "signature", Some("n, done"));
+    assert!(
+        text.contains("val y = second(3, { second(2, { 1 }) })"),
+        "{text}"
+    );
+}
+
+#[test]
+fn lambdas_and_the_order_of_arguments_follow_a_changed_signature() {
+    let code = "\
+fun interface Sender { fun go(a: String, b: String): String }
+val s = Sender { a, b -> a + b }
+fun take(sender: Sender) = sender.go(x(), y())
+fun x() = \"x\"
+fun y() = \"y\"
+val t = take { p, q -> p + q }
+val u = take { _, q -> s.go(\"1\", q) }
+";
+    let files = format!("//- /app/a/Main.kt\npackage a\n{code}");
+    let text = after(&files, "go", "signature", Some("b, a, c: Int = 0"));
+    assert_eq!(
+        text.trim_start_matches("package a\n"),
+        "\
+fun interface Sender { fun go(b: String, a: String, c: Int): String }
+val s = Sender { b, a, _ -> a + b }
+fun take(sender: Sender) = sender.go(a = x(), b = y(), c = 0)
+fun x() = \"x\"
+fun y() = \"y\"
+val t = take { q, p, _ -> p + q }
+val u = take { q, _, _ -> s.go(q, \"1\", 0) }
+"
+    );
+    let text = after(&files, "go", "signature", Some("b"));
+    assert_eq!(text, "refused: the function in line 3 uses `a`");
+    let one = "\
+fun interface Op { fun run(n: Int): Int }
+val a = Op { it + 1 }
+val b = Op { 2 }
+fun with(op: Op) = op.run(1)
+fun plain(n: Int) = n
+";
+    let files = format!("//- /app/a/Main.kt\npackage a\n{one}");
+    let text = after(&files, "run", "signature", Some("s: String = \"\", n"));
+    assert!(text.contains("val a = Op { _, it -> it + 1 }"), "{text}");
+    assert!(text.contains("val b = Op { _, _ -> 2 }"), "{text}");
+    let files = format!("{files}val c = with(::plain)\n");
+    let text = after(&files, "run", "signature", Some("s: String = \"\", n"));
+    assert!(
+        text.starts_with("refused: the function in line 7 is no lambda"),
+        "{text}"
+    );
+}
+
+/// The engine of Java changes the Java code, and says what the parameters are then.
+#[test]
+fn kotlin_code_follows_a_java_method_with_other_parameters() {
+    let files = "\
+//- /app/a/Main.kt
+package a
+class Local : Base(1) {
+    override fun run(count: Int, then: Then): Int = super.run(count, then) + count
+}
+fun use(base: Base) {
+    base.run(1) { println(it) }
+    object : Base(2) { override fun run(n: Int, t: Then) = n }.run(3, { })
+}
+//- /app/a/Base.java
+package a;
+public class Base {
+    public Base(int size) {}
+    public int run(int n, Then then) { return n; }
+}
+//- /app/a/Then.java
+package a;
+public interface Then { void go(int n); }
+";
+    let follow = |name: &str, old: &[&str], new: &[(&str, Option<usize>, &str, &str)]| {
+        let fixture = Fixture::with_mini_stdlib(files);
+        let analysis = Analysis {
+            db: fixture.database.clone(),
+        };
+        let file = fixture.file("/app/a/Base.java");
+        let offset = fixture.vfs.contents(file).unwrap().find(name).unwrap();
+        let old: Vec<_> = old.iter().map(|it| ((*it).to_owned(), false)).collect();
+        let written = |text: &str| (!text.is_empty()).then(|| text.to_owned());
+        let new: Vec<_> = new
+            .iter()
+            .map(|(name, old, ty, value)| crate::FromJava {
+                name: (*name).to_owned(),
+                old: *old,
+                ty: written(ty),
+                value: written(value),
+            })
+            .collect();
+        let change = analysis.follow_java_signature(file, offset, &old, &new);
+        match change.unwrap() {
+            Ok(change) => applied(&fixture, change),
+            Err(why) => why,
+        }
+    };
+    let text = follow(
+        "run",
+        &["n", "then"],
+        &[
+            ("s", None, "String", "\"a\""),
+            ("n", Some(0), "long", ""),
+            ("then", Some(1), "", ""),
+        ],
+    );
+    assert_eq!(
+        text,
+        "\
+package a
+class Local : Base(1) {
+    override fun run(s: String?, count: Long, then: Then): Int = super.run(\"a\", count, then) + count
+}
+fun use(base: Base) {
+    base.run(\"a\", 1) { println(it) }
+    object : Base(2) { override fun run(s: String?, n: Long, t: Then) = n }.run(\"a\", 3, { })
+}
+"
+    );
+    let text = follow(
+        "Base(int",
+        &["size"],
+        &[("size", Some(0), "", ""), ("wide", None, "boolean", "true")],
+    );
+    assert!(text.contains("class Local : Base(1, true) {"), "{text}");
+    assert!(text.contains("object : Base(2, true) {"), "{text}");
+    let list = [
+        ("all", None, "List<String>", "null"),
+        ("n", Some(0), "", ""),
+        ("then", Some(1), "", ""),
+    ];
+    assert_eq!(
+        follow("run", &["n", "then"], &list),
+        "Kotlin has another word for `List<String>`"
+    );
+}
+
+#[test]
 fn what_would_not_compile_is_refused() {
     let files = "\
 //- /app/a/Main.kt
@@ -1682,4 +1849,135 @@ fn an_inlined_variable_keeps_the_order_of_what_happens() {
         "inline",
     );
     assert!(kept.contains("return tick(tick(1)) - tick(2)"), "{kept}");
+}
+
+#[test]
+fn type_parameters_of_an_inlined_function_are_what_they_are_there() {
+    let head = "\
+class Bag<E>
+class Box<T>(val any: Any?) {
+    fun put(value: Any?) {
+        val it = value as T
+        val same: T? = it
+    }
+}
+";
+    let used = |use_: &str| one(&format!("{head}{use_}"), "put", "inline");
+    let known = used("fun use(b: Box<Bag<String?>>) {\n    b.put(1)\n}\n");
+    assert!(
+        known.contains("val it = 1 as Bag<String?>\n    val same: Bag<String?>? = it"),
+        "{known}"
+    );
+    let nullable = used("fun use(b: Box<String?>) {\n    b.put(1)\n}\n");
+    assert!(
+        nullable.contains("val it = 1 as String?\n    val same: String? = it"),
+        "{nullable}"
+    );
+    let own = used("class A<T>(val b: Box<T>) {\n    fun use() {\n        b.put(1)\n    }\n}\n");
+    assert!(
+        own.contains("val it = 1 as T\n        val same: T? = it"),
+        "{own}"
+    );
+    let inherited = used("class A : Box<Int>(1) {\n    fun use() {\n        put(1)\n    }\n}\n");
+    assert!(inherited.contains("val it = 1 as Int\n"), "{inherited}");
+    assert_eq!(
+        used("class A<T> {\n    fun use(b: Box<*>, t: T) {\n        b.put(t)\n    }\n}\n"),
+        "refused: the use in line 11 is where it isn't known what `T` is"
+    );
+    let function = "\
+class Bag<E> { fun get(at: Int): E = TODO() }
+inline fun <reified K, V> Bag<V>.pick(value: Any?): V {
+    val it = value as K
+    val first: V = get(0)
+    return first
+}
+fun use(all: Bag<Int>) {
+    val picked = all.pick<String, Int>(1)
+}
+";
+    let explicit = one(function, "pick", "inline");
+    assert!(
+        explicit.contains("val it = 1 as String\n    val first: Int = all.get(0)\n"),
+        "{explicit}"
+    );
+    let inferred = "\
+class Pair2<A, B>
+fun <V> show(value: V, other: Any?) {
+    val it: V = value
+    println(it)
+}
+fun use(all: Pair2<Int, String>) {
+    show(all, 1)
+}
+";
+    let inferred = one(inferred, "show", "inline");
+    assert!(
+        inferred.contains("val it: Pair2<Int, String> = all\n"),
+        "{inferred}"
+    );
+}
+
+#[test]
+fn missing_members_have_the_bounds_of_their_type_parameters() {
+    let files = "\
+//- /app/a/Main.kt
+package a
+class Here : Base<Int>
+//- /app/b/Base.kt
+package b
+class Other
+interface Bag<E>
+interface Base<E> {
+    fun <T : Other> one(value: T): T
+    fun <T : Comparable<T>, R> two(value: T): R where T : Bag<E>
+}
+";
+    let files = files.replace(
+        "class Here : Base<Int>",
+        "import b.Base\nclass Here : Base<Int>",
+    );
+    let text = after(&files, "Here", "implement", None);
+    assert!(text.contains("import b.Other"), "{text}");
+    assert!(
+        text.contains("override fun <T : Other> one(value: T): T {"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "override fun <T, R> two(value: T): R where T : Comparable<T>, T : Bag<Int> {"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_inverted_member_of_java_is_inverted_where_kotlin_calls_the_one_of_java() {
+    let files = "\
+//- /app/a/Main.kt
+package a
+class Own : Op { override fun ready(): Boolean = false }
+fun use(op: Op, own: Own) = if (op.ready()) 1 else if (!own.ready()) 2 else 3
+//- /app/a/Op.java
+package a;
+public interface Op { default boolean ready() { return true; } }
+";
+    let fixture = Fixture::with_mini_stdlib(files);
+    let analysis = Analysis {
+        db: fixture.database.clone(),
+    };
+    let file = fixture.file("/app/a/Main.kt");
+    let start = fixture.vfs.contents(file).unwrap().find("ready").unwrap();
+    let range = TextRange::new(start, start + "ready".len());
+    let change = analysis
+        .resolve_assist(file, range, "invert", Some("busy"), true)
+        .unwrap();
+    let text = applied(&fixture, change.unwrap().0);
+    assert!(
+        text.contains("override fun busy(): Boolean = true"),
+        "{text}"
+    );
+    assert!(
+        text.contains("if (!op.busy()) 1 else if (own.busy()) 2 else 3"),
+        "{text}"
+    );
 }

@@ -398,6 +398,7 @@ func (s *server) diagnoseOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 			packages := make(map[metadata.PackageID]bool)
 			analyze := make(map[metadata.PackageID]*metadata.Package)
 			within := make(map[protocol.DocumentURI]*metadata.Package)
+			withoutTests := make(map[metadata.PackageID]bool)
 			for _, uri := range b.Files {
 				mps, err := other.MetadataForFile(ctx, uri, false)
 				if err != nil {
@@ -415,7 +416,12 @@ func (s *server) diagnoseOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 				}
 				within[uri] = mps[0]
 				packages[mps[0].ID] = true
-				if widest := mps[len(mps)-1]; b.Named && !other.SemadexAssumesC(ctx, mps[0].ID) {
+				widest := mps[len(mps)-1]
+				if widest != mps[0] && sourceSize(widest) > largePackage {
+					widest = mps[0]
+					withoutTests[widest.ID] = true
+				}
+				if b.Named && !other.SemadexAssumesC(ctx, mps[0].ID) {
 					analyze[widest.ID] = widest
 				}
 			}
@@ -424,6 +430,11 @@ func (s *server) diagnoseOtherBuilds(ctx context.Context, snapshot *cache.Snapsh
 				return err
 			}
 			analysis, err := golang.Analyze(ctx, other, analyze, nil)
+			for uri, mp := range within {
+				if withoutTests[mp.ID] {
+					analysis[uri] = slices.DeleteFunc(slices.Clone(analysis[uri]), func(d *cache.Diagnostic) bool { return d.Source == "unusedfunc" })
+				}
+			}
 			if err != nil {
 				return err
 			}
@@ -631,6 +642,19 @@ func withoutClashes(ctx context.Context, snapshot *cache.Snapshot, mp *metadata.
 	return slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool {
 		return d.Code == "DuplicateDecl" || programs && d.Severity == protocol.SeverityError && d.Source == cache.TypeError
 	})
+}
+
+// largePackage is the size in bytes from which a package is analyzed without its tests for other
+// systems: with them, that can take ten times as long, and once for each system.
+const largePackage = 4 << 20
+
+func sourceSize(mp *metadata.Package) (size int64) {
+	for _, uri := range mp.CompiledGoFiles {
+		if info, err := os.Stat(uri.Path()); err == nil {
+			size += info.Size()
+		}
+	}
+	return size
 }
 
 // notMeant leaves out errors of what isn't there in a package that can't be meant for the build, as it

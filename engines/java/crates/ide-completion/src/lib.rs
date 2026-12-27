@@ -26,7 +26,7 @@ use crate::{
     item::{score, Completions},
 };
 
-pub use crate::item::{CompletionItem, CompletionItemKind, CompletionResolve};
+pub use crate::item::{is_internal_to_jdk, CompletionItem, CompletionItemKind, CompletionResolve};
 
 #[derive(Debug, Clone)]
 pub struct CompletionConfig {

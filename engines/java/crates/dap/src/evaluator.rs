@@ -77,6 +77,8 @@ pub(crate) struct Cx {
     pub frame: FrameRef,
     /// 能不能调用方法、新建对象。悬停求值不能：鼠标划过不该改变程序状态
     pub allow_invoke: bool,
+    /// semadex: whether the text may change variables of the program
+    pub assigns: bool,
     /// 正在执行代码片段时：它的局部变量和时限
     pub fragment: Option<Fragment>,
     imports: Option<Rc<Imports>>,
@@ -113,6 +115,7 @@ impl Cx {
             vm,
             frame,
             allow_invoke,
+            assigns: false,
             fragment: None,
             imports: None,
             converted: false,
@@ -151,7 +154,7 @@ pub(crate) fn is_primitive_signature(signature: &str) -> bool {
     signature.len() == 1 && signature != "V"
 }
 
-fn operand(expr: Option<ast::Expr>) -> anyhow::Result<ast::Expr> {
+pub(crate) fn operand(expr: Option<ast::Expr>) -> anyhow::Result<ast::Expr> {
     expr.context(incomplete())
 }
 
@@ -172,12 +175,61 @@ fn type_not_value(signature: &str) -> String {
     )
 }
 
+/// `this` and what is around it.
+fn objects_in_scope(vm: &Vm, frame: &FrameRef) -> anyhow::Result<Vec<u64>> {
+    let this = vm.this_object(frame.thread, frame.frame)?;
+    let mut objects = Vec::new();
+    if let Some(this) = this.object_id() {
+        objects.push(this);
+        objects.extend(outer_instances(vm, this));
+    }
+    Ok(objects)
+}
+
+/// semadex: the field that a name alone means: the class that has it, and the object, 0 for a static one.
+pub(crate) fn field_in_scope(
+    vm: &Vm,
+    frame: &FrameRef,
+    name: &str,
+) -> anyhow::Result<Option<(u64, FieldInfo, u64)>> {
+    let objects = objects_in_scope(vm, frame)?;
+    let lexical = enclosing_classes(vm, frame.location.class);
+    // 先按词法作用域找：从包着当前代码的那个类开始，字段不按运行时类型分派
+    for &object in &objects {
+        let chain = vm.class_chain(vm.object_type(object)?)?;
+        if let Some(&class) = lexical.iter().find(|c| chain.contains(c)) {
+            if let Some((declaring, field)) = find_field(vm, class, name)? {
+                return Ok(Some((declaring, field, object)));
+            }
+        }
+    }
+    for &class in &lexical {
+        if let Some((declaring, field)) = find_field(vm, class, name)? {
+            if field.is_static() {
+                return Ok(Some((declaring, field, 0)));
+            }
+        }
+    }
+    // 词法上都找不到，才退回对象的运行时类型：子类才有的字段在监视里仍然读得到
+    for &object in &objects {
+        if let Some((declaring, field)) = find_field(vm, vm.object_type(object)?, name)? {
+            return Ok(Some((declaring, field, object)));
+        }
+    }
+    Ok(None)
+}
+
 fn no_field_value() -> &'static str {
     trs!("JVM 没有返回字段值", "The JVM returned no field value")
 }
 
 /// 字段的值：静态字段读 `declaring` 类，实例字段读 `object`。
-fn field_value(vm: &Vm, declaring: u64, field: FieldInfo, object: u64) -> anyhow::Result<Val> {
+pub(crate) fn field_value(
+    vm: &Vm,
+    declaring: u64,
+    field: FieldInfo,
+    object: u64,
+) -> anyhow::Result<Val> {
     let values = if field.is_static() {
         vm.static_values(declaring, &[field.id])?
     } else {
@@ -315,7 +367,7 @@ impl Session {
             E::UnaryExpr(unary) => {
                 let op = unary.op_token().map(|t| t.kind()).context(incomplete())?;
                 if matches!(op, SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS) {
-                    if cx.fragment.is_some() {
+                    if cx.fragment.is_some() || cx.assigns {
                         return self.eval_increment(cx, unary.operand(), op, false);
                     }
                     bail!(trs!(
@@ -360,11 +412,11 @@ impl Session {
             E::InstanceofExpr(instanceof) => self.eval_instanceof(cx, instanceof),
             E::CastExpr(cast) => self.eval_cast(cx, cast),
             E::ClassLiteral(literal) => self.eval_class_literal(cx, literal),
-            E::PostfixExpr(postfix) if cx.fragment.is_some() => {
+            E::PostfixExpr(postfix) if cx.fragment.is_some() || cx.assigns => {
                 let op = postfix.op_token().map(|t| t.kind()).context(incomplete())?;
                 self.eval_increment(cx, postfix.operand(), op, true)
             }
-            E::AssignExpr(assignment) if cx.fragment.is_some() => {
+            E::AssignExpr(assignment) if cx.fragment.is_some() || cx.assigns => {
                 self.eval_assignment(cx, assignment)
             }
             E::PostfixExpr(_) => bail!(trs!(
@@ -421,36 +473,11 @@ impl Session {
                 return Ok(Val::Jdwp(inner, signature));
             }
         }
-        let this = vm.this_object(frame.thread, frame.frame)?;
-        let mut objects = Vec::new();
-        if let Some(this) = this.object_id() {
-            objects.push(this);
-            objects.extend(outer_instances(&vm, this));
-        }
-        let lexical = enclosing_classes(&vm, frame.location.class);
-        // 先按词法作用域找：从包着当前代码的那个类开始，字段不按运行时类型分派
-        for &object in &objects {
-            let chain = vm.class_chain(vm.object_type(object)?)?;
-            if let Some(&class) = lexical.iter().find(|c| chain.contains(c)) {
-                if let Some((declaring, field)) = find_field(&vm, class, name)? {
-                    return field_value(&vm, declaring, field, object);
-                }
-            }
-        }
-        for &class in &lexical {
-            if let Some((declaring, field)) = find_field(&vm, class, name)? {
-                if field.is_static() {
-                    return field_value(&vm, declaring, field, 0);
-                }
-            }
-        }
-        // 词法上都找不到，才退回对象的运行时类型：子类才有的字段在监视里仍然读得到
-        for &object in &objects {
-            if let Some((declaring, field)) = find_field(&vm, vm.object_type(object)?, name)? {
-                return field_value(&vm, declaring, field, object);
-            }
+        if let Some((declaring, field, object)) = field_in_scope(&vm, &frame, name)? {
+            return field_value(&vm, declaring, field, object);
         }
         if cx.kotlin {
+            let mut objects = objects_in_scope(&vm, &frame)?;
             objects.extend(self.kotlin_receiver(&vm, &frame)?);
             for &object in &objects {
                 let class = vm.object_type(object)?;
@@ -544,7 +571,7 @@ impl Session {
     /// 表达式的静态类型（签名）对应的类。同名的类可以由不同的 ClassLoader 各载入一份，只按签名
     /// 找会选错：对象不是 null 时从对象自己的类层次（含接口）里找；是 null 时只在这个类已经载入、
     /// 同名的类又只有一份时才认。
-    fn declared_class(
+    pub(crate) fn declared_class(
         &mut self,
         cx: &mut Cx,
         object: u64,
@@ -1300,7 +1327,7 @@ impl Session {
     }
 
     /// JDWP 读静态字段不会初始化类，读到的是默认值：片段里读之前、以及读片段加载的类之前先初始化。
-    fn ensure_initialized(&mut self, cx: &mut Cx, class: u64) -> anyhow::Result<()> {
+    pub(crate) fn ensure_initialized(&mut self, cx: &mut Cx, class: u64) -> anyhow::Result<()> {
         if cx.fragment.is_none() && !self.uninitialized.contains(&class) {
             return Ok(());
         }

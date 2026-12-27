@@ -1,5 +1,6 @@
 //! 补全条目及其构造。
 
+use base_db::Db;
 use hir::{
     class_data, is_assignable, lookup_field, lookup_methods, resolve_simple_type, ClassId,
     ClassKind, FieldCandidate, LocalData, LocalKind, MethodCandidate, Ty, TypeNs,
@@ -35,32 +36,50 @@ fn outermost(db: &dyn hir::Db, class: ClassId) -> SmolStr {
 /// 导出它（`jdk.unsupported` 导出的 `sun.misc`、`jdk.httpserver` 导出的
 /// `com.sun.net.httpserver`、`jdk.jfr` 这些照常给）。
 fn jdk_internal(ctx: &CompletionContext<'_>, class: ClassId) -> bool {
-    let name = class.binary_name(ctx.db);
+    in_hidden_package(ctx.db, class, || {
+        let exported = ctx
+            .exported_packages
+            .get_or_init(|| exported_packages(ctx.db, ctx.platform));
+        exported.as_ref()
+    })
+}
+
+/// semadex: the same for code that asks about few classes.
+pub fn is_internal_to_jdk(db: &dyn Db, platform: hir::Platform, class: ClassId) -> bool {
+    let exported = std::cell::OnceCell::new();
+    in_hidden_package(db, class, || {
+        let exported = exported.get_or_init(|| exported_packages(db, platform));
+        exported.as_ref()
+    })
+}
+
+fn in_hidden_package<'a>(
+    db: &dyn Db,
+    class: ClassId,
+    exported: impl FnOnce() -> Option<&'a FxHashSet<SmolStr>>,
+) -> bool {
+    let name = class.binary_name(db);
     let Some((package, _)) = name.rsplit_once('/') else {
         return false;
     };
-    if !["sun/", "com/sun/", "jdk/"]
+    ["sun/", "com/sun/", "jdk/"]
         .iter()
         .any(|p| package.starts_with(p))
-    {
-        return false;
-    }
-    let exported = ctx.exported_packages.get_or_init(|| {
-        let graph = hir::module_graph(ctx.db, ctx.platform);
-        graph.get("java.base")?;
-        Some(
-            graph
-                .iter()
-                .filter(|module| !module.automatic)
-                .flat_map(|module| module.exports.iter())
-                .filter(|(_, targets)| targets.is_empty())
-                .map(|(package, _)| SmolStr::new(package.replace('.', "/")))
-                .collect(),
-        )
-    });
-    exported
-        .as_ref()
-        .is_some_and(|exported| !exported.contains(package))
+        && exported().is_some_and(|exported| !exported.contains(package))
+}
+
+fn exported_packages(db: &dyn Db, platform: hir::Platform) -> Option<FxHashSet<SmolStr>> {
+    let graph = hir::module_graph(db, platform);
+    graph.get("java.base")?;
+    Some(
+        graph
+            .iter()
+            .filter(|module| !module.automatic)
+            .flat_map(|module| module.exports.iter())
+            .filter(|(_, targets)| targets.is_empty())
+            .map(|(package, _)| SmolStr::new(package.replace('.', "/")))
+            .collect(),
+    )
 }
 
 /// 类在补全位置能不能访问（JLS 6.6.1）：它自己和它的每一层外层类都要能访问。

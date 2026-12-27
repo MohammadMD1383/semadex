@@ -4050,7 +4050,7 @@ fun use(account: Account, store: Store) {
             baseCall Method
             toString Method
             hashCode Method
-            also Function"#]],
+            describe Function"#]],
     );
 }
 
@@ -4482,7 +4482,8 @@ fn uses_by_a_sign_are_references_and_keep_the_name() {
         setValue: 33 `by`
         minusAssign: 32 `-=`
         next: 26 `in`
-        hasNext: 26 `in`"#]].assert_eq(&lines.join("\n"));
+        hasNext: 26 `in`"#]]
+    .assert_eq(&lines.join("\n"));
     // What a data class is given is taken apart, and may have another name.
     let left = text.find("left").unwrap();
     assert_eq!(analysis.references(file, left, false).unwrap().len(), 1);
@@ -4558,7 +4559,8 @@ enum class E(val q: Int) { A(1), B(2) }
         constructor(), constructor: S x1, ref x1
         var size, size: type x1
         class R, R: Q x1
-        class E, E: E x2"#]].assert_eq(&lines.join("\n"));
+        class E, E: E x2"#]]
+    .assert_eq(&lines.join("\n"));
     let j = text.find("run(): Int = 1").unwrap();
     assert_eq!(analysis.references(file, j, false).unwrap().len(), 3);
 }
@@ -4586,7 +4588,8 @@ fun use(v: V) = v + v
         import b.V
         import b.plus
         fun use(v: V) = v + v
-    "#]].assert_eq(&files_after_rename(
+    "#]]
+    .assert_eq(&files_after_rename(
         fixture,
         &[("/app/a/Ops.kt", "Ops", "b")],
     ));
@@ -4841,6 +4844,49 @@ class Account {
             .unwrap(),
         Err(crate::RenameError::NothingToRename)
     );
+}
+
+/// The Java engine changes the Java files.
+#[test]
+fn renaming_a_member_with_java_overrides_changes_the_kotlin_files() {
+    let source = |at: &str| {
+        let text = r#"
+//- /app/a/Payments.kt
+package a
+interface Payment { fun settle(times: Int) }
+class Cash : JavaPayment() { override fun settle(times: Int) {} }
+class Task : JavaTask() { override fun work() {} }
+fun use(payment: JavaPayment, task: JavaTask) { payment.settle(1); task.work() }
+//- /app/a/JavaPayment.java
+package a;
+public class JavaPayment implements Payment { public void settle(int times) {} }
+//- /app/a/JavaTask.java
+package a;
+public abstract class JavaTask { public abstract void work(); }
+"#;
+        Fixture::with_mini_stdlib(&text.replacen(at, &format!("{at}$0"), 1))
+    };
+    let renamed = |at: &str| {
+        let fixture = source(at);
+        let (file, offset) = fixture.cursor();
+        let change = analysis(&fixture).rename(file, offset, "done").unwrap()?;
+        let [(changed, edits)] = &change.edits[..] else {
+            panic!("{:?}", change.edits);
+        };
+        assert_eq!(*changed, file);
+        let text = fixture.vfs.contents(file).unwrap();
+        let line =
+            |edit: &crate::TextEdit| text[..edit.range.start as usize].matches('\n').count() + 1;
+        let mut lines: Vec<usize> = edits.iter().map(line).collect();
+        lines.sort_unstable();
+        Ok::<_, crate::RenameError>(lines)
+    };
+    assert_eq!(renamed("interface Payment { fun settle"), Ok(vec![2, 3, 5]));
+    assert_eq!(
+        renamed("JavaPayment() { override fun settle"),
+        Ok(vec![2, 3, 5])
+    );
+    assert_eq!(renamed("override fun work"), Ok(vec![4, 5]));
 }
 
 #[test]
@@ -8224,5 +8270,291 @@ fun use(cart: Cart, name: String): Int {
         [unresolved-reference] 8: Unresolved reference `Baskt`, did you mean `Basket`? | Change to `Basket`: "Basket"
         [unresolved-reference] 10: Unresolved reference `amuont`, did you mean `amount`? | Change to `amount`: "amount"
         [unresolved-reference] 10: Unresolved reference `nothing`"#]],
+    );
+}
+
+/// The lines that `rename` of the name at `$0` to `renamed` changes, as they are then.
+fn lines_after_rename(fixture: &str) -> String {
+    let marked = Fixture::with_mini_stdlib(fixture);
+    let (file, offset) = marked.cursor();
+    let change = match analysis(&marked).rename(file, offset, "renamed").unwrap() {
+        Ok(change) => change,
+        Err(error) => return error.to_string(),
+    };
+    let mut lines = Vec::new();
+    for (file, mut edits) in change.edits {
+        let mut text = marked.vfs.contents(file).unwrap().to_string();
+        edits.sort_by_key(|edit| std::cmp::Reverse(edit.range.start));
+        for edit in edits {
+            let range = edit.range.start as usize..edit.range.end as usize;
+            text.replace_range(range, &edit.new_text);
+        }
+        lines.extend(
+            text.lines()
+                .filter(|line| line.contains("renamed"))
+                .map(str::to_owned),
+        );
+    }
+    lines.join("\n")
+}
+
+#[test]
+fn labels_go_with_what_they_name() {
+    let class = r#"
+//- /A.kt
+class La$0b(val size: Int) {
+    fun f() = run { this@Lab.size }
+    inner class In { fun g() = this@Lab.size }
+}
+fun <T> run(block: () -> T): T = block()
+"#;
+    expect![[r#"
+        class renamed(val size: Int) {
+            fun f() = run { this@renamed.size }
+            inner class In { fun g() = this@renamed.size }"#]]
+    .assert_eq(&lines_after_rename(class));
+    let function = r#"
+//- /A.kt
+inline fun mine(f: () -> Unit) = f()
+fun String.own() = this@own.length
+fun use(a: Boolean): Int {
+    mine { if (a) return@mi$0ne }
+    mine mine@{ if (a) return@mine }
+    return 2
+}
+"#;
+    expect![[r#"
+        inline fun renamed(f: () -> Unit) = f()
+            renamed { if (a) return@renamed }
+            renamed mine@{ if (a) return@mine }"#]]
+    .assert_eq(&lines_after_rename(function));
+}
+
+#[test]
+fn an_alias_is_renamed_where_its_class_is_made() {
+    let fixture = r#"
+//- /A.kt
+class Real(val a: Int)
+typealias Ali$0as = Real
+val made: Alias = Alias(1)
+"#;
+    expect![[r#"
+        typealias renamed = Real
+        val made: renamed = renamed(1)"#]]
+    .assert_eq(&lines_after_rename(fixture));
+}
+
+#[test]
+fn type_parameters_are_renamed_where_they_are_seen() {
+    let of_class = r#"
+//- /A.kt
+class En<T$0 : Comparable<T>>(val type: List<T>) where T : Any {
+    fun <K : T> a(k: K): T { return k as T }
+    inner class In { fun x(t: T): T = t }
+    class Nested<T>(val t: T)
+    companion object { fun <T> make(t: T) = Nested<T>(t) }
+}
+"#;
+    expect![[r#"
+        class En<renamed : Comparable<renamed>>(val type: List<renamed>) where renamed : Any {
+            fun <K : renamed> a(k: K): renamed { return k as renamed }
+            inner class In { fun x(t: renamed): renamed = t }"#]]
+    .assert_eq(&lines_after_rename(of_class));
+    let reified = r#"
+//- /A.kt
+inline fun <reified R$0 : Any> kind(r: R?): Any { println(r); return R::class }
+"#;
+    expect!["inline fun <reified renamed : Any> kind(r: renamed?): Any { println(r); return renamed::class }"]
+        .assert_eq(&lines_after_rename(reified));
+}
+
+#[test]
+fn members_of_local_classes_and_anonymous_objects_are_known() {
+    let fixture = r#"
+//- /A.kt
+class El { fun g$0o(a: Int): Int = a }
+abstract class Abs(val given: El) { abstract fun a(): Int; fun based(): El = given }
+private val one = object : Abs(El()) {
+    private val d: El = El()
+    private var late: El? = null
+    override fun a(): Int = d.go(1) + based().go(2) + this.d.go(3)
+    fun twice(): Int {
+        late = El()
+        reset()
+        if (late == null) return 1
+        return helper(late ?: d).go(4)
+    }
+    private fun reset() { late = null }
+    private fun helper(e: El) = e
+}
+fun local() {
+    class L(val p: El, q: El, private val o: El? = null) {
+        val d = El()
+        val r = q.go(5)
+        fun x() = d.go(6) + p.go(7)
+        fun y(): Int { if (o != null) return o.go(8); return 0 }
+        fun z(other: L) = other.d.go(9) + this@L.d.go(10)
+    }
+    L(El(), El()).d.go(11)
+    val o = object { val q = El() }
+    o.q.go(12)
+}
+"#;
+    let marked = Fixture::with_mini_stdlib(fixture);
+    let (file, offset) = marked.cursor();
+    let found = analysis(&marked).references(file, offset, false).unwrap();
+    assert_eq!(found.len(), 12, "{found:?}");
+    assert_eq!(analysis(&marked).unsure_uses(file, offset).unwrap(), []);
+    expect!["This may be used in `return o.q + unknown.q` too, where what is before the name has a type that isn't known"].assert_eq(&lines_after_rename(
+        r#"
+//- /A.kt
+fun use(unknown: Missing): Int {
+    val o = object { val q$0 = 1 }
+    return o.q + unknown.q
+}
+"#,
+    ));
+}
+
+#[test]
+fn what_a_builder_makes_is_known_from_what_it_is_given() {
+    let fixture = r#"
+//- /A.kt
+interface Sink<in T> { fun yield(value: T); fun all(values: List<T>) }
+class Bag<E> { fun add(element: E): Boolean = true; fun size(): Int = 0 }
+fun <E> bag(fill: Bag<E>.() -> Unit): List<E> = TODO()
+fun <T> flow(fill: Sink<T>.() -> Unit): List<T> = TODO()
+fun <E> pass(bag: Bag<E>) {}
+class El { fun g$0o(a: Int): Int = a }
+val one = bag { add(El()) }
+val two = flow { yield(El()) }
+val every = flow { all(one) }
+val nested = bag { add(bag { add(El()) }) }
+val nullable = bag { add(null); this.add(El()) }
+val given = bag { add(El()); pass(this) }
+fun use(missing: Missing) {
+    one.first().go(1)
+    two.first().go(2)
+    every.first().go(3)
+    nested.first().first().go(4)
+    nullable.first()?.go(5)
+    given.first().go(6)
+    missing.go(7)
+    missing.go(7, 8)
+    "a".go(9)
+}
+fun <T> List<T>.first(): T = TODO()
+"#;
+    let marked = Fixture::with_mini_stdlib(fixture);
+    let (file, offset) = marked.cursor();
+    let lines = |found: Vec<crate::FileRange>| -> Vec<usize> {
+        let text = marked.vfs.contents(file).unwrap();
+        let line = |start: u32| text[..start as usize].matches('\n').count() + 1;
+        found.iter().map(|found| line(found.range.start)).collect()
+    };
+    let known = analysis(&marked).references(file, offset, false).unwrap();
+    assert_eq!(lines(known), [14, 15, 16, 17, 18]);
+    // What `pass` puts in isn't known, and `missing` isn't at all.
+    let unsure = analysis(&marked).unsure_uses(file, offset).unwrap();
+    assert_eq!(lines(unsure), [19, 20]);
+}
+
+#[test]
+fn a_name_in_backticks_is_the_name_in_an_import_too() {
+    let fixture = r#"
+//- /A.kt
+package a
+class `-Wr$0iter` { companion object { fun String.own() = 1 } }
+//- /B.kt
+package b
+import a.`-Writer`
+import a.`-Writer`.Companion.own
+val made = `-Writer`()
+val own = "".own()
+"#;
+    expect![[r#"
+        class renamed { companion object { fun String.own() = 1 } }
+        import a.renamed
+        import a.renamed.Companion.own
+        val made = renamed()"#]]
+    .assert_eq(&lines_after_rename(fixture));
+}
+
+#[test]
+fn completion_knows_what_is_before_the_name_everywhere() {
+    let start = "\
+//- /A.kt
+package a
+class Pen(var color: String) { class Cap; fun draw(): Int = 1; companion object { val made = 1 } }
+fun Pen.sketch() = 1
+fun Pen.scribble() = 1
+fun String.other() = 1
+//- /B.kt
+package b
+import a.Pen
+import a.sketch
+";
+    let at = |code: &str, take: usize, expected: Expect| {
+        check_completions(&format!("{start}{code}"), take, expected);
+    };
+    at(
+        "fun use(p: Pen) { p.$0color = \"\" }",
+        3,
+        expect![[r#"
+            color Field
+            draw Method
+            toString Method"#]],
+    );
+    at("val c: Pen.$0Cap", 3, expect!["Cap Class"]);
+    at(
+        "val f = Pen::$0draw",
+        3,
+        expect![[r#"
+            class Property
+            color Field
+            draw Method"#]],
+    );
+    at("fun use(p: Pen) = p::dr$0aw", 3, expect!["draw Method"]);
+    at(
+        "fun use(p: Pen) = p.sk$0etch()",
+        3,
+        expect!["sketch Function"],
+    );
+    at(
+        "fun use(p: Pen) = p.sc$0()",
+        3,
+        expect!["scribble Function +import a.scribble"],
+    );
+    at(
+        "class In<Txy> { class Nested; fun f(a: Ne$0) {} }",
+        3,
+        expect!["Nested Class"],
+    );
+    at(
+        "class In<Txy> { fun f(a: Tx$0) {} }",
+        3,
+        expect!["Txy Class"],
+    );
+    at(
+        "class In { class Nested; fun f() = Nes$0ted() }",
+        3,
+        expect!["Nested Class"],
+    );
+    at(
+        "class In { fun Pen.paint() = 1; fun f(p: Pen) = p.pa$0int() }",
+        3,
+        expect!["paint Method"],
+    );
+    at("val d: a.Pe$0", 3, expect!["Pen Class"]);
+    at("import a.Pen.Ca$0", 3, expect!["Cap Class"]);
+    at(
+        "@Marked(Pen::cl$0ass) fun f() = 1",
+        3,
+        expect!["class Property"],
+    );
+    at(
+        "abstract class Ab { abstract fun f(): Any }\nfun f(p: Pen) = object : Ab() { override fun f() = p.dr$0aw() }",
+        3,
+        expect!["draw Method"],
     );
 }

@@ -11,6 +11,8 @@ use crate::generate;
 use crate::flow::{Flow, Knows, Spot};
 use crate::history;
 use crate::memory;
+use crate::missed;
+use crate::taken;
 use crate::libraries::{self, Question};
 use crate::new_test;
 use crate::plugin::{CoreTask, Coverage};
@@ -68,10 +70,12 @@ pub struct Call<'a> {
     types: Cell<bool>,
     /// Files of other projects in which the name stands, and of which no engine could tell more.
     uncovered: RefCell<Vec<PathBuf>>,
+    /// Notes on usages that no engine is sure of.
+    unsure: RefCell<Vec<String>>,
 }
 
 pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
-    let c = Call { ws, params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default() };
+    let c = Call { ws, params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default(), unsure: RefCell::default() };
     // A draft is visible to the whole engine, so nothing else may run while one is shown.
     let drafting = op == "complete" && params["expr"].is_string();
     let _alone = drafting.then(|| ws.drafts.write().unwrap_or_else(|e| e.into_inner()));
@@ -93,6 +97,10 @@ pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
                 notes.push(note);
             }
         }
+    }
+    // Some engines say it themselves, and know more of it.
+    if !notes.iter().any(|n| n.contains("is unknown there")) {
+        notes.append(&mut c.unsure.borrow_mut());
     }
     match &mut answer {
         _ if notes.is_empty() => {}
@@ -814,7 +822,14 @@ impl Call<'_> {
     }
 
     fn implementations(&self) -> Result<Value> {
-        let all = self.ask_views("textDocument/implementation", "implementationProvider", json!({}))?;
+        let mut all = self.ask_views("textDocument/implementation", "implementationProvider", json!({}))?;
+        // Some engines count what was asked about as well.
+        let own = self.at().and_then(|(s, _, p)| self.declaration(&s, &p)).ok().flatten();
+        let own = own.map(|(path, start)| (self.ws.real(path), line_of(&start)));
+        all.retain(|l| {
+            let (uri, range) = target(l);
+            uri.as_str().and_then(text::path_of).map(|p| (self.ws.real(p), line_of(&range["start"]))) != own
+        });
         let items = self.location_list(&json!(all));
         some(items, || self.nothing(format!("nothing implements or overrides `{}`", self.str("at").unwrap_or("")))).and_then(|i| self.page(i))
     }
@@ -824,8 +839,56 @@ impl Call<'_> {
         let mut all = self.ask_views("textDocument/references", "referencesProvider", more)?;
         // What the stubs mention, the engine that wrote them has found in the source.
         all.retain(|l| !self.ws.is_stub_uri(&l["uri"]));
+        all.extend(self.missed(self.lines_of(&all), "counted"));
         let items = self.location_list(&json!(all));
         some(items, || self.nothing(format!("`{}` is not used", self.str("at").unwrap_or("")))).and_then(|i| self.page(i))
+    }
+
+    /// The lines of locations, for `missed`.
+    fn lines_of(&self, locations: &[Value]) -> HashSet<missed::Line> {
+        let line = |l: &Value| Some((self.ws.real(text::path_of(target(l).0.as_str()?)?), line_of(&target(l).1["start"])));
+        locations.iter().filter_map(line).collect()
+    }
+
+    /// The lines that the edits of a workspace edit touch, for `missed`.
+    fn lines_changed(&self, edits: &Value) -> HashSet<missed::Line> {
+        let line = |(uri, edits): (Value, &Value)| {
+            let path = uri.as_str().and_then(text::path_of).map(|p| self.ws.real(p));
+            // One edit may change several lines.
+            let lines = |e: &Value| line_of(&e["range"]["start"])..=line_of(&e["range"]["end"]);
+            edits.as_array().into_iter().flatten().flat_map(lines).filter_map(|l| Some((path.clone()?, l))).collect::<Vec<_>>()
+        };
+        text_edits(edits).flat_map(line).collect()
+    }
+
+    /// The usages of the symbol asked about that the engine left out of `known`, and a note on those that no engine
+    /// is sure of. `done` is what didn't happen to them.
+    fn missed(&self, known: HashSet<missed::Line>, done: &str) -> Vec<Value> {
+        let look = || -> Result<Vec<Value>> {
+            let (s, place, p) = self.at()?;
+            let (path, start) = self.declaration(&s, &p)?.unwrap_or((place.path, p["position"].clone()));
+            let number = |k: &str| start[k].as_u64().unwrap_or(0) as usize;
+            let (path, line, character) = self.ws.unstub(path, number("line"), number("character"));
+            let path = self.ws.real(path);
+            if !path.starts_with(&self.ws.root) {
+                return Ok(Vec::new());
+            }
+            let content = session::read(&path)?;
+            let Some(name) = text::word_at(&content, line, character) else { return Ok(Vec::new()) };
+            let missed = missed::look(self.ws, &path, (line as u64, character as u64), name, &known)?;
+            self.unsure.borrow_mut().extend(missed.note(self.ws, name, done));
+            Ok(missed.used)
+        };
+        // It is a second look: without it the answer is what the engine says.
+        look().unwrap_or_default()
+    }
+
+    /// Says where a symbol is used as well, though the engine left it out.
+    fn note_left_out(&self, used: &[Value], how: &str) {
+        let shown: Vec<String> = used.iter().filter_map(|l| Some(format!("{}:{}", self.ws.shown(&text::path_of(l["uri"].as_str()?)?), line_of(&l["range"]["start"])))).collect();
+        if !shown.is_empty() {
+            self.unsure.borrow_mut().push(format!("{how}: {}", shown.join(", ")));
+        }
     }
 
     fn doc(&self) -> Result<Value> {
@@ -940,7 +1003,7 @@ impl Call<'_> {
     /// Asks one operation about one place.
     fn ask(&self, op: &str, at: &Spot) -> Result<Vec<Spot>> {
         let params = json!({"at": format!("{}:{}:{}", at.0.display(), at.1, at.2), "cwd": self.ws.root, "limit": 0});
-        let answer = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default() }.answer(op);
+        let answer = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default(), unsure: RefCell::default() }.answer(op);
         let all = match answer {
             Ok(v) => v["items"].as_array().cloned().unwrap_or_default(),
             Err(e) if e.kind == Kind::NotFound || e.kind == Kind::NoEngine => Vec::new(),
@@ -1147,6 +1210,11 @@ impl Call<'_> {
             }
         }
         sort_locations(&mut items);
+        if step == "incomingCalls" {
+            let calls = |i: &Value| i["calls"].as_array().into_iter().flatten().filter_map(Value::as_u64).map(|l| (self.ws.root.join(i["path"].as_str().unwrap_or("")), l)).collect::<Vec<_>>();
+            let used = self.missed(items.iter().flat_map(calls).collect(), "counted");
+            self.note_left_out(&used, "it is also used here, which the engine did not count");
+        }
         let hint = if step == "incomingCalls" { "; `refs` lists all usages" } else { "" };
         some(items, || self.nothing(format!("no {} of `{}`{hint}", step_name(step), self.str("at").unwrap_or("")))).and_then(|i| self.page(i))
     }
@@ -1457,8 +1525,25 @@ impl Call<'_> {
         if a.get("edit").is_none() {
             return Err(Error::usage(format!("{} needs an editor and can't be applied here", a["title"])));
         }
+        if let (elsewhere @ Value::Object(_), Some((reader, writer))) = (&a["data"]["elsewhere"], self.ws.pair(&s)?) {
+            let mut edit = Merged::default();
+            edit.add(&a["edit"], |u| !self.ws.is_stub_uri(u))?;
+            let data = json!({"textDocument": {"uri": text::uri(&path)}, "position": declaration, "fromJava": elsewhere});
+            let rest = writer.query("codeAction/resolve", json!({"title": a["title"], "data": data}))?;
+            if let Some(why) = rest["disabled"]["reason"].as_str() {
+                return Err(Error::usage(format!("Kotlin code that uses it can't be changed along: {why}")));
+            }
+            if rest.get("edit").is_some() {
+                edit.add(&rest["edit"], |_| true)?;
+            }
+            return self.finish_checked(Plan::from_workspace_edit(&edit.into_workspace_edit())?, &[reader, writer], &path, &[]);
+        }
         if !declaration.is_null() {
             self.refuse_foreign_uses(&s, &path, &declaration)?;
+        }
+        // Calls that no engine knows for sure keep the old arguments. Known ones may be right as they are.
+        if start == end && a["title"].as_str().is_some_and(|t| t.starts_with("Change the parameters") || t.starts_with("Change") && t.contains("signature")) {
+            self.missed(self.lines_changed(&a["edit"]), "changed");
         }
         let parts = a["data"]["java"].as_array().cloned().unwrap_or_default();
         if let (false, Some((reader, writer))) = (parts.is_empty(), self.ws.pair(&s)?) {
@@ -1473,6 +1558,10 @@ impl Call<'_> {
         plan.drop_unchanged();
         if plan.is_empty() && self.params["name"].is_null() && a["data"].get("newName").is_some() {
             return Err(Error::usage(format!("without a new name this changes nothing; say in `name` what you want ({})", a["title"].as_str().unwrap_or(""))));
+        }
+        // What it makes may get a name that is taken.
+        if let Some(name) = self.str("name").filter(|n| n.chars().all(|c| c.is_alphanumeric() || c == '_')) {
+            taken::refuse(self.ws, &s, &a["edit"], name, false)?;
         }
         self.finish_checked(plan, std::slice::from_ref(&s), &path, &[])
     }
@@ -1567,7 +1656,10 @@ impl Call<'_> {
         let Some((_, writer)) = self.ws.pair(s)? else {
             return Ok(());
         };
-        let p = json!({"textDocument": {"uri": text::uri(path)}, "position": declaration, "context": {"includeDeclaration": false}});
+        // The writer doesn't read the other language's code, only what is declared there.
+        let p = json!({"textDocument": {"uri": text::uri(path)}, "position": declaration});
+        let (path, start) = self.declaration(s, &p)?.unwrap_or((path.to_owned(), declaration.clone()));
+        let p = json!({"textDocument": {"uri": text::uri(&path)}, "position": start, "context": {"includeDeclaration": false}});
         let uses = writer.query("textDocument/references", p)?;
         let foreign = |u: &Value| s.spec.language_of(&text::path_of(u["uri"].as_str()?)?).is_none().then(|| u.clone());
         let Some(first) = uses.as_array().into_iter().flatten().find_map(foreign) else {
@@ -1660,6 +1752,8 @@ impl Call<'_> {
         match new {
             Some(new) => v["new_errors"] = json!(new),
             None if !compare && !files.is_empty() => v["notices"] = json!(["so many files changed that they weren't looked at for new errors; `check --all` does it"]),
+            // An engine that has to compile for it says it only if it knows how things were before.
+            None if !files.is_empty() => v["notices"] = json!(["not looked at for new errors, which takes a check before the change to compare with; `check --all` tells what is wrong now"]),
             None => {}
         }
         if !warnings.is_empty() {
@@ -1886,6 +1980,24 @@ impl Call<'_> {
         };
         let mut edit = Merged::default();
         let own = ask(&s, &p, &to)?;
+        taken::refuse(self.ws, &s, &own, &to, true)?;
+        // It is a second look: if it fails, what the engine says is the answer.
+        let relatives = || {
+            let (path, start) = self.declaration(&s, &p).ok()??;
+            let at = |k: &str| start[k].as_u64().unwrap_or(0);
+            taken::overrides(self.ws, &s, &path, (at("line"), at("character")), &to).ok()
+        };
+        if let Some(o) = relatives() {
+            if !o.below.is_empty() {
+                return Err(Error::usage(format!("nothing was changed: it would be overridden by {}", o.below.join("; "))));
+            }
+            // That may be what is wanted, such as for a name with a typing mistake.
+            self.unsure.borrow_mut().extend(o.above.iter().map(|m| format!("with its new name it overrides {m}")));
+        }
+        let leaves = |edits: &Value| {
+            let used = self.missed(self.lines_changed(edits), "changed");
+            self.note_left_out(&used, "it is also used here, which the engine did not change");
+        };
         let others: Vec<View> = views.collect();
         let old_name = |path: &Path| -> Result<String> {
             let source = session::read(path)?;
@@ -1898,6 +2010,7 @@ impl Call<'_> {
         };
         let path = p["textDocument"]["uri"].as_str().and_then(text::path_of).unwrap_or_default();
         if others.is_empty() {
+            leaves(&own);
             let old = old_name(&path).unwrap_or_default();
             return self.finish_checked(Plan::from_workspace_edit(&own)?, std::slice::from_ref(&s), &path, &[old]);
         }
@@ -1916,7 +2029,9 @@ impl Call<'_> {
                 None => self.rename_uses(&v, &own, from, &to, &mut edit)?,
             }
         }
-        let plan = Plan::from_workspace_edit(&edit.into_workspace_edit())?;
+        let edit = edit.into_workspace_edit();
+        leaves(&edit);
+        let plan = Plan::from_workspace_edit(&edit)?;
         if engines.iter().any(|e| e.spec.id != engines[0].spec.id) {
             return self.finish(plan);
         }
@@ -1935,7 +2050,8 @@ impl Call<'_> {
                 let Some((path, line, character)) = stubs::source_of(&stub, line_of(&e["range"]["start"]) as usize - 1) else { continue };
                 let at = json!({"textDocument": {"uri": text::uri(&path)}, "position": text::position(line, character)});
                 // A stub's line may mention the symbol without being about it.
-                let same = text::word_at(&session::read(&path)?, line, character).is_some_and(|w| w == from);
+                // A property is known by its getter.
+                let same = text::word_at(&session::read(&path)?, line, character).is_some_and(|w| w == from || stubs::property_of(from).as_deref() == Some(w));
                 if same && !asks.contains(&at) {
                     asks.push(at);
                 }
@@ -2074,8 +2190,21 @@ impl Call<'_> {
 
     fn run_task(&self) -> Result<Value> {
         let t = self.ws.task(self.need("task")?, self.cwd())?;
-        let args: Vec<String> =
+        let mut args: Vec<String> =
             self.params["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        // `run unused --json` is meant for semadex. A command may have such an option of its own, and so may a
+        // program that is profiled.
+        if (t.core.is_some() || t.engine.is_some()) && !t.name.ends_with("profile") {
+            let own = args.iter().position(|a| a == "--").unwrap_or(args.len());
+            if let Some(i) = args[..own].iter().position(|a| a == "--json" || a == "--yaml") {
+                let format = args.remove(i).split_off(2);
+                let mut params = self.params.clone();
+                params["args"] = json!(args);
+                let mut v = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default(), unsure: RefCell::default() }.run_task()?;
+                v["format"] = json!(format);
+                return Ok(v);
+            }
+        }
         if let Some(own) = t.core {
             let begin = Instant::now();
             // The build can be in a folder.
@@ -2132,7 +2261,7 @@ impl Call<'_> {
 
     fn write_planned(&self, plan: Plan, engines: &[Arc<Session>], near: &Path, v: &mut Value) -> Result<()> {
         let params = json!({"apply": true, "cwd": self.params["cwd"]});
-        let done = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default() }.finish_checked(plan, engines, near, &[])?;
+        let done = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default(), unsure: RefCell::default() }.finish_checked(plan, engines, near, &[])?;
         let mut text = v["text"].as_str().unwrap_or("").trim_end().to_owned();
         text += "\n";
         text += &match &done["new_errors"] {

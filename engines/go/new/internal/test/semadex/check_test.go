@@ -486,3 +486,47 @@ b.go:5 undefined: nothing
 `)
 	})
 }
+
+// The go command says of every file that its folder has two packages.
+func TestCheckTwoPackages(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- shop/a.go --
+package shopp
+
+var A = 1
+-- shop/b.go --
+package shop
+
+var B = 2
+-- shop/c.go --
+//go:build windows
+
+package shop
+
+var C = 3
+-- shop/a_test.go --
+package shop_test
+
+import "example.com/m/shop"
+
+var _ = shop.B
+`
+	Run(t, files, func(t *testing.T, env *Env) {
+		const want = `
+shop/a.go:1 package shopp; expected package shop
+`
+		compare(t, checkAll(t, env), want)
+		env.WriteWorkspaceFile("shop/c.go", "package shop\n\nvar C = 3\n")
+		env.CheckForFileChanges()
+		env.AfterChange()
+		compare(t, checkAll(t, env), want)
+		env.WriteWorkspaceFile("shop/a.go", "package shop\n\nvar A = C\n")
+		env.CheckForFileChanges()
+		env.AfterChange()
+		compare(t, checkAll(t, env), "")
+	})
+}

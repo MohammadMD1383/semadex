@@ -23,6 +23,9 @@ pub struct OverriddenMethod {
 
 pub struct Overridden {
     pub methods: Vec<OverriddenMethod>,
+    /// semadex: those of which it can't be told, as a library is missing, and whose parameters
+    /// have the same types as they are written. For usages and names, not for errors.
+    pub likely: Vec<OverriddenMethod>,
     /// 有同名、同参数个数的继承方法因为形参类型解析不出来而判断不了
     pub undecided: bool,
     /// 可能漏掉了被覆写的方法：有父类型读不到成员，或者有同名、同参数个数的继承方法签名
@@ -54,6 +57,7 @@ pub fn overridden_methods(db: &dyn Db, method: MethodId) -> Overridden {
     let Some(decl) = hir::method_data(db, method) else {
         return Overridden {
             methods: Vec::new(),
+            likely: Vec::new(),
             undecided: false,
             uncertain: false,
         };
@@ -61,6 +65,7 @@ pub fn overridden_methods(db: &dyn Db, method: MethodId) -> Overridden {
     if decl.is_constructor {
         return Overridden {
             methods: Vec::new(),
+            likely: Vec::new(),
             undecided: false,
             uncertain: false,
         };
@@ -90,6 +95,7 @@ pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridde
     let platform = hir::Platform::of_class(db, src.class);
     let mut res = Overridden {
         methods: Vec::new(),
+        likely: Vec::new(),
         undecided: false,
         uncertain: false,
     };
@@ -173,6 +179,26 @@ pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridde
                 .collect();
             if own_unknown || super_params.iter().any(Ty::contains_unknown) {
                 res.undecided = true;
+                let written = src.method.and_then(|method| hir::method_data(db, method));
+                let is_likely = written.is_some_and(|written| {
+                    let types = src.params.iter().zip(&super_params);
+                    let refs = written.params.iter().zip(&candidate.params);
+                    types.zip(refs).all(|((own, sup), (own_ref, sup_ref))| {
+                        if own.contains_unknown() || sup.contains_unknown() {
+                            is_written_alike(&own_ref.ty, &sup_ref.ty)
+                        } else {
+                            same_ty(db, platform, own, sup)
+                        }
+                    })
+                });
+                if is_likely {
+                    res.likely.push(OverriddenMethod {
+                        method: candidate_id,
+                        subst,
+                        erase,
+                        exact: false,
+                    });
+                }
                 continue;
             }
             // 签名相同，或者（非泛型的）覆写方法的签名等于被覆写方法签名的擦除
@@ -227,6 +253,21 @@ pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridde
         }
     }
     res
+}
+
+/// semadex: `JsonGenerator` and `core.JsonGenerator`, of a library that wasn't found.
+fn is_written_alike(a: &hir::TypeRef, b: &hir::TypeRef) -> bool {
+    fn name(ty: &hir::TypeRef) -> Option<&str> {
+        match ty {
+            hir::TypeRef::Path(segments) => segments.last().map(|it| it.name.as_str()),
+            hir::TypeRef::Class { name, .. } => name.rsplit(['/', '$']).next(),
+            _ => None,
+        }
+    }
+    match (a, b) {
+        (hir::TypeRef::Array(a), hir::TypeRef::Array(b)) => is_written_alike(a, b),
+        _ => name(a).is_some() && name(a) == name(b),
+    }
 }
 
 /// 经由原始类型继承来的父类型：某个父类型（或类自己）把它、或它的某个子类型写成了原始类型。

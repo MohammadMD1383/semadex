@@ -47,7 +47,8 @@ pub(crate) use parameter_object::{
 pub use parameter_object::{
     IntroduceParameterObjectKind, IntroduceParameterObjectRequest, ParameterObjectInfo,
 };
-pub(crate) use written::{change_to, signature};
+pub(crate) use written::{change_to, elsewhere, signature};
+pub use written::{ParameterElsewhere, SignatureElsewhere};
 
 use crate::{
     navigation::{all_subclasses, diamond_anonymous_overrides_by_key},
