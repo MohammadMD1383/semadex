@@ -94,8 +94,7 @@ pub(crate) fn javadoc_on_enter(text: &str, offset: TextSize) -> Option<Vec<TextE
         (fake, pos + 3)
     };
     let root = ast::CompilationUnit::parse(&source).syntax_node();
-    let mut token = root
-        .token_at_offset(TextSize::from(decl_search_from as u32))
+    let mut token = syntax::algo::token_at_offset(&root, TextSize::from(decl_search_from as u32))
         .right_biased()?;
     while token.kind().is_trivia() {
         token = token.next_token()?;

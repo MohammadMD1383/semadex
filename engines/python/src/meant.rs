@@ -12,7 +12,7 @@ use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use serde_json::{Value, json};
 use ty_module_resolver::ModuleName;
-use ty_project::ProjectDatabase;
+use ty_project::{ProjectDatabase, SemanticDb as _};
 use ty_python_semantic::types::certainty;
 
 /// The name in its place, for the kinds of problems that come from a misspelled one.
@@ -28,6 +28,14 @@ pub fn by(db: &ProjectDatabase, file: File, d: &Diagnostic) -> Option<(TextRange
         AnyNodeRef::ExprName(n) if code.as_str() == "unresolved-reference" => {
             // `math.pi` without the import is no misspelled `path`.
             let is_module = s.model.resolve_module(Some(n.id.as_str()), 0).is_some();
+            // `rteurn False`, `form . import a`.
+            if is_in_broken_line(&s, n.range()) {
+                let has_import = s.str(TextRange::new(n.end(), s.line_end(n.end()))).contains(" import ");
+                let words = if has_import { &["from"] } else { KEYWORDS };
+                if nearest(n.id.as_str(), words.iter().copied()).is_some() {
+                    return Some((n.range(), words.iter().map(|k| k.to_string()).collect::<Vec<_>>()));
+                }
+            }
             let names = if is_module { vec![] } else { s.model.scoped_completions((*n).into()) };
             Some((n.range(), names.into_iter().map(|c| c.name.to_string()).collect::<Vec<_>>()))
         }
@@ -54,6 +62,71 @@ pub fn by(db: &ProjectDatabase, file: File, d: &Diagnostic) -> Option<(TextRange
     let written = s.str(at);
     let best = nearest(written, near.iter().map(String::as_str))?;
     Some((at, best.to_string()))
+}
+
+const KEYWORDS: &[&str] = &[
+    "and", "assert", "async", "await", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "import", "lambda", "nonlocal", "not", "raise", "return", "while", "with",
+    "yield",
+];
+
+/// Whether the line isn't Python, so that a name in it may be none.
+pub fn is_in_broken_line(s: &Source, at: TextRange) -> bool {
+    let line = TextRange::new(s.line_start(at.start()), s.line_end(at.end()));
+    s.parsed.errors().iter().any(|e| line.contains_inclusive(e.location.start()))
+}
+
+/// How an annotation can name a class that stands further down, or the one that it is in.
+pub fn early(db: &ProjectDatabase, file: File, range: TextRange) -> Option<Vec<Value>> {
+    let s = Source::new(db, file);
+    let all = nodes(&s, range);
+    let AnyNodeRef::ExprName(name) = all.iter().find(|n| matches!(n, AnyNodeRef::ExprName(_)))? else { return None };
+    if !crate::scopes::bound(s.body()).iter().any(|(n, at)| *n == name.id.as_str() && class_at(&s, *at).is_some_and(|c| c.name.range() == *at)) {
+        return None;
+    }
+    let is_it = |e: &Expr| e.range().contains_range(name.range());
+    let whole = all.iter().find_map(|n| match n {
+        AnyNodeRef::Parameter(p) => p.annotation.as_deref().filter(|a| is_it(a)),
+        AnyNodeRef::StmtFunctionDef(f) => f.returns.as_deref().filter(|a| is_it(a)),
+        AnyNodeRef::StmtAnnAssign(a) => Some(&*a.annotation).filter(|a| is_it(a)),
+        _ => None,
+    })?;
+    let imported = |lines: &[String]| {
+        let first = s.body().iter().find(|b| !crate::imports::is_docstring(b));
+        match first {
+            Some(Stmt::ImportFrom(i)) if i.module.as_ref().is_some_and(|m| m == "__future__") => (TextRange::empty(i.start()), format!("{}\n", lines[0])),
+            Some(b) if b.start() == s.body()[0].start() => {
+                let (at, text) = crate::imports::add_imports(&s, lines);
+                // Before all other imports.
+                if at.start() > b.start() { (TextRange::empty(s.line_start(b.start())), format!("{}\n\n", lines[0])) } else { (at, text) }
+            }
+            _ => (TextRange::empty(s.body()[0].end()), format!("\n\n{}", lines[0])),
+        }
+    };
+    let edit = |(at, text): (TextRange, String)| json!([{"range": text::range(db, file, at), "newText": text}]);
+    let mut out = vec![json!({"title": "Add `from __future__ import annotations`", "edits": edit(imported(&["from __future__ import annotations".to_string()]))})];
+    let text = s.str(whole.range());
+    if !text.contains(['"', '\'', '\n']) {
+        out.push(json!({"title": "Put the type in quotes", "edits": edit((whole.range(), format!("\"{text}\"")))}));
+    }
+    Some(out)
+}
+
+/// How far away a module is: of the project, of Python, of a package that the project asks for, or of another one.
+pub fn distance_of(db: &ProjectDatabase, file: File, name: &str) -> u32 {
+    let model = ty_python_semantic::SemanticModel::new(db, db.program_file(file));
+    let top = name.split('.').next().unwrap_or("");
+    let Some(module) = model.resolve_module(Some(top), 0) else { return 5 };
+    let Some(path) = module.search_path(db) else { return 5 };
+    if path.is_first_party() {
+        0
+    } else if path.is_standard_library() {
+        // `xml.parsers.expat.errors.codes` is hardly ever meant.
+        if name.matches('.').count() > 2 { 4 } else { 1 }
+    } else if crate::certain::is_wanted(db, top) {
+        2
+    } else {
+        3
+    }
 }
 
 /// The change as a fix of a diagnostic.

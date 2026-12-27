@@ -1694,8 +1694,7 @@ fn rewrite_static_refs(
         ) else {
             continue;
         };
-        let in_doc = root
-            .token_at_offset(reference.range.start())
+        let in_doc = syntax::algo::token_at_offset(&root, reference.range.start())
             .right_biased()
             .is_some_and(|token| token.kind() == SyntaxKind::DOC_COMMENT);
         let before = &file.text(db)[..usize::from(reference.range.start())];
@@ -2354,10 +2353,9 @@ fn rewrite_type_refs(
             .entry(reference.file_id)
             .or_insert_with(|| base_db::parse(db, file).syntax_node());
         let text = file.text(db);
-        let token_at = root
-            .token_at_offset(reference.range.start())
+        let token_at = syntax::algo::token_at_offset(root, reference.range.start())
             .right_biased()
-            .or_else(|| root.token_at_offset(reference.range.start()).left_biased());
+            .or_else(|| syntax::algo::token_at_offset(root, reference.range.start()).left_biased());
         if token_at.is_some_and(|token| token.kind() == SyntaxKind::DOC_COMMENT) {
             // semadex: the whole name stands there; what follows it stays.
             let before = &text[..usize::from(reference.range.start())];

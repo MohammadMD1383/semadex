@@ -179,6 +179,10 @@ fn split(fixture: &str) -> Vec<FixtureFile> {
                 file.compiler.api_version = Some(version.to_owned());
             } else if let Some(version) = word.strip_prefix("lang=") {
                 file.compiler.language_version = Some(version.to_owned());
+            } else if word == "explicit-api" {
+                file.compiler.explicit_api = project_model::WarningLevel::Error;
+            } else if let Some(release) = word.strip_prefix("jdk=") {
+                file.compiler.jdk_release = release.parse().ok();
             } else if let Some(marker) = word.strip_prefix("optin=") {
                 file.compiler.opt_in.push(marker.to_owned());
             } else if word == "role=library" {

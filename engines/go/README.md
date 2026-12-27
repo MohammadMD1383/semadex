@@ -35,6 +35,11 @@ at build time. No copy of gopls is kept here:
 | `golang/semadex_c_rename.go` | Renames and uses of C names, word by word in C code and through the types that cgo writes in Go |
 | `golang/semadex_convert.go` | Function to method and back, parameters into a struct, a value to a parameter, getter and setter |
 | `golang/semadex_fixes.go` | More quick fixes for compile errors |
+| `golang/semadex_names.go` | Whether a name fits the place of a misspelled one |
+| `golang/semadex_examples.go` | Renames testable examples along with what they show |
+| `golang/semadex_infer.go` | Writes out type arguments that Go infers, which gopls's inliner needs |
+| `golang/semadex_outside.go` | Says what leaves a file out of every build |
+| `server/semadex_memory.go` | The memory limit, from what the machine or container has and the project needs |
 | `golang/semadex_addtest.go` | A test for a function: picks types for type parameters, and the file |
 | `golang/semadex_logic.go` | A yes or no turned around, if to switch and back, one if and two |
 | `analysis/sqlargs` | Counts the placeholders and columns of SQL against the Go values |

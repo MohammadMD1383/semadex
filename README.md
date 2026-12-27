@@ -293,12 +293,33 @@ These tasks answer for a whole project or package, all but `tests` in a second o
 | `coverage` | lines that no test runs, for each file, also only in `PATH` or only those changed `--since main`. With one of these it runs only the tests that can reach them. For Vitest (with its `@vitest/coverage-v8` or `-istanbul`), Jest, Mocha, `node --test` and Deno |
 | `profile` | `run profile FILE`, a script of `package.json`, any program that runs in Node, Bun or Deno, or `run profile test FILE`: which functions and lines take the time, over all processes and workers and by the lines of the TypeScript. `--seconds 10` in front ends a server, or a loop that never ends |
 | `typescript` | turns the JavaScript of a folder or the project into TypeScript; `--apply` writes it |
+| `verify` | the project's own TypeScript over all of it. In plain JavaScript Node reads every file, and a monorepo without a `tsconfig.json` at its root has each package compiled |
+| `dependencies` | which folders and files use which, how often and where first, and those that need each other; for one file or folder what it uses, what uses it, and its packages. `--cycles` fails if there are circles, for CI |
+| `api-diff` | what breaks between the installed version of a package and the newest or another one, and where the project uses it: `run api-diff zod@4`. `--used` shows only that |
+| `install`, `add`, `remove`, `update`, `why`, `outdated`, `audit` | the package manager of the project, whichever it is |
 | `import-cycles` | files that need each other while they are loaded, with the line of each import |
 | `package-api` | what an installed package exports, or the declaration and comment of one export or `Class.member`, also an inherited one |
 
 In CommonJS files `unused` counts what is written as `exports.a = ..` or `module.exports = { a, b }`, unless somebody
 uses the whole object. It also lists the packages in each
 `package.json` that no file names, no config knows by a short name, no script runs, and no other package asks for.
+
+`check` of plain JavaScript needs no settings: names that nothing defines, assignments to constants, imports and
+exports that aren't there, and members that a value surely lacks. It knows the globals in ESLint's settings, `/* global */`
+and `// eslint-disable`, and what other scripts of a page define is no error. Node's types are fetched once, into
+`~/.cache/semadex`, where `@types/node` isn't installed (`SEMADEX_NO_FETCH=1` turns that off).
+
+`check` warns about code that runs but can't do what it was written for, in JavaScript and TypeScript: a condition
+that was asked before, `=` where `===` was meant, a `map` callback without `return`, a text method whose result is
+dropped, both branches the same, the same operand twice, an async Promise executor, and the like. The rules have the names
+of ESLint, so `eslint-disable` comments and rules that are off in the project's settings count.
+
+`check` also reads each `package.json`: keys, versions and ranges, files in `exports`, `main` and `bin` that aren't
+there, scripts that call a missing script or file, and packages that aren't installed. `def`, `refs`, `doc` and `rename`
+work on its scripts and dependencies, such as `semadex refs package.json#test:unit`.
+
+Packages that aren't installed or built give one note with the command that installs them. What follows from it is left
+out, and so are test cases that the settings of ESLint or Prettier ignore and no `tsconfig.json` includes.
 
 ## Known gaps in JavaScript and TypeScript
 
@@ -322,18 +343,19 @@ uses the whole object. It also lists the packages in each
   `sum($a, $b)` leaves another `sum` alone, and `--at FILE` settles a name that means several things.
   `--where a=string` keeps places where `$a` has that type. A file or folder after the pattern limits it.
   `if ($a) $b; else $c` wants its semicolon. A place where a comment would be lost is named and left as it is.
-- Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or
-  interface (from a class), extract members to a new superclass or pull them up to the one there is,
-  take an object apart where it is received, inline a variable, function or method (longer ones go before the statement with the call, and names that clash get others), move declarations to another file (`import` and `export`, or CommonJS with
-  `require`; `--name` is the file, beside this one or as `src/a.ts` from the top), change a signature with all calls, turn its
-  parameters into one object, delete what nothing uses, write out a return type, turn a property
-  into a getter and setter, and convert between default and named exports (with every import),
-  namespace and named imports, sums of strings and template strings, `a && a.b` and `a?.b`,
-  function declarations and arrow functions, arrow functions with and without braces, and chains
-  of `.then`, `.catch` and `.finally` that a function returns to `await`. They
-  refuse what would change the program. Overloads can't be joined into one signature. In rare
-  cases, mostly where a type was inferred from its surroundings, the result needs a type
-  annotation; `check` shows where.
+- Refactorings so far: rename, extract to a constant, parameter, field, function, method, type or interface
+  (from a class), extract members to a new superclass or pull them up to the one there is, push them down to
+  the subclasses, make a method static, turn a static method into a function, invert a boolean, take an object
+  apart where it is received, inline a variable, function or method (longer ones go before the statement with
+  the call, and names that clash get others), move declarations to another file (`import` and `export`, or
+  CommonJS with `require`; `--name` is the file, beside this one or as `src/a.ts` from the top), change a
+  signature with all calls, turn its parameters into one object, delete what nothing uses, write out a return
+  type, turn a property into a getter and setter, and convert between default and named exports (with every
+  import), namespace and named imports, sums of strings and template strings, `a && a.b` and `a?.b`, function
+  declarations and arrow functions, arrow functions with and without braces, and chains of `.then`, `.catch`
+  and `.finally` that a function returns to `await`. They refuse what would change the program. Overloads
+  can't be joined into one signature. In rare cases, mostly where a type was inferred from its surroundings,
+  the result needs a type annotation; `check` shows where.
 - Quick fixes exist for about 90 errors. Of those that TypeScript 6 had, these are left out: installing
   types for a package and changing `tsconfig.json` (the error says what to do), `@override` comments,
   a getter for an inherited property, `super` properties, and hints that are not errors.
@@ -350,6 +372,11 @@ uses the whole object. It also lists the packages in each
   not installed, a config to extend that is missing, and options that the project's TypeScript has given up.
 - A file that no `tsconfig.json` includes is checked with the options of the nearest one. What depends on
   options is left out, and errors in types are warnings marked as a guess.
+- A package of the project that is not built yet is read from its sources, so a fresh clone can be checked after
+  `npm install` alone. For files that a tool writes, such as `.nuxt` or Prisma's client, `check` names the command
+  that makes them and leaves out the errors that follow from their absence.
+- A check of a whole project uses up to three type checkers at a time, as many as there is free memory for.
+  VS Code (15,658 files) takes about a minute and 3.1 GB on 2 cores; TypeORM (3,620 files) 7 seconds.
 - `callers` of a component are what shows it, also through `memo` or `forwardRef`;
 - `refs` and `callers` of a method leave out calls that can only reach a class beside its own;
   `rename` changes all that override the same method, as TypeScript requires.
@@ -708,19 +735,20 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   is a warning, because Python runs such code. In a project that uses no type checker, what follows only from types that
   nobody wrote down is an info, which `--severity info` shows. A rule that `[tool.ty.rules]` sets to `"error"` is an error.
 - `check` includes Ruff, with the project's own rules. Without any, only those that find mistakes are on. `fixes`
-  applies Ruff's fixes and adds missing imports.
+  applies Ruff's fixes, adds missing imports, and `from __future__ import annotations` where a class is used in its own annotations.
 - A name that doesn't exist comes with the one that was probably meant, and `fixes` changes it.
 - Several projects in one repository, such as `libs/core` and `libs/openai`, know each other: usages, renames and subclasses go through all
   of them, and each keeps its own settings, environment and `tests` folder. LangChain's 2,693 files take 7 seconds and 0.7 GB.
 - Very large projects are checked in parts, so that they fit into a small machine: Home Assistant's 22,000 files take 1.6 GB instead of 5.
   `SEMADEX_PYTHON_MB` sets what the engine may take; without it, that depends on the memory of the machine.
+  Questions give back what they took once it is too much, and renaming a method that 2,228 places use takes 13 seconds on two cores.
 - `refs` of a method that Python calls by itself finds `with cart:` for `__enter__`, `len(cart)` for `__len__`, `Cart()` for `__init__`,
   and the operators, and counts the places where the type is unknown.
 - Mistakes in `pyproject.toml`, `ruff.toml` and `ty.toml` are found by `check` too: what can't be read, and rules, options and versions
   that don't exist.
 - The environment of the project is found by itself: `.venv` and `venv`, and those that uv, Poetry, PDM, Pipenv, Hatch, Conda
   and pyenv keep elsewhere. Without installed packages, imports of what `pyproject.toml` or
-  `requirements.txt` lists are warnings.
+  `requirements.txt` lists are warnings, and without an environment all imports of packages are.
 - Questions work for installed packages and the standard library as well, and lead to their code rather than to stubs.
 - Functions without annotations are understood by what they return, and the parameters of tests by the pytest fixture of that name:
   from the class, the module, `conftest.py`, `pytest_plugins`, or an installed plugin such as pytest-mock.

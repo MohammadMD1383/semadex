@@ -134,7 +134,11 @@ fn parts(f: &mut File, n: P<Node>) -> Result<Parts, Refusal> {
                 Kind::UnionType | Kind::FunctionType | Kind::ConstructorType | Kind::ConditionalType | Kind::InferType if wants.len() > 1 => format!("({})", f.slice(*c)),
                 _ => f.slice(*c).to_owned(),
             };
-            let all: Vec<String> = wants.iter().map(text).collect();
+            let mut all: Vec<String> = wants.iter().map(text).collect();
+            // `infer A` in a template is a string.
+            if all.is_empty() && d.parent().and_then(|i| i.parent()).is_some_and(|p| p.kind() == Kind::TemplateLiteralTypeSpan) {
+                all.push("string".to_owned());
+            }
             parameters.push((name, if all.is_empty() { name.to_owned() } else { format!("{name} extends {}", all.join(" & ")) }));
             for c in wants {
                 waiting.push((Facts::of(f, &[c]), c));

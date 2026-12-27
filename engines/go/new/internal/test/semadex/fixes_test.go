@@ -3,6 +3,8 @@
 package semadex
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -176,6 +178,199 @@ func kinds(k reflect.Kind) {
 		got, problem := refactor(t, env, "k.go", `switch`, "refactor.rewrite.fillSwitch", "")
 		if text := got["k.go"]; !strings.Contains(text, "case reflect.Pointer:") || strings.Contains(text, "reflect.Ptr") {
 			t.Errorf("%s%s", problem, text)
+		}
+	})
+}
+
+// Variables and names that are offered for unknown ones must be right for all their uses.
+func TestFixUnknownVariable(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.17
+-- a.go --
+package m
+
+const defaultLimit = 3
+
+var EnableLimit = defualtLimit
+
+func findOne() {}
+
+func f(list []string) bool {
+	for _, s := range list {
+		if s == "a" {
+			inOne = true
+			continue
+		}
+		switch {
+		case inOne:
+			inOne = false
+		}
+	}
+	errOther = nil
+	return errOther == nil
+}
+
+func g(m map[string]interface{}) {
+	value = m["a"]
+	println(value)
+	if len(m) > 1 {
+		one = m["b"]
+	}
+	println(one)
+}
+-- b/b.go --
+package b
+
+func torn(s string) {
+	switch {
+	caes s == "a":
+	}
+}
+-- d/d.go --
+package d
+
+import "srtings"
+
+type Kind int
+
+const (
+	True Kind = iota
+	JSON
+)
+
+func Print() {}
+
+func Prints() string { return "" }
+
+func size(json string) (int, bool) {
+	for i := range jsno {
+		if json[i] == ' ' {
+			berak
+		}
+	}
+	s := Printz()
+	_ = s
+	return srtings.Count(json, "a"), ture
+}
+-- c/c.go --
+package c
+
+func a() {
+	println()
+
+func b() {
+	println()
+}
+`
+	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
+		titles := func(file, at string, offered ...string) []protocol.CodeAction {
+			env.OpenFile(file)
+			actions, err := env.Editor.Server.CodeAction(env.Ctx, &protocol.CodeActionParams{
+				TextDocument: env.Editor.TextDocumentIdentifier(file),
+				Range:        env.RegexpSearch(file, at).Range,
+				Context:      protocol.CodeActionContext{Only: []protocol.CodeActionKind{protocol.QuickFix}, Diagnostics: env.Diagnostics(file)},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, a := range actions {
+				got = append(got, a.Title)
+			}
+			if !slices.Equal(got, offered) {
+				t.Errorf("%s: offered %q, want %q", at, got, offered)
+			}
+			return actions
+		}
+		titles("a.go", `defualtLimit`, "Change defualtLimit to defaultLimit")
+		titles("b/b.go", `caes`)
+		titles("c/c.go", `b\(`)
+		titles("d/d.go", `"srtings"`, "Change the import to strings")
+		titles("d/d.go", `ture`, "Change ture to true", "Create variable ture")
+		titles("d/d.go", `jsno`, "Change jsno to json", "Change jsno to JSON")
+		titles("d/d.go", `berak`, "Change berak to break")
+		titles("d/d.go", `Printz`, "Change Printz to Prints", "Create function Printz")
+		for _, test := range []struct{ name, want string }{
+			{"inOne", "range list {\n\t\tvar inOne bool\n"},
+			{"errOther", "\tvar errOther error\n\terrOther = nil"},
+			{"value", "\tvalue := m[\"a\"]"},
+			{"one", "\tvar one interface{}\n\tif len(m) > 1 {"},
+		} {
+			for _, a := range titles("a.go", test.name+` =`, "Create variable "+test.name) {
+				done, err := env.Editor.Server.ResolveCodeAction(env.Ctx, &a)
+				if err != nil {
+					t.Fatal(err)
+				}
+				env.ApplyCodeAction(*done)
+				if got := env.BufferText("a.go"); !strings.Contains(got, test.want) {
+					t.Errorf("%s: no %q in\n%s", test.name, test.want, got)
+				}
+			}
+		}
+	})
+}
+
+// Statements that belong to their function by a defer or recover.
+func TestExtractBound(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- a.go --
+package m
+
+import "sync"
+
+var mu sync.Mutex
+
+func locked() int {
+	mu.Lock()
+	defer mu.Unlock()
+	n := 1
+	return n + 1
+}
+
+func named() (n int) {
+	n = 4
+	defer func() { n++ }()
+	return n
+}
+
+func recovers() {
+	x := recover()
+	println(x)
+	defer func() {
+		println("a")
+		recover()
+	}()
+	println("b")
+}
+`
+	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
+		env.OpenFile("a.go")
+		for at, want := range map[string]string{
+			"mu.Lock\\(\\)\n.*defer mu.Unlock\\(\\)":              "`defer` at line 9",
+			"mu.Lock\\(\\)\n.*defer mu.Unlock\\(\\)\n.*\n.*n . 1": "",
+			"n = 4\n.*\n.*return n":                               "`defer` at line 16",
+			"x := .*\n.*println.x.":                               "`recover` at line 21",
+			"println..a..\n.*recover..":                           "`recover` at line 25",
+		} {
+			actions, err := env.Editor.Server.CodeAction(env.Ctx, &protocol.CodeActionParams{
+				TextDocument: env.Editor.TextDocumentIdentifier("a.go"),
+				Range:        env.RegexpSearch("a.go", at).Range,
+				Context:      protocol.CodeActionContext{Only: []protocol.CodeActionKind{"refactor.extract.function"}},
+			})
+			if err != nil || len(actions) != 1 {
+				t.Fatal(at, err, len(actions))
+			}
+			_, err = env.Editor.Server.ResolveCodeAction(env.Ctx, &actions[0])
+			if got := fmt.Sprint(err); want == "" && err != nil || !strings.Contains(got, want) {
+				t.Errorf("%s: %s, want %s", at, got, want)
+			}
 		}
 	})
 }

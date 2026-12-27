@@ -319,6 +319,11 @@ pub fn offers(db: &ProjectDatabase, file: File, range: TextRange) -> Vec<Offer> 
     let shown = |file: File| text::disk_path(db, file).and_then(|p| p.file_name()).unwrap_or("").to_string();
     match &found {
         Missing::Name(n) => {
+            // `typing.Any` without the import.
+            let is_module = nodes(&s, n.range()).iter().any(|p| matches!(p, AnyNodeRef::ExprAttribute(a) if a.value.range() == n.range())) && s.model.resolve_module(Some(n.id.as_str()), 0).is_some();
+            if is_module || crate::meant::is_in_broken_line(&s, n.range()) || crate::meant::early(db, file, n.range()).is_some() {
+                return out;
+            }
             let u = use_at(&s, n.range());
             let name = n.id.as_str();
             let is_called = u.call.is_some() || u.is_decorator;

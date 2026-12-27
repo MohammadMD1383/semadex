@@ -117,7 +117,7 @@ fn joined(edits: Vec<TextEdit>) -> Vec<TextEdit> {
 }
 
 /// The type that a function says it returns.
-pub(super) fn written_result(function: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
+pub(crate) fn written_result(function: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
     let parameters = syntax::named_children(function)
         .find(|child| child.kind() == "function_value_parameters")?;
     let next = syntax::next_named_sibling(parameters)?;
@@ -427,6 +427,42 @@ fn shared<'a>(
     Ok(shared)
 }
 
+/// The type of a variable as its declaration has it, where that says more than a type that is
+/// known: `Array<out String>`.
+fn declared_type(context: &Context<'_>, local: &Local, ty: &Ty) -> Option<String> {
+    let name = context.node_at(local.name_range)?;
+    let declaration = name.parent()?;
+    if *ty != local.ty || !matches!(declaration.kind(), "parameter" | "variable_declaration") {
+        return None;
+    }
+    let written = syntax::named_children(declaration).find(|n| syntax::ast::kotlin::is_type(*n))?;
+    let text = context.text(written);
+    let is_vararg = declaration.prev_sibling().is_some_and(|before| {
+        before.kind() == "parameter_modifiers" && context.text(before).contains("vararg")
+    });
+    if is_vararg {
+        let (array, _) = context.written(ty);
+        return array
+            .starts_with("Array<")
+            .then(|| format!("Array<out {text}>"));
+    }
+    let has_variance = syntax::descendants(written).any(|n| n.kind() == "variance_modifier");
+    has_variance.then(|| text.to_owned())
+}
+
+/// Fails when an expression needs the object that a function extends or that a lambda works on,
+/// which a member of the class or the file doesn't have.
+pub(super) fn needs_only_its_class(
+    context: &Context<'_>,
+    value: SyntaxNode<'_>,
+) -> Result<(), String> {
+    let piece = Piece {
+        nodes: vec![value],
+        value: None,
+    };
+    Receivers::of(context, None).check(context, &piece)
+}
+
 /// Whether a name needs a receiver that only a lambda around the selected code gives.
 struct Receivers {
     /// The classes around, and the class that the function extends.
@@ -462,7 +498,7 @@ impl Receivers {
         {
             let refused = |what: &str| {
                 Err(format!(
-                    "it uses {what} of the object that a lambda around it works on"
+                    "it uses {what} of the object that the function or lambda around it works on"
                 ))
             };
             if node.kind() == "this_expression" {
@@ -482,9 +518,14 @@ impl Receivers {
             let tree = hir::item_tree(context.db, declaration.container);
             let item = tree.item(declaration.item);
             // A lambda inside of the selected code brings its own.
-            let inner = ancestors(node)
+            let is_inside = ancestors(node)
                 .take_while(|n| context.range.contains_range(TextRange::of(*n)))
                 .any(|n| n.kind() == "lambda_literal");
+            let count = |n: SyntaxNode<'_>| {
+                let scope = context.scope_at(n).unwrap_or_default();
+                scope.receivers.len()
+            };
+            let inner = is_inside && count(node) > count(piece.nodes[0]);
             if inner || !matches!(item.kind, ItemKind::Function | ItemKind::Property { .. }) {
                 continue;
             }
@@ -599,7 +640,8 @@ fn extract_function(context: &Context<'_>, piece: &Piece<'_>, suggested: &str) -
     let mut parameters = Vec::new();
     let mut arguments = Vec::new();
     for (_, local, ty) in &shared.inputs {
-        let (ty, needed) = context.written(ty);
+        let (written, needed) = context.written(ty);
+        let ty = declared_type(context, local, ty).unwrap_or(written);
         imports.extend(needed);
         parameters.push(format!("{}: {ty}", local.name));
         arguments.push(local.name.to_string());

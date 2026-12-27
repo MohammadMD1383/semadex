@@ -219,6 +219,8 @@ pub struct CompilerOptions {
     /// The JDK release the code compiles against: the toolchain's or
     /// `-Xjdk-release`'s.
     pub jdk_release: Option<u32>,
+    /// semadex: `explicitApi()`: what is public without saying so is an error or a warning.
+    pub explicit_api: WarningLevel,
 }
 
 impl CompilerOptions {
@@ -268,10 +270,11 @@ impl KotlinVersion {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum WarningLevel {
     Warning,
     Error,
+    #[default]
     Disabled,
 }
 

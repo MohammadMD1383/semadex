@@ -1,7 +1,8 @@
 //! Quick fixes and refactorings.
 
-use crate::{annotate, check, create, extract, implement, inline, lint, members, property, relocate, signature, text, turn};
+use crate::{annotate, check, create, extract, implement, imports, inline, lint, meant, members, property, relocate, signature, text, turn};
 use ruff_db::files::File;
+use ruff_text_size::Ranged as _;
 use serde_json::{Value, json};
 use ty_project::{ProjectDatabase, SemanticDb as _};
 use ty_server::extension::Context;
@@ -140,10 +141,35 @@ fn quick_fixes(db: &ProjectDatabase, file: File, uri: &str, d: &Value, out: &mut
         offer(title, meant["edits"].clone(), false);
     }
     if d["source"] == check::TY {
+        if code == "unresolved-reference"
+            && let Some(fixes) = salsa::attach(db, || meant::early(db, file, range))
+        {
+            for (n, f) in fixes.iter().enumerate() {
+                offer(f["title"].as_str().unwrap_or(""), f["edits"].clone(), n == 0);
+            }
+            return;
+        }
         let mut found = salsa::attach(db, || ty_ide::code_actions(db, db.program_file(file), range, code));
-        found.sort_by_key(|a| !a.preferred);
-        for a in found.into_iter().filter(|a| !is_ignore(&a.title)).take(12) {
-            offer(&a.title, text::edits(db, file, &a.edits), a.preferred);
+        // Not what a type checker brings along for itself.
+        found.retain(|a| !a.title.starts_with("import mypy.typeshed."));
+        let away = |a: &ty_ide::QuickFix| a.title.strip_prefix("import ").map_or(0, |name| salsa::attach(db, || meant::distance_of(db, file, name)));
+        let mut found: Vec<_> = found.into_iter().filter(|a| !is_ignore(&a.title)).map(|a| (!a.preferred, away(&a), a)).collect();
+        found.sort_by_key(|(is_last, away, _)| (*is_last, *away));
+        // Packages that happen to be installed, too, have a name such as `Path`.
+        let mut far = 0;
+        found.retain(|(_, away, _)| {
+            far += u32::from(*away >= 3);
+            *away < 3 || far <= 4
+        });
+        for (_, _, a) in found.into_iter().take(12) {
+            // ty puts it above all others, also right below the docstring.
+            let source = imports::Source::new(db, file);
+            let below = |e: ruff_diagnostics::Edit| {
+                let line = e.content().unwrap_or("").strip_suffix('\n').filter(|t| e.range().is_empty() && (t.starts_with("import ") || t.starts_with("from ")) && !t.contains('\n'));
+                line.map(|l| imports::add_imports(&source, &[l.to_string()])).map_or(e.clone(), |(at, text)| ruff_diagnostics::Edit::range_replacement(text, at))
+            };
+            let edits: Vec<_> = a.edits.into_iter().map(below).collect();
+            offer(&a.title, text::edits(db, file, &edits), a.preferred);
         }
     }
 }

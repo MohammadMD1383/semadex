@@ -55,6 +55,12 @@ pub struct Export {
     pub public: bool,
 }
 
+impl Export {
+    pub fn is_at(&self, line: usize, name: &str) -> bool {
+        self.line == line && (self.name == name || self.name == "default")
+    }
+}
+
 /// `export { from as name } from "module"`. Without a name: `export * from "module"`.
 #[derive(Debug, PartialEq)]
 pub struct Passed {
@@ -838,7 +844,7 @@ fn inert(e: &Expression) -> bool {
 }
 
 fn is_plain(k: &PropertyKey) -> bool {
-    matches!(k, PropertyKey::StaticIdentifier(_) | PropertyKey::PrivateIdentifier(_) | PropertyKey::StringLiteral(_) | PropertyKey::NumericLiteral(_))
+    matches!(k, PropertyKey::StaticIdentifier(_) | PropertyKey::PrivateIdentifier(_) | PropertyKey::StaticStringLiteral(_) | PropertyKey::StaticNumericLiteral(_) | PropertyKey::StringLiteral(_) | PropertyKey::NumericLiteral(_))
 }
 
 fn inert_class(c: &Class) -> bool {

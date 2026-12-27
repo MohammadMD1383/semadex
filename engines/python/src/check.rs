@@ -20,8 +20,13 @@ pub fn file(db: &ProjectDatabase, file: File) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let known = salsa::attach(db, || db.check_file(file));
     let policy = certain::policy(db, file);
+    // A function here says that it returns something else than it does, so what follows from that is not sure.
+    let is_misdescribed = known.iter().any(|d| matches!(d.id().as_str(), "invalid-explicit-return" | "invalid-generator-return-type"));
     for d in &known {
-        let Some(level) = certain::level(db, &policy, file, d) else { continue };
+        let Some(mut level) = certain::level(db, &policy, file, d) else { continue };
+        if is_misdescribed && level == Severity::Error && d.id().as_str() == "missing-attribute" && !salsa::attach(db, || certain::is_on_exact_object(db, file, d)) {
+            level = Severity::Warning;
+        }
         out.push(of_ty(db, file, d, level));
     }
     // A file that can't be read as Python has only that to say.

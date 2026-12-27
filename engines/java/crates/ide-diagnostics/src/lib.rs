@@ -57,6 +57,7 @@ mod mistakes;
 mod mistakes_tests;
 mod module_access;
 mod module_info;
+mod newer_api;
 mod nullness;
 mod optionals;
 mod package_mismatch;
@@ -327,6 +328,8 @@ pub enum DiagnosticCode {
     DuplicateModuleDirective,
     /// semadex: A collection that can't be changed is changed
     UnmodifiableModified,
+    /// semadex: What came with a later Java than the module is for
+    NewerApi,
     /// semadex: A date pattern with the wrong letter
     SuspiciousDateFormat,
     /// semadex: An index that is always outside
@@ -567,6 +570,7 @@ impl DiagnosticCode {
             DiagnosticCode::PackageMismatch => "package-mismatch",
             DiagnosticCode::DuplicateModuleDirective => "duplicate-module-directive",
             DiagnosticCode::UnmodifiableModified => "unmodifiable-modified",
+            DiagnosticCode::NewerApi => "newer-api",
             DiagnosticCode::SuspiciousDateFormat => "suspicious-date-format",
             DiagnosticCode::IndexOutOfBounds => "index-out-of-bounds",
             DiagnosticCode::MismatchedCase => "mismatched-case",
@@ -786,7 +790,7 @@ fn names_class_in_replaced_jar(view: &View<'_>, name: &str, range: TextRange) ->
     if !imported {
         return false;
     }
-    let first = view.root.token_at_offset(range.end()).right_biased();
+    let first = syntax::algo::token_at_offset(&view.root, range.end()).right_biased();
     let mut next = std::iter::successors(first, |token| token.next_token())
         .map(|token| token.kind())
         .filter(|kind| !kind.is_trivia());
@@ -2716,6 +2720,7 @@ fn checked_groups(view: &View<'_>, groups: &mut Groups) {
     timing::timed("inspections::deprecated_usages", || {
         inspections::deprecated_usages(view, out)
     });
+    timing::timed("newer_api::newer_api", || newer_api::newer_api(view, out));
     timing::timed("inspections::simplifications", || {
         inspections::simplifications(view, out)
     });

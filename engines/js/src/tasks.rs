@@ -14,14 +14,16 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
         "unused" => unused(e, cwd, &args),
         "affected-tests" => affected(e, cwd, &args),
         "package-api" => crate::api::run(e, cwd, &args),
+        "api-diff" => crate::api_diff::run(e, cwd, &args),
         "coverage" => crate::coverage::run(e, cwd, &args),
         "profile" => crate::profile::run(e, cwd, &args),
         "tests" => crate::testing::run(e, cwd, &args),
         "typescript" => crate::to_typescript::run(e, cwd, &args),
         "find" | "replace" => crate::refactor::shape::run(e, cwd, p["task"] == "replace", &args),
+        "dependencies" => crate::dependencies::run(e, cwd, &args),
         "import-cycles" => cycles(e, cwd, &args),
-        // Of a project with a deno.json.
-        "verify" => crate::deno::verify(e.root()),
+        "verify" if ["deno.json", "deno.jsonc"].iter().any(|f| e.root().join(f).is_file()) => crate::deno::verify(e.root()),
+        "verify" => crate::verify::run(e),
         t => Err(failure(format!("no task `{t}`"))),
     }
 }
@@ -516,7 +518,7 @@ fn affected(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
 }
 
 /// Groups of files that all reach each other when they are loaded, by Tarjan's algorithm.
-fn tangles(next: &[Vec<usize>]) -> Vec<Vec<usize>> {
+pub fn tangles(next: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let n = next.len();
     let (mut index, mut low) = (vec![usize::MAX; n], vec![0; n]);
     let (mut on, mut stack, mut out, mut counter) = (vec![false; n], Vec::new(), Vec::new(), 0);
@@ -558,7 +560,7 @@ fn tangles(next: &[Vec<usize>]) -> Vec<Vec<usize>> {
 }
 
 /// The shortest way from a file back to itself.
-fn shortest(next: &[Vec<usize>], start: usize) -> Option<Vec<usize>> {
+pub fn shortest(next: &[Vec<usize>], start: usize) -> Option<Vec<usize>> {
     let mut from: HashMap<usize, usize> = HashMap::new();
     let mut open = VecDeque::from([start]);
     while let Some(v) = open.pop_front() {

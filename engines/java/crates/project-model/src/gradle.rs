@@ -472,6 +472,21 @@ allprojects { p ->
                 }
                 def preview = false
                 def release = null
+                // semadex: what `compileJava` and `compileTestJava` are told, which can be more
+                // than the project's `sourceCompatibility`.
+                def testLevel = null
+                try {
+                    def levelOf = { name ->
+                        def task = compileTasks.find { it.name == name }
+                        def r = task?.options?.release?.getOrNull()?.toString()
+                        return r ?: task?.sourceCompatibility?.toString()
+                    }
+                    if (androidExtension == null) {
+                        level = levelOf('compileJava') ?: level
+                        testLevel = levelOf('compileTestJava')
+                    }
+                } catch (Throwable ignored) {
+                }
                 def encoding = null
                 try {
                     compileTasks.each { task ->
@@ -507,6 +522,7 @@ allprojects { p ->
                     build        : buildPath.join(':'),
                     buildSrc     : isBuildSrc,
                     languageLevel: level,
+                    testLanguageLevel: testLevel,
                     preview      : preview,
                     release      : release,
                     encoding     : encoding,
@@ -579,6 +595,9 @@ struct GradleProject {
     build_dir: PathBuf,
     #[serde(default)]
     language_level: Option<String>,
+    /// semadex: that of `compileTestJava`
+    #[serde(default)]
+    test_language_level: Option<String>,
     #[serde(default)]
     preview: bool,
     /// `JavaCompile.options.release`
@@ -1780,7 +1799,10 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                 .as_deref()
                 .and_then(crate::jdk::parse_feature_version),
             api_release: project.release,
-            test_language_level: None,
+            test_language_level: project
+                .test_language_level
+                .as_deref()
+                .and_then(crate::jdk::parse_feature_version),
             preview: project.preview,
             dependencies,
             output_dirs,

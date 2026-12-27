@@ -82,6 +82,7 @@ const HANDLED: &[&str] = &[
     "textDocument/hover",
     "textDocument/implementation",
     "typeHierarchy/supertypes",
+    "typeHierarchy/subtypes",
     "workspace/willRenameFiles",
     "semadex/task",
 ];
@@ -98,7 +99,7 @@ fn main() -> std::process::ExitCode {
         return debug::main();
     }
     packages::find(&root);
-    install(Extension { handles: |m| HANDLED.contains(&m), handle, capabilities });
+    install(Extension { handles: |m| HANDLED.contains(&m), handle, capabilities, may_call: special::may_call, is_full: large::is_full });
     match ty_server::run_server() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
@@ -147,6 +148,7 @@ fn handle(context: &Context, method: &str, params: Value) -> Result<Value, Respo
         "textDocument/hover" => asks::about(db, file, at()),
         "textDocument/implementation" => asks::implementations(db, file, at()),
         "typeHierarchy/supertypes" => asks::supertypes(db, file, text::offset(db, file, &params["item"]["selectionRange"]["start"])),
+        "typeHierarchy/subtypes" => asks::subtypes(db, file, text::offset(db, file, &params["item"]["selectionRange"]["start"])),
         "textDocument/references" => {
             let (all, note) = special::references(db, text::vendored(db, file), at(), params["context"]["includeDeclaration"] == true);
             if let Some(note) = note {

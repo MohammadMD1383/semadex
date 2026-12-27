@@ -18,6 +18,7 @@ mod class_file;
 pub mod decompile;
 mod hidden;
 mod java;
+mod jimage;
 mod jvm_descriptor;
 mod kotlin;
 mod protobuf;
@@ -579,42 +580,74 @@ pub fn read_jar(path: &Path) -> Result<JarContents, ReadError> {
     Ok(contents)
 }
 
-/// An archive opened for reading entries by index.
+/// An archive opened for reading entries by index: a zip file, or (semadex) a JDK's `lib/modules`.
 pub struct Archive {
-    zip: zip::ZipArchive<std::io::BufReader<std::fs::File>>,
+    contents: Contents,
+}
+
+enum Contents {
+    Zip(Box<zip::ZipArchive<std::io::BufReader<std::fs::File>>>),
+    Image(jimage::Image),
 }
 
 impl Archive {
     pub fn open(path: &Path) -> Result<Archive, ReadError> {
+        if jimage::is_image(path) {
+            let image = jimage::Image::open(path).map_err(ReadError::Io)?;
+            return Ok(Archive {
+                contents: Contents::Image(image),
+            });
+        }
         // Buffered: reading the central directory is thousands of small
         // reads, each a system call on a bare file.
         let file = std::io::BufReader::new(std::fs::File::open(path).map_err(ReadError::Io)?);
         let zip = zip::ZipArchive::new(file).map_err(|error| ReadError::Zip(error.to_string()))?;
-        Ok(Archive { zip })
+        Ok(Archive {
+            contents: Contents::Zip(Box::new(zip)),
+        })
+    }
+
+    /// Whether it is a JDK's runtime image, its entries `<module>/<package>/<Class>.class`.
+    pub fn is_runtime_image(&self) -> bool {
+        matches!(self.contents, Contents::Image(_))
     }
 
     pub fn len(&self) -> usize {
-        self.zip.len()
+        match &self.contents {
+            Contents::Zip(zip) => zip.len(),
+            Contents::Image(image) => image.len(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.zip.len() == 0
+        self.len() == 0
     }
 
     /// The entry's path inside the archive, without decompressing it.
     pub fn name(&self, index: usize) -> Option<&str> {
-        self.zip.name_for_index(index)
+        match &self.contents {
+            Contents::Zip(zip) => zip.name_for_index(index),
+            Contents::Image(image) => image.name(index),
+        }
     }
 
     pub fn read(&mut self, index: usize) -> Option<Vec<u8>> {
-        let entry = self.zip.by_index(index).ok()?;
-        let claimed = entry.size();
-        read_at_most(entry, claimed, MAX_ENTRY_BYTES)
+        match &mut self.contents {
+            Contents::Zip(zip) => {
+                let entry = zip.by_index(index).ok()?;
+                let claimed = entry.size();
+                read_at_most(entry, claimed, MAX_ENTRY_BYTES)
+            }
+            Contents::Image(image) => image.read(index),
+        }
     }
 
     /// The index of the entry at `name`.
     pub fn index_of(&self, name: &str) -> Option<usize> {
-        self.zip.index_for_name(name)
+        match &self.contents {
+            Contents::Zip(zip) => zip.index_for_name(name),
+            Contents::Image(image) => image.index_of(name),
+        }
     }
 }
 

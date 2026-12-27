@@ -48,14 +48,21 @@ fn declared_in_js(e: &Engine, p: &Value) -> Result<Option<(String, Vec<Value>)>,
         twins.extend(twin.map(|(_, name)| json!({"uri": uri, "range": text::range(&source, name, name + word.len())})));
     }
     declared.extend(twins);
-    let js = !word.is_empty() && declared.iter().any(|d| d["uri"].as_str().is_some_and(is_js));
+    // What ECMAScript modules export, TypeScript finds by itself.
+    let mut asked = declared.iter().filter_map(|d| d["uri"].as_str()).filter(|u| is_js(u));
+    let js = !word.is_empty() && asked.any(|u| e.text(u).is_some_and(|t| t.contains("exports") || !crate::untyped::pairs(u, &t, Some(&word)).is_empty()));
     Ok(js.then_some((word, declared)))
 }
 
 /// Mentions of `word` in JavaScript files that resolve to one of `declared` and are not `known`.
 fn missing(e: &Engine, word: &str, declared: &[Value], known: &[Value]) -> Result<Vec<Value>, Value> {
     let mut out = Vec::new();
-    for file in e.files_mentioning(word) {
+    // Asking for each mention in, say, the test data of a formatter would take minutes.
+    let mut files = e.files_connected(word);
+    files.extend(declared.iter().filter_map(|d| text::path_of(d["uri"].as_str()?)));
+    files.sort();
+    files.dedup();
+    for file in files {
         let uri = text::uri(&file);
         let Some(source) = e.text(&uri).filter(|_| is_js(&uri)) else { continue };
         for at in text::mentions(&source, word) {
@@ -77,6 +84,8 @@ pub fn references(e: &Engine, p: &Value) -> Answer {
         let more = missing(e, &word, &declared, &found)?;
         found.extend(more);
     }
+    let more = crate::through::missing(e, p, &found)?;
+    found.extend(more);
     Ok(Value::Array(found))
 }
 
@@ -139,6 +148,11 @@ pub fn add_edit(edit: &mut Value, uri: &str, change: Value) {
 pub fn rename(e: &Engine, p: &Value) -> Answer {
     let mut edit = renamed(e, p).map_err(|why| crate::untyped::no_rename(e, p).unwrap_or(why))?;
     crate::components::rename(e, p, &mut edit)?;
+    if !edit.is_null() {
+        for l in crate::keyed::missing(e, p, &edited(&edit))? {
+            add_edit(&mut edit, l["uri"].as_str().unwrap_or(""), json!({"range": l["range"], "newText": p["newName"]}));
+        }
+    }
     crate::untyped::left_alone(e, p, &edited(&edit))?;
     Ok(edit)
 }
@@ -148,19 +162,21 @@ fn renamed(e: &Engine, p: &Value) -> Answer {
     if edit.is_null() {
         return Ok(edit);
     }
-    let Some((word, declared)) = declared_in_js(e, p)? else { return Ok(edit) };
+    let mut more = crate::through::missing(e, p, &edited(&edit))?;
+    let (word, declared) = declared_in_js(e, p)?.unwrap_or_default();
     // Only `exports.name = ...`. For `module.exports = { name }` tsrs keeps the exported name.
     let exported = declared.iter().any(|d| {
         let source = d["uri"].as_str().and_then(|u| e.text(u)).unwrap_or_default();
         source[..text::offset(&source, &d["range"]["start"])].ends_with("exports.")
     });
-    if !exported {
-        return Ok(edit);
+    if exported {
+        more.extend(missing(e, &word, &declared, &edited(&edit))?);
     }
-    for l in missing(e, &word, &declared, &edited(&edit))? {
+    for l in more {
         let uri = l["uri"].as_str().unwrap_or("");
         let source = e.text(uri).unwrap_or_default();
         let at = text::offset(&source, &l["range"]["start"]);
+        let word = text::word_at(&source, at);
         let after = source[at + word.len()..].trim_start();
         let new = p["newName"].as_str().unwrap_or("");
         let text = if source[..at].ends_with('.') || after.starts_with(':') {

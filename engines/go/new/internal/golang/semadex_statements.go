@@ -361,6 +361,12 @@ func (c *changeSet) unwrap(f *changeFile, cur inspector.Cursor) ([]protocol.Docu
 	if j := jumps(body.List, false, true); loop && j != nil {
 		return nil, fmt.Errorf("`%s` at %s belongs to this loop", f.source(j.Pos(), j.End()), c.at(f, j.Pos()))
 	}
+	if next, ok := cur.NextSibling(); ok && next.ParentEdgeKind() == cur.ParentEdgeKind() && len(body.List) > 0 {
+		last := body.List[len(body.List)-1]
+		if b, ok := last.(*ast.BranchStmt); terminates(last) || ok && b.Tok != token.FALLTHROUGH {
+			return nil, fmt.Errorf("what follows would never run, after `%s`", f.source(last.Pos(), last.End()))
+		}
+	}
 	start, end := body.Lbrace+1, body.Rbrace
 	for start < end && strings.ContainsAny(f.source(start, start+1), " \t\r\n") {
 		start++

@@ -305,11 +305,11 @@ struct Measured {
 }
 
 /// Runs the tests of one package and gives what they ran.
-fn measure(e: &Engine, r: &Runner, tests: &[PathBuf], left: Duration, wanted: &dyn Fn(&Path) -> bool) -> Result<Measured, Value> {
+fn measure(e: &Engine, r: &Runner, tests: &[PathBuf], of: &[String], left: Duration, wanted: &dyn Fn(&Path) -> bool) -> Result<Measured, Value> {
     let dir = std::env::temp_dir().join(format!("semadex-coverage-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| failure(format!("{}: {e}", dir.display())))?;
-    let ran = testing::execute(e.root(), r, tests, None, left, Some(&dir));
+    let ran = testing::execute(e.root(), r, tests, None, left, Some((&dir, of)));
     let files = match r.kind {
         Kind::Node | Kind::Mocha => from_node(&dir, wanted),
         Kind::Vitest | Kind::Jest => from_lcov(&std::fs::read_to_string(dir.join("lcov.info")).unwrap_or_default(), &r.dir, wanted),
@@ -335,10 +335,14 @@ fn measure(e: &Engine, r: &Runner, tests: &[PathBuf], left: Duration, wanted: &d
 }
 
 pub fn run(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
-    let asked = Asked::read(args, cwd)?;
+    let mut asked = Asked::read(args, cwd)?;
     let root = e.root();
     let only = asked.since.map(|s| Git::at(root)?.lines(root, s)).transpose()?;
     let g = e.graph();
+    // A test is not asked about but run.
+    let (tests, paths) = std::mem::take(&mut asked.paths).into_iter().partition(|p| g.at(p).is_some_and(|i| g.files[i].test));
+    asked.paths = paths;
+    asked.tests.extend::<Vec<PathBuf>>(tests);
     let is_asked = |f: &Path| asked.paths.is_empty() || asked.paths.iter().any(|p| f.starts_with(p));
     let wanted = |f: &Path| {
         let known = g.at(f).is_some_and(|i| g.files[i].code && !g.files[i].test);
@@ -369,12 +373,27 @@ pub fn run(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
         asked.paths.iter().try_for_each(|p| add(p, None))?;
     }
 
+    // The files asked about below the folder of a runner, or the folders of all of them.
+    let globs = |dir: &Path| -> Vec<String> {
+        let below = g.files.iter().map(|f| f.path.as_path()).filter(|f| wanted(f)).filter_map(|f| f.strip_prefix(dir).ok());
+        let files: BTreeSet<&Path> = below.collect();
+        let escaped = |p: &Path| globset::escape(&p.to_string_lossy());
+        if said && files.len() <= 100 {
+            return files.into_iter().map(escaped).collect();
+        }
+        let tops: BTreeSet<String> = files.into_iter().map(|f| {
+            let mut parts = f.components();
+            let first = escaped(Path::new(parts.next().map_or("".as_ref(), |c| c.as_os_str())));
+            if parts.next().is_some() { format!("{first}/**") } else { first }
+        }).collect();
+        tops.into_iter().collect()
+    };
     let begin = Instant::now();
     let (mut files, mut failed, mut problems): (BTreeMap<PathBuf, Lines>, _, _) = (BTreeMap::new(), Vec::new(), Vec::new());
     let mut passed = 0;
     for (r, tests) in &runners {
         let left = Duration::from_secs(asked.limit).saturating_sub(begin.elapsed());
-        let Measured { files: found, results, problem } = measure(e, r, tests, left, &wanted)?;
+        let Measured { files: found, results, problem } = measure(e, r, tests, &globs(&r.dir), left, &wanted)?;
         for (f, lines) in found {
             let all = files.entry(f).or_default();
             lines.into_iter().for_each(|(n, t)| *all.entry(n).or_default() += t);
@@ -389,6 +408,10 @@ pub fn run(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
         return Err(failure(if problems.is_empty() { "no test ran".to_owned() } else { problems.join("\n") }));
     }
 
+    if !said {
+        // Runners give a file that nothing loads as one of which nothing ran.
+        files.retain(|_, l| l.values().any(|n| *n > 0));
+    }
     // Files that no test loads. Their lines count where someone asked about them.
     let mut unloaded = Vec::new();
     for f in g.files.iter().map(|f| &f.path).filter(|f| wanted(f) && !files.contains_key(*f)) {

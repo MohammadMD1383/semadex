@@ -408,7 +408,7 @@ pub fn family(db: &ProjectDatabase, s: &Source, f: &Found) -> Result<Family, Str
 }
 
 fn is_of_project(db: &ProjectDatabase, file: File) -> bool {
-    db.project_files().any(|f| f == file)
+    ty_project::Db::project(db).files(db).contains(file)
 }
 
 /// The method of this name in the class itself.

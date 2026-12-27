@@ -727,6 +727,7 @@ impl Call<'_> {
         let content = session::read(&place.path)?;
         let line = text::line(&content, place.line).unwrap_or("");
         let at = (place.path.clone(), place.line + 1, text::from_utf16(line, place.character));
+        let _look = session::OneLook::begin();
         // Each way gets its share.
         let one = self.flag("from") != self.flag("to");
         let mut flow = Flow::new(self, if one { self.limit() } else { self.limit().div_ceil(2) });
@@ -818,7 +819,7 @@ impl Call<'_> {
                 typed => format!("`{owner}` has nothing that starts with `{typed}`, or its type was not found"),
             })))
         };
-        let ((answer, wrong), typed) = match self.str("expr") {
+        let ((answer, wrong), typed, member) = match self.str("expr") {
             // Completes text that is not in the file, as if typed on a line of its own.
             Some(expr) => {
                 let content = s.open(&place.path)?;
@@ -833,18 +834,24 @@ impl Call<'_> {
                 let expr = &if split.is_some() { format!("    {expr}") } else { expr.clone() };
                 let row = place.line + before + expr.matches('\n').count();
                 let col = expr.rsplit('\n').next().unwrap_or("").encode_utf16().count();
-                (s.with_draft(&place.path, &draft, || ask(row, col, expr))?, trailing_word(expr))
+                let typed = trailing_word(expr);
+                let member = expr[..expr.len() - typed.len()].ends_with('.');
+                (s.with_draft(&place.path, &draft, || ask(row, col, expr))?, typed, member)
             }
             None => {
                 let content = s.open(&place.path)?;
                 let l = text::line(&content, place.line).unwrap_or("");
                 let col = text::from_utf16(l, place.character) - 1;
                 let before: String = l.chars().take(col).collect();
-                (ask(place.line, place.character, &before)?, trailing_word(&before))
+                let typed = trailing_word(&before);
+                let member = before[..before.len() - typed.len()].ends_with('.');
+                (ask(place.line, place.character, &before)?, typed, member)
             }
         };
         let list = if answer.is_array() { &answer } else { &answer["items"] };
         let mut list: Vec<&Value> = list.as_array().into_iter().flatten().collect();
+        // Kind 1 is a word of the file, which an engine offers when it doesn't know the type.
+        list.retain(|i| i["kind"] != json!(1));
         list.retain(|i| {
             let f = i["filterText"].as_str().or(i["label"].as_str()).unwrap_or("");
             typed.is_empty() || f.to_lowercase().starts_with(&typed.to_lowercase())
@@ -860,7 +867,8 @@ impl Call<'_> {
                     "deprecated": (i["deprecated"] == json!(true)).then_some(true)}))
             })
             .collect();
-        some(items, || wrong.unwrap_or_else(|| "nothing to complete here".into())).and_then(|i| self.page(i))
+        let nothing = || if member { "nothing to complete here: the type of what is before the dot isn't known, or it has no such member" } else { "nothing to complete here" };
+        some(items, || wrong.unwrap_or_else(|| nothing().into())).and_then(|i| self.page(i))
     }
 
     fn signature(&self) -> Result<Value> {
@@ -917,7 +925,9 @@ impl Call<'_> {
                 o["name"] = it["name"].clone();
                 o["kind"] = json!(symbol_kind(&it["kind"]));
                 o["detail"] = it["detail"].clone();
-                let sites: Vec<u64> = r["fromRanges"].as_array().into_iter().flatten().map(|f| line_of(&f["start"])).collect();
+                let mut sites: Vec<u64> = r["fromRanges"].as_array().into_iter().flatten().map(|f| line_of(&f["start"])).collect();
+                sites.sort_unstable();
+                sites.dedup();
                 if !sites.is_empty() {
                     o["calls"] = json!(sites);
                 }
