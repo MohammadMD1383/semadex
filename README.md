@@ -305,7 +305,8 @@ uses the whole object. It also lists the packages in each
 `package.json` that no file names, no config knows by a short name, no script runs, and no other package asks for.
 
 `check` of plain JavaScript needs no settings: names that nothing defines, assignments to constants, imports and
-exports that aren't there, and members that a value surely lacks. It knows the globals in ESLint's settings, `/* global */`
+exports that aren't there, members that a value surely lacks, and what throws whatever the values are: a class called
+without `new`, a loop over a plain object, a missing `super()`, a `const` used above its line, a broken `new RegExp("(")`. It knows the globals in ESLint's settings, `/* global */`
 and `// eslint-disable`, and what other scripts of a page define is no error. Node's types are fetched once, into
 `~/.cache/semadex`, where `@types/node` isn't installed (`SEMADEX_NO_FETCH=1` turns that off).
 
