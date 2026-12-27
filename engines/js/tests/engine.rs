@@ -741,6 +741,37 @@ fn in_is_an_operator_in_a_function_in_the_head_of_a_for() {
     assert_eq!(errors(&mut e, "a.js"), Vec::<String>::new());
 }
 
+#[test]
+fn an_extracted_assignment_keeps_the_value_it_starts_from() {
+    let r = refactor("a.ts", "declare function g(n: number): number;\nexport function f(c: boolean) {\n  let a: number;\n  if (c) a = 1;\n  else a = 2;\n  «[a, a] = [g(a), 0];»\n  return a;\n}\n", "Extract to function in module scope").unwrap();
+    assert!(r.contains("a = fresh(a);") && r.contains("function fresh(a: number) {\n  [a, a] = [g(a), 0];\n  return a;"), "{r}");
+    let r = refactor("a.ts", "export function* f() {\n  «yield 1»;\n}\n", "Extract to constant in enclosing").unwrap();
+    assert!(r.contains("const fresh: unknown = yield 1;"), "{r}");
+}
+
+#[test]
+fn an_inlined_object_keeps_the_type_it_was_declared_with() {
+    let at = |line: &str| refactor("a.ts", &format!("interface R {{ a: number; b?: number; f?: (n: number) => number }}\ndeclare function g(r: R): void;\nexport function h() {{\n  const r«»: R = {{ a: 1, f: (n) => n }};\n  {line}\n}}\n"), "Inline variable").unwrap();
+    assert!(at("return r.b;").contains("return ({ a: 1, f: (n) => n } as R).b;"), "{}", at("return r.b;"));
+    assert!(at("g(r);").contains("g({ a: 1, f: (n) => n });"), "{}", at("g(r);"));
+    assert!(at("return r;").contains("return ({ a: 1, f: (n) => n } as R);"), "{}", at("return r;"));
+}
+
+#[test]
+fn what_is_extracted_shares_nothing_that_changes() {
+    let r = refactor("a.ts", "declare function t(n: number): number;\nexport function f(n: number) {\n  const g = () => n;\n  «n--;\n  t(g());»\n  return n;\n}\n", "Extract to function in module scope");
+    assert!(r.as_ref().is_err_and(|e| e.contains("line 3 shares `n`")), "{r:?}");
+    let r = refactor("a.js", "function f() {\n  for (let i = 0; i < 3; «i++») f();\n}\n", "Extract to function in module scope");
+    assert!(r.as_ref().is_err_and(|e| e.contains("used elsewhere")), "{r:?}");
+    let later = "declare function later(n: number): Promise<number>;\nexport async function f() {\n";
+    let r = refactor("a.ts", &format!("{later}  return «later(await later(1))».then((x) => x);\n}}\n"), "Extract to function in module scope");
+    assert!(r.as_ref().is_err_and(|e| e.contains("promise")), "{r:?}");
+    let r = refactor("a.ts", &format!("{later}  «const p = later(await later(1));»\n  return p.then((x) => x);\n}}\n"), "Extract to function in module scope");
+    assert!(r.as_ref().is_err_and(|e| e.contains("promise")), "{r:?}");
+    let r = refactor("a.js", "function T() {}\nObject.defineProperty(T.prototype, \"g\", { get: function () { return 1; } });\nfunction f() {\n  const «»o = new T();\n  return o.g + o.p;\n}\n", "Destructure");
+    assert!(r.as_ref().is_err_and(|e| e.contains("each time")), "{r:?}");
+}
+
 /// A lone `\r` is no end of a line for the core, so it must be none for the engine.
 #[test]
 fn a_lone_carriage_return_moves_nothing() {

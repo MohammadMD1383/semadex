@@ -4,6 +4,7 @@
 use super::scope::{self, Facts, Picked, Selection, visible};
 use super::{order, Edit, File, Refactoring, Refusal};
 use std::ops::Range;
+use tsrs_checker::ContextFlags;
 use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, SymbolFlags};
 use tsrs_core::P;
 
@@ -80,13 +81,18 @@ fn inline(f: &mut File, d: P<Node>) -> Result<Vec<Edit>, Refusal> {
         return Err(format!("line {line} {reason}"));
     }
     same_value(f, d, value, &uses)?;
+    // Where nothing else says what an object or a function is, the declared type goes with it.
+    let made = matches!(ast::skip_parentheses(value).kind(), Kind::ObjectLiteralExpression | Kind::ArrayLiteralExpression | Kind::ArrowFunction | Kind::FunctionExpression);
+    let declared = d.type_node().filter(|_| made && !f.js);
 
     let mut edits = Vec::new();
     for u in uses {
         let (start, end) = (f.start(u), f.end(u));
         let mut code = f.moved(&[value], f.start(value)..f.end(value), f.indent(start));
         let p = u.parent().unwrap_or(u);
-        if parentheses(f, u, p, value) {
+        if let Some(t) = declared.filter(|_| f.checker.get_contextual_type_exported(u, ContextFlags::None).is_none()) {
+            code = format!("({code} as {})", f.slice(t));
+        } else if parentheses(f, u, p, value) {
             code = format!("({code})");
         }
         if p.kind() == Kind::ShorthandPropertyAssignment {

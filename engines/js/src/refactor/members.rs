@@ -403,7 +403,7 @@ fn take_apart(f: &mut File, d: P<Node>, n: P<Node>, uses: &[P<Node>], member: im
             return Err(format!("line {line} changes `{}`", f.slice(p)));
         }
         let symbol = f.checker.get_symbol_at_location_exported(name);
-        if symbol.is_some_and(super::order::is_getter) {
+        if super::order::gets(f, name) {
             return Err(format!("`{}` runs code each time it is read", name.text()));
         }
         let called = p.parent().is_some_and(|c| matches!(c.kind(), Kind::CallExpression | Kind::TaggedTemplateExpression) && (if c.kind() == Kind::CallExpression { c.expression() == Some(p) } else { c.as_tagged_template_expression().tag == p }));

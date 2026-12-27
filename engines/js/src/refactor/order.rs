@@ -67,12 +67,27 @@ pub fn is_getter(s: P<Symbol>) -> bool {
     s.flags().intersects(SymbolFlags::GetAccessor) && s.declarations().iter().any(|d| ast::get_source_file_of_node(*d).is_some_and(|f| !f.is_declaration_file()))
 }
 
+/// Whether the property that `name` names, as in `a.name`, runs code of its own.
+pub fn gets(f: &mut File, name: P<Node>) -> bool {
+    f.checker.get_symbol_at_location_exported(name).is_some_and(is_getter) || f.js && defined_getter(f.text, name.text())
+}
+
+/// Older code defines a getter with a call: `Object.defineProperty(A.prototype, "b", { get: ..`.
+fn defined_getter(text: &str, name: &str) -> bool {
+    let quoted = |rest: &str| rest.split_once(['"', '\'']).and_then(|(before, r)| r.strip_prefix(name).filter(|r| !before.contains(['(', ';']) && r.starts_with(['"', '\''])).map(|r| r[1..].trim_start().trim_start_matches([',', ' ', '\n', '\r', '\t', '{', '(']).to_owned()));
+    let called = text.match_indices("__defineGetter__(").any(|(i, m)| quoted(&text[i + m.len()..]).is_some());
+    called || text.match_indices("defineProperty(").any(|(i, m)| quoted(&text[i + m.len()..]).is_some_and(|r| {
+        let until = r.find("defineProperty(").unwrap_or(r.len());
+        crate::text::mentions(&r[..until], "get").next().is_some()
+    }))
+}
+
 /// Whether an expression reads a property that runs code of its own.
 pub fn has_getter(f: &mut File, n: P<Node>) -> bool {
     let mut found = false;
     walk(n, &mut |n| {
         if n.kind() == Kind::PropertyAccessExpression {
-            found |= n.name().and_then(|m| f.checker.get_symbol_at_location_exported(m)).is_some_and(is_getter);
+            found |= n.name().is_some_and(|m| gets(f, m));
         }
         !found && !ast::is_function_like(n)
     });
@@ -117,11 +132,11 @@ fn alone(f: &mut File, n: P<Node>) -> Doing {
             if callee {
                 return Doing::default();
             }
-            let symbol = n.name().filter(|_| n.kind() == Kind::PropertyAccessExpression).and_then(|m| f.checker.get_symbol_at_location_exported(m));
-            let Some(symbol) = symbol else { return looks };
-            if is_getter(symbol) {
+            let name = n.name().filter(|_| n.kind() == Kind::PropertyAccessExpression);
+            if name.is_some_and(|m| gets(f, m)) {
                 return acts;
             }
+            let Some(symbol) = name.and_then(|m| f.checker.get_symbol_at_location_exported(m)) else { return looks };
             let fixed = SymbolFlags::Method | SymbolFlags::EnumMember | SymbolFlags::Function | SymbolFlags::Class | SymbolFlags::Enum | SymbolFlags::BlockScopedVariable;
             let is_text = n.expression().map(|e| f.checker.get_type_at_location(e)).is_some_and(|t| t.flags().intersects(TypeFlags::StringLike));
             let readonly = tsrs_checker::get_declaration_modifier_flags_from_symbol_exported(symbol).intersects(ModifierFlags::Readonly);
@@ -157,6 +172,23 @@ pub fn of(f: &mut File, n: P<Node>) -> Doing {
         !all.acts
     });
     all
+}
+
+/// Whether code runs other functions, or lets others run.
+pub fn calls(f: &mut File, n: P<Node>) -> bool {
+    let mut found = false;
+    walk(n, &mut |n| {
+        let one = match n.kind() {
+            Kind::CallExpression | Kind::NewExpression => alone(f, n).acts || n.arguments().iter().any(|a| !scope::is_plain(*a)),
+            Kind::AwaitExpression | Kind::YieldExpression | Kind::TaggedTemplateExpression => true,
+            Kind::ForOfStatement => n.expression().is_some_and(|e| !scope::is_plain(e)),
+            Kind::PropertyAccessExpression => n.name().is_some_and(|m| gets(f, m)),
+            _ => false,
+        };
+        found |= one;
+        !found
+    });
+    found
 }
 
 /// `a.b` in `a.b = value`, which nothing reads, or in `a.b += value`, which is read first and changed last.

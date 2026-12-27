@@ -536,6 +536,8 @@ fn declare(f: &mut File, e: P<Node>, name: &str, indent: &str, place: P<Node>, i
     let ty = match annotation(f, e, place, false)? {
         Some((t, needed)) if needed.is_empty() => format!(": {}", shorten(f, t, e, imports)),
         Some(_) if f.checker.is_context_sensitive_exported(e) => return Err("the types of its parameters can't be written there".into()),
+        // What `yield` answers is `any`, which TypeScript only allows where nothing asks for it.
+        _ if !f.js && e.kind() == Kind::YieldExpression && t.flags().intersects(TypeFlags::Any) && e.parent().is_some_and(|p| p.kind() == Kind::ExpressionStatement) => ": unknown".to_owned(),
         _ => String::new(),
     };
     let code = f.moved(&[e], f.start(e)..f.end(e), indent);
@@ -841,9 +843,14 @@ impl Function {
             if uses.iter().any(|u| u.nested) && (written || assigned) {
                 return Err(format!("a function in the range shares `{name}`, which changes"));
             }
+            // The new function has its own copy, which others neither see nor change.
+            let home = ast::get_containing_function(first);
+            let other = used.iter().find(|&&u| ast::get_containing_function(u) != home && (written || ast::is_write_access(u)));
+            if let Some(&u) = other.filter(|_| s.nodes().iter().any(|n| order::calls(f, *n))) {
+                return Err(format!("the function on line {} shares `{name}`, which changes, and may run in between", f.line(f.start(u))));
+            }
             let again = declaration.is_some_and(|d| scope::runs_again(first, d));
             // What only the lines above use, no one needs back.
-            let home = ast::get_containing_function(first);
             let needed = used.iter().any(|&u| f.start(u) >= s.range.start || ast::get_containing_function(u) != home);
             if written && (again || needed) {
                 if let Some(line) = after_an_error(f, first, &used) {
@@ -906,6 +913,17 @@ impl Function {
             // A `var` can be used outside of the block it is in, and declared twice.
             let keyword = if flags.intersects(NodeFlags::Const) { "const" } else if flags.intersects(NodeFlags::Let) { "let" } else { "var" };
             outs.push(Variable { name, symbol: u.symbol, keyword });
+        }
+
+        if facts.awaits {
+            let promise = match (&s.picked, &outs[..]) {
+                (Picked::Expression(e), _) if e.parent().is_none_or(|p| p.kind() != Kind::AwaitExpression) => Some(f.checker.get_type_at_location(*e)),
+                (Picked::Statements(_), [one]) => Some(f.checker.get_type_of_symbol(one.symbol)),
+                _ => None,
+            };
+            if promise.is_some_and(|t| !t.flags().intersects(TypeFlags::Any) && f.checker.get_promised_type_of_promise(t).is_some()) {
+                return Err("this makes a promise and also waits for one, and a function that waits can't give back a promise of its own".into());
+            }
         }
 
         let returns = self.returns(f, s, facts, &outs)?;
@@ -1265,11 +1283,26 @@ fn is_unset(f: &mut File, d: P<Node>, symbol: P<Symbol>, s: &Selection) -> bool 
     let all = f.checker.get_references_to_symbol_in_file(f.file, symbol);
     let of = f.checker.get_type_of_symbol(symbol);
     // Set before in another branch: TypeScript says if a value is missing, unless the type allows it.
-    let set_here = all.iter().find(|&&n| s.has(n)).is_some_and(|&n| ast::is_write_only_access(n));
+    let set_here = all.iter().find(|&&n| s.has(n)).is_some_and(|&n| ast::is_write_only_access(n) && !asks_itself(n, &all));
     if set_here && !f.js && !of.flags().intersects(TypeFlags::Union | TypeFlags::AnyOrUnknown) {
         return true;
     }
     !all.iter().any(|&n| f.start(n) < s.range.start && ast::is_write_access(n) && !scope::names(n, symbol))
+}
+
+/// Whether the assignment to `n` first reads the same variable, as in `[a, b] = [b, a]`.
+fn asks_itself(n: P<Node>, all: &[P<Node>]) -> bool {
+    let mut p = n.parent();
+    while let Some(a) = p {
+        if ast::is_assignment_expression(a, false) && a.as_binary_expression().left.contains(Some(n)) {
+            return all.iter().any(|&u| a.as_binary_expression().right.get().contains(Some(u)));
+        }
+        if ast::is_function_like(a) {
+            break;
+        }
+        p = a.parent();
+    }
+    false
 }
 
 /// The line that uses a variable after an error in the `try` around the code. A new value only
