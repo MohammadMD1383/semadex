@@ -206,7 +206,8 @@ enum Cmd {
     Tasks,
     /// Run a task; exits with 1 when it fails
     Run {
-        task: String,
+        /// As `tasks` lists them, which this does too without a name
+        task: Option<String>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -416,6 +417,7 @@ fn request(c: Cmd) -> Result<(&'static str, Value)> {
         Cmd::Format { files, apply } => ("format", with(files.json(), json!({"apply": apply}))),
         Cmd::Imports { files, apply } => ("imports", with(files.json(), json!({"apply": apply}))),
         Cmd::Tasks => ("tasks", json!({})),
+        Cmd::Run { task: None, .. } => ("tasks", json!({})),
         Cmd::Run { task, args } => ("run", json!({"task": task, "args": args})),
         Cmd::Verify => ("run", json!({"task": "verify"})),
         Cmd::Debug(d) => ("debug", d.json()),
@@ -503,18 +505,32 @@ fn run(cli: Cli, cwd: PathBuf) -> Result<i32> {
     Ok(failed as i32)
 }
 
-/// The task that was asked for as if it were a command, such as `semadex unused`.
-fn task_meant(e: &clap::Error) -> Option<String> {
+/// What to call instead of something that is no command: a task such as `semadex unused`, or what another tool calls
+/// differently.
+fn meant(e: &clap::Error) -> Option<String> {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
     let Some(ContextValue::String(given)) = e.get(ContextKind::InvalidSubcommand) else { return None };
-    let known = |given: &str| semadex::plugin::discover().0.iter().any(|p| p.tasks.iter().any(|t| t.name == given));
-    (e.kind() == ErrorKind::InvalidSubcommand && known(given)).then(|| given.clone())
+    if e.kind() != ErrorKind::InvalidSubcommand {
+        return None;
+    }
+    if semadex::plugin::discover().0.iter().any(|p| p.tasks.iter().any(|t| t.name == *given)) {
+        return Some(format!("`{given}` is a task: semadex run {given}"));
+    }
+    let instead = match given.as_str() {
+        "inline" | "extract" | "refactor" | "actions" | "code-actions" | "generate" | "change-signature" => "`semadex fixes AT` lists the refactorings of a place or range, and `--pick N --apply` does one",
+        "move" | "mv" => "`semadex rename FILE NEW-PATH` moves a file or folder and corrects what names it",
+        "grep" => "`semadex search NAME` finds symbols, `semadex run find 'PATTERN'` finds code of a shape",
+        "undo" => "nothing is kept to undo a change; without `--apply` a change is only shown",
+        "restart" => "`semadex stop` ends the background process, and the next command starts it again",
+        _ => return None,
+    };
+    Some(format!("there is no command `{given}`: {instead}"))
 }
 
 fn main() {
     let cli = Cli::try_parse().unwrap_or_else(|e| {
-        match task_meant(&e) {
-            Some(t) => eprintln!("`{t}` is a task: semadex run {t}"),
+        match meant(&e) {
+            Some(t) => eprintln!("{t}"),
             None => drop(e.print()),
         }
         std::process::exit(if e.use_stderr() { 3 } else { 0 })
@@ -586,6 +602,7 @@ mod tests {
                 Err(e) => panic!("{c:?}: {e}"),
             };
             if let (Some(p), Cmd::Run { task, .. }) = (plugin, cli.command) {
+                let task = task.unwrap_or_default();
                 assert!(task.contains(':') || p.tasks.iter().any(|t| t.name == task), "{} has no task `{task}`", p.id);
             }
         }
