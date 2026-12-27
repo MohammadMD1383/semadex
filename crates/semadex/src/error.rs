@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 pub enum Kind {
     /// The query was valid and nothing matched.
     NotFound,
-    /// Several symbols match; `candidates` lists them all.
+    /// Several symbols match; `candidates` lists them, the first of many.
     Ambiguous,
     /// The command line or the request is wrong.
     Usage,

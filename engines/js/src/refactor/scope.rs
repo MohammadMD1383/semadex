@@ -304,7 +304,8 @@ pub fn names(n: P<Node>, symbol: P<Symbol>) -> bool {
 
 /// Whether code can run again while something declared at `d` lives on.
 pub fn runs_again(n: P<Node>, d: P<Node>) -> bool {
-    ast::find_ancestor(n, |n| ast::is_iteration_statement(n, false) || ast::is_function_like(n)).is_some_and(|l| !l.contains(Some(d)))
+    ast::find_ancestor(n, |n| ast::is_iteration_statement(n, false) || ast::is_function_like(n))
+        .is_some_and(|l| !l.contains(Some(d)) || l.kind() == Kind::ForStatement && l.initializer().is_some_and(|i| i.contains(Some(d))))
 }
 
 /// Whether a name still means the same when it is used somewhere else.

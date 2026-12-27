@@ -207,11 +207,31 @@ enum Step<'a> {
     Ask(&'a str),
 }
 
+/// Calls after which the value is the same to someone who looks at it.
+const PASSED: [&str; 14] = [
+    "unwrap",
+    "borrow",
+    "borrow_mut",
+    "as_ref",
+    "as_mut",
+    "as_str",
+    "as_slice",
+    "iter",
+    "clone",
+    "lock",
+    "read",
+    "write",
+    "deref",
+    "get_mut",
+];
+
 /// A variable and the way into it, starting at an offset, and where it ends.
 fn path(text: &str, from: usize) -> Option<(&str, Vec<Step<'_>>, usize)> {
     let word = |i: usize| {
-        let end = text[i..].find(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(text.len(), |n| i + n);
-        (end > i).then(|| (&text[i..end], end))
+        // `$semadex1` is what a call gave.
+        let start = i + usize::from(text[i..].starts_with('$'));
+        let end = text[start..].find(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(text.len(), |n| start + n);
+        (end > start).then(|| (&text[i..end], end))
     };
     let (base, mut end) = word(from)?;
     if base.starts_with(|c: char| c.is_ascii_digit()) {
@@ -226,11 +246,9 @@ fn path(text: &str, from: usize) -> Option<(&str, Vec<Step<'_>>, usize)> {
             if text[stop..].starts_with("()") && matches!(name, "len" | "is_empty" | "is_some" | "is_none" | "is_ok" | "is_err") {
                 steps.push(Step::Ask(name));
                 end = stop + 2;
-            } else if text[stop..].starts_with("()")
-                && matches!(name, "unwrap" | "borrow" | "as_ref" | "as_str" | "iter" | "clone" | "lock")
-            {
+            } else if text[stop..].starts_with("()") && PASSED.contains(&name) {
                 // A lock gives no `Some` or `Ok` here.
-                if name == "unwrap" && !text[..end].ends_with("lock()") {
+                if name == "unwrap" && !["lock()", "read()", "write()"].iter().any(|l| text[..end].ends_with(l)) {
                     steps.push(Step::Field("0"));
                 }
                 end = stop + 2;
@@ -313,7 +331,11 @@ pub fn furthest(code: &str) -> Option<usize> {
 /// `ask` is the debugger's own evaluation. Without `parts` it follows ways into variables by itself.
 pub fn evaluate(code: &str, ask: &dyn Fn(&str) -> Result<Value, String>, parts: Option<&Parts>) -> Result<Value, String> {
     let code = code.trim();
-    let first = ask(code);
+    if code.starts_with('"') && serde_json::from_str::<String>(code).is_ok() {
+        return Ok(json!({"value": code, "type": "&str", "variablesReference": 0}));
+    }
+    // GDB has the program make room for a string, and other threads run on meanwhile.
+    let first = if code.contains('"') { Err(String::new()) } else { ask(code) };
     if first.is_ok() {
         return first;
     }
@@ -344,8 +366,8 @@ pub fn evaluate(code: &str, ask: &dyn Fn(&str) -> Result<Value, String>, parts: 
     // Parts of it are; plain ones are written into it.
     let (mut out, mut i, mut quoted, mut strings) = (String::new(), 0, false, false);
     while let Some(c) = code[i..].chars().next() {
-        let starts =
-            (c.is_alphabetic() || c == '_') && !code[..i].ends_with(|b: char| b.is_alphanumeric() || b == '_' || b == '.' || b == ':');
+        let starts = (c.is_alphabetic() || c == '_' || c == '$')
+            && !code[..i].ends_with(|b: char| b.is_alphanumeric() || b == '_' || b == '.' || b == ':');
         if c == '"' {
             quoted = !quoted;
         }
@@ -366,7 +388,11 @@ pub fn evaluate(code: &str, ask: &dyn Fn(&str) -> Result<Value, String>, parts: 
     if strings && let Some(same) = compare(&out) {
         return Ok(json!({"value": same.to_string(), "type": "bool", "variablesReference": 0}));
     }
-    if out == code { first } else { ask(&out).map_err(|_| first.err().unwrap_or_default()) }
+    match first {
+        Err(why) if !why.is_empty() && out == code => Err(why),
+        Err(why) => ask(&out).map_err(|e| if why.is_empty() { e } else { why }),
+        ok => ok,
+    }
 }
 
 /// `"a" == "b"`.
@@ -407,6 +433,7 @@ mod tests {
 
     fn ask(code: &str) -> Result<Value, String> {
         match code {
+            "$semadex1" => Ok(var("", "", "core::option::Option<u8>", 6)),
             "cart" => Ok(var("", "0x1", "*mut shop::Cart", 9)),
             "2 > 1" => Ok(var("", "true", "bool", 0)),
             c => Err(format!("no {c}")),
@@ -440,6 +467,7 @@ mod tests {
         assert_eq!(e("cart.id.1").unwrap(), "'é'");
         assert_eq!(e("cart.items[0].name == \"pear\"").unwrap(), "true");
         assert_eq!(e("cart.items[0].name != \"pear\"").unwrap(), "false");
+        assert_eq!(e("$semadex1.unwrap()").unwrap(), "7");
         assert_eq!(e("cart.nope").unwrap_err(), "no cart.nope");
         assert_eq!(e("other").unwrap_err(), "no other");
     }

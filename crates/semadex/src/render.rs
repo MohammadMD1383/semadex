@@ -22,6 +22,10 @@ fn items(v: &Value) -> impl Iterator<Item = &Value> {
     v["items"].as_array().into_iter().flatten()
 }
 
+fn several(n: u64, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
 /// How many tests a task ran, where its output tells.
 fn counts(v: &Value) -> String {
     let n = |k: &str| v[k].as_u64().filter(|n| *n > 0).map(|n| format!("{n} {k}"));
@@ -52,6 +56,9 @@ pub fn text(op: &str, v: &Value) -> String {
                 let _ = writeln!(o, "{}", s(v, "path"));
             }
             outline(&v["symbols"], 0, &mut o);
+            if let Some(total) = v["declarations"].as_u64() {
+                let _ = writeln!(o, "not all of the {total} declarations; `{}#NAME` shows what is in one, --limit 0 all", s(v, "path"));
+            }
             for t in v["inherited"].as_array().into_iter().flatten() {
                 let _ = writeln!(o, "{}", s(t, "path"));
                 outline(&t["symbols"], 0, &mut o);
@@ -175,7 +182,7 @@ pub fn text(op: &str, v: &Value) -> String {
             if let Some((p, n)) = items(v).find_map(|p| Some((p, p["fixes"][0]["n"].as_u64()?))) {
                 let _ = writeln!(o, "To take a fix: fixes {} with pick {n} and apply", place(p));
             }
-            let _ = write!(o, "{} errors in {} files", v["errors"], v["files"]);
+            let _ = write!(o, "{} in {}", several(v["errors"].as_u64().unwrap_or(0), "error"), several(v["files"].as_u64().unwrap_or(0), "file"));
             if v["complete"] == Value::Bool(false) {
                 o.push_str("; certain errors only");
                 if v["verify"] == Value::Bool(true) {
@@ -191,7 +198,8 @@ pub fn text(op: &str, v: &Value) -> String {
                 let _ = writeln!(o, "{n} turned off in semadex.toml");
             }
             if let Some(u) = v["unchecked"].as_array() {
-                let _ = writeln!(o, "{} files have no working plugin and were not checked", u.len());
+                let was = if u.len() == 1 { "has no working plugin and was" } else { "have no working plugin and were" };
+                let _ = writeln!(o, "{} {was} not checked", several(u.len() as u64, "file"));
             }
             return o;
         }
@@ -230,9 +238,16 @@ pub fn text(op: &str, v: &Value) -> String {
                 if let Some(new) = v["new_errors"].as_array() {
                     let _ = match new.len() {
                         0 => writeln!(o, "no new errors"),
-                        n => writeln!(o, "{n} new errors:"),
+                        n => writeln!(o, "{}:", several(n as u64, "new error")),
                     };
                     new.iter().for_each(|p| problem(p, &mut o));
+                }
+                if let Some(new) = v["new_warnings"].as_array() {
+                    let _ = writeln!(o, "{}:", several(new.len() as u64, "new warning"));
+                    new.iter().take(5).for_each(|p| problem(p, &mut o));
+                    if new.len() > 5 {
+                        let _ = writeln!(o, "and {} more; `check --changed` shows them", new.len() - 5);
+                    }
                 }
             } else {
                 let _ = writeln!(o, "{}{n} files would change; --apply writes them", s(v, "diff"));
@@ -246,9 +261,18 @@ pub fn text(op: &str, v: &Value) -> String {
             let folders: Vec<&Value> = v["folders"].as_array().into_iter().flatten().collect();
             if let Some(first) = folders.first() {
                 let _ = writeln!(o, "\nIn folders, run as `{}:{}`:", s(first, "dir"), first["tasks"][0].as_str().unwrap_or(""));
+                // Folders with the same tasks share a line.
+                let mut kinds: Vec<(String, Vec<&str>)> = Vec::new();
                 for f in &folders {
                     let names: Vec<&str> = f["tasks"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                    let _ = writeln!(o, "{}  {}", s(f, "dir"), names.join(", "));
+                    let names = names.join(", ");
+                    match kinds.iter_mut().find(|k| k.0 == names) {
+                        Some(k) => k.1.push(s(f, "dir")),
+                        None => kinds.push((names, vec![s(f, "dir")])),
+                    }
+                }
+                for (names, dirs) in kinds {
+                    let _ = writeln!(o, "{}  {names}", dirs.join(" "));
                 }
                 if let Some(more) = v["more_folders"].as_u64().filter(|n| *n > 0) {
                     let _ = writeln!(o, "({more} more folders; --limit 0 shows all)");
@@ -265,6 +289,7 @@ pub fn text(op: &str, v: &Value) -> String {
             }
             let end = match (v["ok"] == Value::Bool(true), v["code"].as_i64()) {
                 (true, _) => "ok".to_owned(),
+                _ if v["stopped"] == Value::Bool(true) => "was stopped, since its time was over,".to_owned(),
                 (_, Some(c)) => format!("failed with exit code {c}"),
                 _ => "was killed".to_owned(),
             };

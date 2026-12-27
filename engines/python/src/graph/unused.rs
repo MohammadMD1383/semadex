@@ -197,7 +197,13 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPathBuf) -> Result<(
         for m in &g.modules {
             offered.extend(m.exported.iter().flat_map(|e| g.by_name.get(e).into_iter().flatten().copied()));
         }
-        let public_members: Vec<usize> = (0..count).filter(|i| g.nodes[*i].parent.is_some_and(|p| offered.contains(&p)) && !imports::last(&g.nodes[*i].name).starts_with('_')).collect();
+        // A public class also offers what it inherits from a private one.
+        let mut giving: FxHashSet<usize> = offered.iter().copied().filter(|i| g.nodes[*i].kind == Kind::Class).collect();
+        let mut next: Vec<usize> = giving.iter().copied().collect();
+        while let Some(class) = next.pop() {
+            next.extend(g.above[class].ours.iter().copied().filter(|up| giving.insert(*up)));
+        }
+        let public_members: Vec<usize> = (0..count).filter(|i| g.nodes[*i].parent.is_some_and(|p| offered.contains(&p) || giving.contains(&p)) && !imports::last(&g.nodes[*i].name).starts_with('_')).collect();
         offered.extend(public_members);
     }
     let named = |i: usize| {

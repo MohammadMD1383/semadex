@@ -3,7 +3,7 @@
 use crate::graph::shown;
 use crate::imports::ProjectFiles;
 use crate::run::{Project, scripts};
-use crate::{git, graph, text};
+use crate::{git, graph, packages, text};
 use ruff_db::system::{SystemPath, SystemPathBuf};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -91,27 +91,84 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPathBuf) -> Result<(
         return Err(if changed.is_some() { "no code changed that tests could run".to_string() } else { "no Python files there, apart from tests".to_string() });
     }
 
-    // Only the tests that can get there.
+    // Only the tests that can get there, each with the settings and environment of its own project.
     let mut notes = Vec::new();
-    let mut own: Vec<String> = Vec::new();
-    if (changed.is_some() || !a.paths.is_empty()) && a.rest.is_empty() && p.uses_pytest() {
-        let lines = files.iter().map(|f| (f.clone(), changed.as_ref().and_then(|c| c.lines.get(f).cloned().flatten()))).collect();
-        let found = graph::tests_for(db, &lines, &root);
-        if found.names.is_empty() {
-            return Ok((true, "No test gets there, as far as the code shows, so none was run.".into(), json!({"files": [], "tests": 0})));
+    let mut groups: BTreeMap<SystemPathBuf, Vec<String>> = BTreeMap::new();
+    let is_part = changed.is_some() || !a.paths.is_empty();
+    if a.rest.is_empty() {
+        let mut all: BTreeMap<SystemPathBuf, usize> = BTreeMap::new();
+        for f in db.project_files().filter(|f| text::disk_path(db, *f).is_some_and(|p| graph::is_test_file(p, ""))) {
+            *all.entry(packages::home(db, f).to_path_buf()).or_default() += 1;
         }
-        if found.count < found.all {
-            notes.push(format!("Ran only the {} of {} tests that can get there.", found.count, found.all));
-            own = found.names;
+        let is_one = all.keys().all(|home| *home == root);
+        if is_part && (!is_one || p.uses_pytest()) {
+            let lines = files.iter().map(|f| (f.clone(), changed.as_ref().and_then(|c| c.lines.get(f).cloned().flatten()))).collect();
+            let found = graph::tests_for(db, &lines, &root);
+            if found.names.is_empty() {
+                return Ok((true, "No test gets there, as far as the code shows, so none was run.".into(), json!({"files": [], "tests": 0})));
+            }
+            if found.count < found.all {
+                notes.push(format!("Ran only the {} of {} tests that can get there.", found.count, found.all));
+            }
+            for name in found.names {
+                let path = root.join(name.split("::").next().unwrap_or(""));
+                let home = all.keys().filter(|h| path.starts_with(h)).max_by_key(|h| h.as_str().len()).unwrap_or(&root);
+                let own = root.join(&name).strip_prefix(home).map_or(name.clone(), |n| n.to_string());
+                groups.entry(home.clone()).or_default().push(own);
+            }
+            if found.count == found.all && is_one {
+                groups.clear();
+            }
+        } else if !is_one {
+            groups.extend(all.into_keys().map(|home| (home, vec![])));
         }
     }
+    if groups.is_empty() {
+        groups.insert(root.clone(), a.rest.iter().map(|s| s.to_string()).collect());
+    }
     let out = Folder::new("coverage")?;
-    let args: Vec<String> = if own.is_empty() { a.rest.iter().map(|s| s.to_string()).collect() } else { own };
-    let mut c = p.test_command(&args)?;
-    watch(&mut c)?;
-    let done = c.env("SEMADEX_COVERAGE", &out.0).env("SEMADEX_ROOT", root.as_std_path()).stdin(Stdio::null()).output().map_err(|e| format!("the tests can't be started: {e}"))?;
-    let printed = String::from_utf8_lossy(&done.stdout).into_owned() + &String::from_utf8_lossy(&done.stderr);
-    let failed = failures(&printed);
+    let (mut failed, mut is_well, mut silent, mut ended) = (Vec::new(), true, Vec::new(), String::new());
+    for (home, args) in &groups {
+        let project = Project::at(home.as_std_path());
+        // Other runners name tests in their own ways.
+        let args = if is_part && !project.uses_pytest() { &vec![] } else { args };
+        let done = project.test_command(args).and_then(|mut c| {
+            watch(&mut c)?;
+            c.env("SEMADEX_COVERAGE", &out.0).env("SEMADEX_ROOT", root.as_std_path()).stdin(Stdio::null()).output().map_err(|e| format!("the tests can't be started: {e}"))
+        });
+        let done = match done {
+            Ok(done) => done,
+            Err(e) if groups.len() == 1 => return Err(e),
+            Err(e) => {
+                silent.push((home, e));
+                continue;
+            }
+        };
+        let printed = String::from_utf8_lossy(&done.stdout).into_owned() + &String::from_utf8_lossy(&done.stderr);
+        let mut found = failures(&printed);
+        if groups.len() > 1 {
+            // No test ran, as when a project has no environment.
+            if !found.is_empty() && found.iter().all(|f| f.contains(": error: collecting ")) {
+                silent.push((home, found[0].rsplit(": ").take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(": ")));
+                continue;
+            }
+            let at = shown(home, cwd);
+            found.iter_mut().filter(|_| at != ".").for_each(|f| *f = format!("{at}/{f}"));
+        }
+        // pytest ends with 1 when tests fail, and with more when it can't run them.
+        if !done.status.success() && found.is_empty() {
+            let is_told = |l: &&str| if groups.len() == 1 { !l.trim().is_empty() } else { l.to_lowercase().contains("error") };
+            let last: Vec<&str> = printed.lines().rev().filter(is_told).take(if groups.len() == 1 { 12 } else { 1 }).map(|l| l.trim_start_matches("E  ").trim()).collect();
+            let last = last.into_iter().rev().collect::<Vec<_>>().join("\n");
+            if done.status.code() != Some(1) {
+                silent.push((home, last));
+                continue;
+            }
+            ended = last;
+        }
+        is_well &= done.status.success();
+        failed.extend(found);
+    }
 
     let mut c = p.python();
     c.arg("-S").arg(scripts()?.join("semadex_coverage.py")).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -122,9 +179,11 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPathBuf) -> Result<(
     let _ = child.stdin.take().expect("it is piped").write_all(ask.to_string().as_bytes());
     let read = child.wait_with_output().map_err(|e| e.to_string())?;
     let report: Vec<Value> = serde_json::from_slice(&read.stdout).map_err(|_| format!("what ran can't be read: {}", String::from_utf8_lossy(&read.stderr).trim()))?;
-    if !report.iter().any(|f| f["loaded"] == true) && !done.status.success() && failed.is_empty() {
-        let last: Vec<&str> = printed.lines().rev().filter(|l| !l.trim().is_empty()).take(12).collect();
-        return Err(format!("the tests didn't run:\n{}", last.into_iter().rev().collect::<Vec<_>>().join("\n")));
+    if let Some((_, why)) = silent.first().filter(|_| silent.len() == groups.len()) {
+        return Err(format!("the tests didn't run:\n{why}"));
+    }
+    if !ended.is_empty() && failed.is_empty() && !report.iter().any(|f| f["loaded"] == true) {
+        return Err(format!("the tests didn't run:\n{ended}"));
     }
 
     let (mut rows, mut data, mut unloaded, mut all, mut ran) = (Vec::new(), Vec::new(), Vec::new(), 0, 0);
@@ -163,8 +222,15 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPathBuf) -> Result<(
     if !failed.is_empty() {
         text.push(format!("{} tests failed, so more might run:", failed.len()));
         text.extend(failed.iter().take(10).map(|f| format!("  {f}")));
-    } else if !done.status.success() {
+    } else if !is_well {
         text.push("The tests ended with an error; `semadex run test` shows it.".into());
+    }
+    if !silent.is_empty() {
+        text.push("Not counted, because the tests of these projects didn't run:".into());
+        text.extend(silent.iter().take(10).map(|(home, why)| format!("  {}: {}", shown(home, cwd), why.chars().take(160).collect::<String>())));
+        if silent.len() > 10 {
+            text.push(format!("  and {} more", silent.len() - 10));
+        }
     }
     if !rows.is_empty() {
         text.push("Lines that no test runs:".into());
@@ -182,7 +248,7 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPathBuf) -> Result<(
             text.push(format!("  and {more} more"));
         }
     }
-    Ok((done.status.success(), text.join("\n"), json!({"statements": all, "run": ran, "files": data, "failed": failed})))
+    Ok((is_well && silent.is_empty(), text.join("\n"), json!({"statements": all, "run": ran, "files": data, "failed": failed})))
 }
 
 fn percent(part: usize, all: usize) -> usize {
