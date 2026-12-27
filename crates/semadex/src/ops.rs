@@ -11,6 +11,7 @@ use crate::generate;
 use crate::flow::{Flow, Knows, Spot};
 use crate::history;
 use crate::memory;
+use crate::missed;
 use crate::libraries::{self, Question};
 use crate::new_test;
 use crate::plugin::{CoreTask, Coverage};
@@ -68,10 +69,12 @@ pub struct Call<'a> {
     types: Cell<bool>,
     /// Files of other projects in which the name stands, and of which no engine could tell more.
     uncovered: RefCell<Vec<PathBuf>>,
+    /// Notes on usages that no engine is sure of.
+    unsure: RefCell<Vec<String>>,
 }
 
 pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
-    let c = Call { ws, params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default() };
+    let c = Call { ws, params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default(), unsure: RefCell::default() };
     // A draft is visible to the whole engine, so nothing else may run while one is shown.
     let drafting = op == "complete" && params["expr"].is_string();
     let _alone = drafting.then(|| ws.drafts.write().unwrap_or_else(|e| e.into_inner()));
@@ -93,6 +96,10 @@ pub fn run(ws: &Workspace, op: &str, params: &Value) -> Result<Value> {
                 notes.push(note);
             }
         }
+    }
+    // Some engines say it themselves, and know more of it.
+    if !notes.iter().any(|n| n.contains("is unknown there")) {
+        notes.append(&mut c.unsure.borrow_mut());
     }
     match &mut answer {
         _ if notes.is_empty() => {}
@@ -824,8 +831,45 @@ impl Call<'_> {
         let mut all = self.ask_views("textDocument/references", "referencesProvider", more)?;
         // What the stubs mention, the engine that wrote them has found in the source.
         all.retain(|l| !self.ws.is_stub_uri(&l["uri"]));
+        all.extend(self.missed(self.lines_of(&all), "counted"));
         let items = self.location_list(&json!(all));
         some(items, || self.nothing(format!("`{}` is not used", self.str("at").unwrap_or("")))).and_then(|i| self.page(i))
+    }
+
+    /// The lines of locations, for `missed`.
+    fn lines_of(&self, locations: &[Value]) -> HashSet<missed::Line> {
+        let line = |l: &Value| Some((self.ws.real(text::path_of(target(l).0.as_str()?)?), line_of(&target(l).1["start"])));
+        locations.iter().filter_map(line).collect()
+    }
+
+    /// The usages of the symbol asked about that the engine left out of `known`, and a note on those that no engine
+    /// is sure of. `done` is what didn't happen to them.
+    fn missed(&self, known: HashSet<missed::Line>, done: &str) -> Vec<Value> {
+        let look = || -> Result<Vec<Value>> {
+            let (s, place, p) = self.at()?;
+            let (path, start) = self.declaration(&s, &p)?.unwrap_or((place.path, p["position"].clone()));
+            let number = |k: &str| start[k].as_u64().unwrap_or(0) as usize;
+            let (path, line, character) = self.ws.unstub(path, number("line"), number("character"));
+            let path = self.ws.real(path);
+            if !path.starts_with(&self.ws.root) {
+                return Ok(Vec::new());
+            }
+            let content = session::read(&path)?;
+            let Some(name) = text::word_at(&content, line, character) else { return Ok(Vec::new()) };
+            let missed = missed::look(self.ws, &path, (line as u64, character as u64), name, &known)?;
+            self.unsure.borrow_mut().extend(missed.note(self.ws, name, done));
+            Ok(missed.used)
+        };
+        // It is a second look: without it the answer is what the engine says.
+        look().unwrap_or_default()
+    }
+
+    /// Says where a symbol is used as well, though the engine left it out.
+    fn note_left_out(&self, used: &[Value], how: &str) {
+        let shown: Vec<String> = used.iter().filter_map(|l| Some(format!("{}:{}", self.ws.shown(&text::path_of(l["uri"].as_str()?)?), line_of(&l["range"]["start"])))).collect();
+        if !shown.is_empty() {
+            self.unsure.borrow_mut().push(format!("{how}: {}", shown.join(", ")));
+        }
     }
 
     fn doc(&self) -> Result<Value> {
@@ -939,7 +983,7 @@ impl Call<'_> {
     /// Asks one operation about one place.
     fn ask(&self, op: &str, at: &Spot) -> Result<Vec<Spot>> {
         let params = json!({"at": format!("{}:{}:{}", at.0.display(), at.1, at.2), "cwd": self.ws.root, "limit": 0});
-        let answer = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default() }.answer(op);
+        let answer = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default(), unsure: RefCell::default() }.answer(op);
         let all = match answer {
             Ok(v) => v["items"].as_array().cloned().unwrap_or_default(),
             Err(e) if e.kind == Kind::NotFound || e.kind == Kind::NoEngine => Vec::new(),
@@ -1146,6 +1190,11 @@ impl Call<'_> {
             }
         }
         sort_locations(&mut items);
+        if step == "incomingCalls" {
+            let calls = |i: &Value| i["calls"].as_array().into_iter().flatten().filter_map(Value::as_u64).map(|l| (self.ws.root.join(i["path"].as_str().unwrap_or("")), l)).collect::<Vec<_>>();
+            let used = self.missed(items.iter().flat_map(calls).collect(), "counted");
+            self.note_left_out(&used, "it is also used here, which the engine did not count");
+        }
         let hint = if step == "incomingCalls" { "; `refs` lists all usages" } else { "" };
         some(items, || self.nothing(format!("no {} of `{}`{hint}", step_name(step), self.str("at").unwrap_or("")))).and_then(|i| self.page(i))
     }
@@ -1887,6 +1936,14 @@ impl Call<'_> {
         };
         let mut edit = Merged::default();
         let own = ask(&s, &p, &to)?;
+        let leaves = |edits: &Value| {
+            let line = |(uri, edits): (Value, &Value)| {
+                let path = uri.as_str().and_then(text::path_of).map(|p| self.ws.real(p));
+                edits.as_array().into_iter().flatten().filter_map(|e| Some((path.clone()?, line_of(&e["range"]["start"])))).collect::<Vec<_>>()
+            };
+            let used = self.missed(text_edits(edits).flat_map(line).collect(), "changed");
+            self.note_left_out(&used, "it is also used here, which the engine did not change");
+        };
         let others: Vec<View> = views.collect();
         let old_name = |path: &Path| -> Result<String> {
             let source = session::read(path)?;
@@ -1899,6 +1956,7 @@ impl Call<'_> {
         };
         let path = p["textDocument"]["uri"].as_str().and_then(text::path_of).unwrap_or_default();
         if others.is_empty() {
+            leaves(&own);
             let old = old_name(&path).unwrap_or_default();
             return self.finish_checked(Plan::from_workspace_edit(&own)?, std::slice::from_ref(&s), &path, &[old]);
         }
@@ -1917,7 +1975,9 @@ impl Call<'_> {
                 None => self.rename_uses(&v, &own, from, &to, &mut edit)?,
             }
         }
-        let plan = Plan::from_workspace_edit(&edit.into_workspace_edit())?;
+        let edit = edit.into_workspace_edit();
+        leaves(&edit);
+        let plan = Plan::from_workspace_edit(&edit)?;
         if engines.iter().any(|e| e.spec.id != engines[0].spec.id) {
             return self.finish(plan);
         }
@@ -2085,7 +2145,7 @@ impl Call<'_> {
                 let format = args.remove(i).split_off(2);
                 let mut params = self.params.clone();
                 params["args"] = json!(args);
-                let mut v = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default() }.run_task()?;
+                let mut v = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default(), unsure: RefCell::default() }.run_task()?;
                 v["format"] = json!(format);
                 return Ok(v);
             }
@@ -2146,7 +2206,7 @@ impl Call<'_> {
 
     fn write_planned(&self, plan: Plan, engines: &[Arc<Session>], near: &Path, v: &mut Value) -> Result<()> {
         let params = json!({"apply": true, "cwd": self.params["cwd"]});
-        let done = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default() }.finish_checked(plan, engines, near, &[])?;
+        let done = Call { ws: self.ws, params: &params, settings: OnceCell::new(), types: Cell::new(false), uncovered: RefCell::default(), unsure: RefCell::default() }.finish_checked(plan, engines, near, &[])?;
         let mut text = v["text"].as_str().unwrap_or("").trim_end().to_owned();
         text += "\n";
         text += &match &done["new_errors"] {

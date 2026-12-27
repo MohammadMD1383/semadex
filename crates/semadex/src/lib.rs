@@ -16,6 +16,7 @@ pub mod install;
 pub mod libraries;
 pub mod lsp;
 pub mod mcp;
+pub mod missed;
 pub mod memory;
 pub mod new_test;
 pub mod ops;
