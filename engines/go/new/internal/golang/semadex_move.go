@@ -482,6 +482,9 @@ func (m *mover) relocate(uri, dest protocol.DocumentURI, destName string, done m
 	}
 
 	for _, d := range f.pgf.File.Decls {
+		if fn, ok := d.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == "main" && f.pkg.Types().Name() == "main" && destName != "main" {
+			return fmt.Errorf("the program begins with `main`, which has to stay in its package")
+		}
 		if fn, ok := d.(*ast.FuncDecl); ok && fn.Body == nil {
 			return fmt.Errorf("the body of `%s` is outside Go, in assembly or behind a directive, and would stay in the old package", fn.Name.Name)
 		}

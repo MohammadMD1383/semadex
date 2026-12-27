@@ -12,7 +12,7 @@ use oxc_span::{GetSpan, SourceType, Span};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A place that uses the name, and what a rename has to write around the new one.
 #[derive(Debug, PartialEq)]
@@ -409,13 +409,21 @@ fn everywhere(e: &Engine, p: &Value, rename: bool) -> Result<Vec<Named>, Value> 
     if declared.is_empty() {
         declared.push(json!({"uri": uri, "range": {"start": p["position"]}}));
     }
+    let mut places: Vec<(PathBuf, usize)> = Vec::new();
+    for d in &declared {
+        let line = d["range"]["start"]["line"].as_u64().unwrap_or(0) as usize + 1;
+        places.extend(d["uri"].as_str().and_then(text::path_of).map(|p| (p, line)));
+    }
+    // Most names are not exports, and to know all the project's imports takes a while.
+    places.retain(|(p, line)| crate::graph::exports(p, *line, &word));
+    if places.is_empty() {
+        return Ok(Vec::new());
+    }
     let g = e.graph();
     let mut wanted = Vec::new();
-    for d in &declared {
-        let Some(file) = d["uri"].as_str().and_then(text::path_of).and_then(|p| g.at(&p)) else { continue };
-        let line = d["range"]["start"]["line"].as_u64().unwrap_or(0) as usize + 1;
-        let export = |x: &&crate::graph::Export| x.line == line && (x.name == word || x.name == "default");
-        wanted.extend(g.files[file].exports.iter().find(export).map(|x| (file, Wanted::Name(x.name.clone()))));
+    for (path, line) in &places {
+        let Some(file) = g.at(path) else { continue };
+        wanted.extend(g.files[file].exports.iter().find(|x| x.is_at(*line, &word)).map(|x| (file, Wanted::Name(x.name.clone()))));
     }
     if wanted.is_empty() {
         return Ok(Vec::new());

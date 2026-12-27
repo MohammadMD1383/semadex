@@ -1688,9 +1688,8 @@ impl<'a> Refactoring<'a> {
         if ret_changed
             && sig.ret.as_deref().map(normalize) == self.old.ret.as_deref().map(normalize)
         {
-            let new_ret = ast::MethodDecl::cast(self.decl.clone())
-                .and_then(|m| m.return_type())
-                .map(|t| t.syntax().text().to_string());
+            // semadex: the declaration may still have the old one.
+            let new_ret = self.new.ret.clone();
             if let (Some(ret), Some(new_ret)) =
                 (method.as_ref().and_then(|m| m.return_type()), new_ret)
             {

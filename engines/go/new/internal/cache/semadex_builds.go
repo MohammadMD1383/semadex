@@ -5,6 +5,7 @@ package cache
 import (
 	"bytes"
 	"context"
+	"errors"
 	"go/build/constraint"
 	iofs "io/fs"
 	"maps"
@@ -13,11 +14,15 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"golang.org/x/mod/modfile"
+	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/file"
 	"golang.org/x/tools/gopls/internal/protocol"
+	"golang.org/x/tools/gopls/internal/util/pathutil"
+	"golang.org/x/tools/internal/robustio"
 )
 
 // A SemadexBuild is the project for another system or with other build tags.
@@ -204,7 +209,64 @@ func (d *viewDefinition) SemadexModFiles() []protocol.DocumentURI {
 
 var importsC = regexp.MustCompile(`(?m)^(?:import[ \t]+|[ \t]+)"C"`)
 
-// SemadexIn loads the project in another build for the time of the call.
+// withoutWork leaves a go.work file aside that names a folder without a module, as after a clone
+// without the submodules: the go command loads nothing with it.
+func (def *viewDefinition) withoutWork(ctx context.Context, fs file.Source) bool {
+	mods, err := goWorkModules(ctx, def.gowork, fs)
+	if err != nil {
+		return false
+	}
+	for uri := range mods {
+		fh, err := fs.ReadFile(ctx, uri)
+		if err != nil {
+			return false
+		}
+		if _, err := fh.Content(); errors.Is(err, os.ErrNotExist) {
+			if def.envOverlay == nil {
+				def.envOverlay = make(map[string]string)
+			}
+			def.envOverlay["GOWORK"] = "off"
+			return true
+		}
+	}
+	return false
+}
+
+// kept holds the builds that one request loaded, as it asks for each several times.
+type kept struct {
+	mu     sync.Mutex
+	builds []*keptBuild
+}
+
+type keptBuild struct {
+	def      *viewDefinition
+	snapshot *Snapshot
+	release  func()
+}
+
+type keptKey struct{}
+
+// mostKept limits the memory that builds take while a request runs.
+const mostKept = 32
+
+// SemadexKeep returns a context with which SemadexIn loads each build once, until the function
+// returned is called. No file may change in the meantime.
+func SemadexKeep(ctx context.Context) (context.Context, func()) {
+	if ctx.Value(keptKey{}) != nil {
+		return ctx, func() {}
+	}
+	k := new(kept)
+	return context.WithValue(ctx, keptKey{}, k), func() {
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		for _, b := range k.builds {
+			b.release()
+		}
+		k.builds = nil
+	}
+}
+
+// SemadexIn loads the project in another build for the time of the call; see SemadexKeep.
 func (s *Session) SemadexIn(ctx context.Context, b *SemadexBuild, do func(*Snapshot) error) error {
 	s.viewMu.Lock()
 	for _, v := range s.views {
@@ -218,12 +280,48 @@ func (s *Session) SemadexIn(ctx context.Context, b *SemadexBuild, do func(*Snaps
 			return do(snapshot)
 		}
 	}
+	s.viewMu.Unlock()
+	k, _ := ctx.Value(keptKey{}).(*kept)
+	if k != nil {
+		k.mu.Lock()
+		i := slices.IndexFunc(k.builds, func(other *keptBuild) bool { return viewDefinitionsEqual(other.def, b.def) })
+		var snapshot *Snapshot
+		if i >= 0 {
+			snapshot = k.builds[i].snapshot
+		}
+		k.mu.Unlock()
+		if snapshot != nil {
+			return do(snapshot)
+		}
+	}
+	s.viewMu.Lock()
 	v, snapshot, release := s.createView(ctx, b.def)
 	s.viewMu.Unlock()
-	defer v.shutdown()
-	defer release()
+	done := func() {
+		release()
+		v.shutdown()
+	}
 	snapshot.AwaitInitialized(ctx)
+	if k != nil && ctx.Err() == nil {
+		k.mu.Lock()
+		if len(k.builds) < mostKept {
+			k.builds = append(k.builds, &keptBuild{b.def, snapshot, done})
+			done = func() {}
+		}
+		k.mu.Unlock()
+	}
+	defer done()
 	return do(snapshot)
+}
+
+// SemadexForget drops the text of the files in a folder from memory. They are read again when needed.
+func (s *Session) SemadexForget(dir string) {
+	fs := s.cache.memoizedFS
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	maps.DeleteFunc(fs.filesByID, func(_ robustio.FileID, files []*diskFile) bool {
+		return pathutil.InDir(dir, files[0].uri.Path())
+	})
 }
 
 // SemadexOtherModules returns the modules in the folder of a view that belong to none of the views,
@@ -456,7 +554,7 @@ func (d *viewDefinition) semadexNamed(path string, content []byte) bool {
 	names := semadexTags(content, false)
 	names = append(names, strings.Split(strings.TrimSuffix(filepath.Base(path), ".go"), "_")[1:]...)
 	tags, _ := flagTags(d.envOverlay["GOFLAGS"])
-	own := len(tags) > 0 || d.envOverlay["GOOS"] == ""
+	own := len(tags) > 0 || d.envOverlay["GOOS"] == "" || d.envOverlay["GOEXPERIMENT"] != ""
 	return own || slices.ContainsFunc(names, func(n string) bool {
 		return n == d.GOOS() && n != d.folder.Env.GOOS || n == d.GOARCH() && n != d.folder.Env.GOARCH || n == "unix"
 	})
@@ -486,8 +584,34 @@ func (d *viewDefinition) semadexFlags() string {
 // semadexMatches is port.matches with the build tags of the view.
 func (d *viewDefinition) semadexMatches(path string, content []byte) bool {
 	tags, _ := flagTags(d.semadexFlags())
+	for _, name := range strings.Split(d.envOverlay["GOEXPERIMENT"], ",") {
+		tags = append(tags, experiment+name)
+	}
 	p := port{d.GOOS(), d.GOARCH()}
 	return p.matchesC(path, content, tags, d.compilesC() || d.assumesC())
+}
+
+// listFlags returns what `go list` needs in this build besides the user's flags. Programs for iOS
+// are position independent by default, and without cgo the go command doesn't list their imports then.
+func (d *viewDefinition) listFlags() []string {
+	flags := slices.Clone(d.folder.Options.BuildFlags)
+	if d.envOverlay["GOOS"] == "ios" {
+		flags = append(flags, "-buildmode=exe")
+	}
+	return flags
+}
+
+// experiment begins the tags of what GOEXPERIMENT turns on.
+const experiment = "goexperiment."
+
+// hasExperiment reports whether the Go release has the experiment that a tag stands for.
+func (d *viewDefinition) hasExperiment(tag string) bool {
+	name, ok := strings.CutPrefix(tag, experiment)
+	if !ok {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(d.folder.Env.GOROOT, "src", "internal", "goexperiment", "exp_"+name+"_on.go"))
+	return err == nil
 }
 
 // compilesC reports whether cgo and a C compiler prepare the packages that use C.
@@ -518,7 +642,7 @@ func (d *viewDefinition) semadexEnv(path string, content []byte) map[string]stri
 	given, rest := flagTags(d.folder.Env.GOFLAGS)
 	var own []string // tags that the project made up
 	for _, tag := range semadexTags(content, true) {
-		if !semadexKnownTag(tag) && !slices.Contains(given, tag) {
+		if (!semadexKnownTag(tag) || d.hasExperiment(tag)) && !slices.Contains(given, tag) {
 			own = append(own, tag)
 		}
 	}
@@ -542,6 +666,18 @@ func (d *viewDefinition) semadexEnv(path string, content []byte) map[string]stri
 		if assume {
 			env["CGO_ENABLED"] = "1"
 		}
+		var experiments []string
+		if value := os.Getenv("GOEXPERIMENT"); value != "" {
+			experiments = strings.Split(value, ",")
+		}
+		tags = slices.DeleteFunc(slices.Clone(tags), func(tag string) bool {
+			name, ok := strings.CutPrefix(tag, experiment)
+			if ok {
+				experiments = append(experiments, name)
+				env["GOEXPERIMENT"] = strings.Join(experiments, ",")
+			}
+			return ok
+		})
 		if len(tags) > 0 {
 			env["GOFLAGS"] = strings.Join(append(slices.Clone(rest), "-tags="+strings.Join(slices.Concat(given, tags), ",")), " ")
 		}
@@ -551,7 +687,9 @@ func (d *viewDefinition) semadexEnv(path string, content []byte) map[string]stri
 	// A system with a usual processor is the likelier one to be supported by a project.
 	ports := slices.Clone(preferredPorts)
 	rank := func(p port) int {
-		if p.GOARCH == home.GOARCH {
+		if p.GOOS == "android" && p.GOARCH != "arm64" || p.GOOS == "ios" && p.GOARCH != "amd64" {
+			return 3 // the go command doesn't list the imports of a program for it without cgo
+		} else if p.GOARCH == home.GOARCH {
 			return 0
 		} else if p.GOARCH == "amd64" || p.GOARCH == "arm64" {
 			return 1
@@ -612,7 +750,7 @@ func SemadexTogether(ctx context.Context, s *Snapshot, a, b protocol.DocumentURI
 		}
 		contents[i] = buildConstraintFile(s.FileKind(fh), contents[i])
 		for _, tag := range semadexTags(contents[i], true) {
-			if !semadexKnownTag(tag) && !slices.Contains(own, tag) {
+			if (!semadexKnownTag(tag) || strings.HasPrefix(tag, experiment)) && !slices.Contains(own, tag) {
 				own = append(own, tag)
 			}
 		}
@@ -840,4 +978,12 @@ func (s *Snapshot) SemadexIncomplete(ctx context.Context) bool {
 		}
 	}
 	return gaps > 2*filled
+}
+
+// semadexGone reports whether the package is not there. When it is asked for by its path, as after
+// its last file was deleted, go/packages gives it the file that imports it, where the error is.
+func semadexGone(pkg *packages.Package) bool {
+	return pkg.Name == "" && len(pkg.GoFiles) == 1 && slices.ContainsFunc(pkg.Errors, func(e packages.Error) bool {
+		return strings.Contains(e.Msg, pkg.PkgPath)
+	})
 }

@@ -965,6 +965,7 @@ impl Call<'_> {
         let content = session::read(&place.path)?;
         let line = text::line(&content, place.line).unwrap_or("");
         let at = (place.path.clone(), place.line + 1, text::from_utf16(line, place.character));
+        let _look = session::OneLook::begin();
         // Each way gets its share.
         let one = self.flag("from") != self.flag("to");
         let mut flow = Flow::new(self, if one { self.limit() } else { self.limit().div_ceil(2) });

@@ -55,6 +55,12 @@ pub struct Export {
     pub public: bool,
 }
 
+impl Export {
+    pub fn is_at(&self, line: usize, name: &str) -> bool {
+        self.line == line && (self.name == name || self.name == "default")
+    }
+}
+
 /// `export { from as name } from "module"`. Without a name: `export * from "module"`.
 #[derive(Debug, PartialEq)]
 pub struct Passed {

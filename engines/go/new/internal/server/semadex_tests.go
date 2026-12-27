@@ -243,22 +243,24 @@ func testsIn(path string, line int) (*testRun, error) {
 	return t, nil
 }
 
-// merged puts runs together that go test can do at once, so that packages run side by side.
-func merged(runs []*testRun) []*testRun {
-	module := func(dir string) string {
-		for d := dir; ; d = filepath.Dir(d) {
-			if _, err := os.Stat(filepath.Join(d, "go.mod")); err == nil {
-				return d
-			}
-			if d == filepath.Dir(d) {
-				return dir
-			}
+// moduleOf returns the folder of the module that a folder is in.
+func moduleOf(dir string) string {
+	for d := dir; ; d = filepath.Dir(d) {
+		if exists(filepath.Join(d, "go.mod")) {
+			return d
+		}
+		if d == filepath.Dir(d) {
+			return dir
 		}
 	}
+}
+
+// merged puts runs together that go test can do at once, so that packages run side by side.
+func merged(runs []*testRun) []*testRun {
 	var out []*testRun
 	for _, r := range runs {
 		if len(r.where) == 1 && r.where[0] != "work" {
-			if root := module(r.dir); root != r.dir {
+			if root := moduleOf(r.dir); root != r.dir {
 				rel, err := filepath.Rel(root, r.dir)
 				if err == nil {
 					where := "./" + filepath.ToSlash(rel)

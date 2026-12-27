@@ -291,6 +291,13 @@ func (c *changeSet) surround(f *changeFile, start, end token.Pos, with string) (
 		if s := jumps(list, true, false); s != nil {
 			return nil, fmt.Errorf("the return at %s would then leave only the new function", c.at(f, s.Pos()))
 		}
+		first, ok := f.pgf.Cursor().FindNode(list[0])
+		end, ok2 := f.pgf.Cursor().FindNode(list[len(list)-1])
+		if ok && ok2 {
+			if err := semadexBound(f.pgf, f.pkg.TypesInfo(), first, end); err != nil {
+				return nil, err
+			}
+		}
 		head, foot = with+"() {\n", "\n}()"
 	}
 	last := list[len(list)-1].End()
@@ -360,6 +367,12 @@ func (c *changeSet) unwrap(f *changeFile, cur inspector.Cursor) ([]protocol.Docu
 	}
 	if j := jumps(body.List, false, true); loop && j != nil {
 		return nil, fmt.Errorf("`%s` at %s belongs to this loop", f.source(j.Pos(), j.End()), c.at(f, j.Pos()))
+	}
+	if next, ok := cur.NextSibling(); ok && next.ParentEdgeKind() == cur.ParentEdgeKind() && len(body.List) > 0 {
+		last := body.List[len(body.List)-1]
+		if b, ok := last.(*ast.BranchStmt); terminates(last) || ok && b.Tok != token.FALLTHROUGH {
+			return nil, fmt.Errorf("what follows would never run, after `%s`", f.source(last.Pos(), last.End()))
+		}
 	}
 	start, end := body.Lbrace+1, body.Rbrace
 	for start < end && strings.ContainsAny(f.source(start, start+1), " \t\r\n") {

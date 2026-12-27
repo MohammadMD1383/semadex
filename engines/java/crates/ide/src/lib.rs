@@ -34,6 +34,7 @@ mod inlay_hints;
 mod introduce_parameter_object_tests;
 #[cfg(test)]
 mod invert_boolean_tests;
+mod large_refactorings;
 mod library;
 mod lost_visibility;
 mod module_names;
@@ -45,6 +46,7 @@ mod named_refactorings;
 #[cfg(test)]
 mod named_refactorings_tests;
 mod navigation;
+mod out_of_sight;
 mod references;
 mod rename;
 mod shape;
@@ -54,6 +56,9 @@ mod spring_config;
 mod structure;
 #[cfg(test)]
 mod tests;
+mod to_kotlin;
+mod trial;
+mod type_migration;
 mod uses;
 mod views;
 
@@ -727,6 +732,14 @@ impl Analysis {
         })
     }
 
+    /// semadex: a Java file as Kotlin, or why that can't be done.
+    pub fn to_kotlin(&self, file_id: FileId) -> Cancellable<Result<String, String>> {
+        self.with_db(|db| match Self::file(db, file_id) {
+            Some(file) => to_kotlin::convert(db, file),
+            None => Err("there is no such file".to_owned()),
+        })
+    }
+
     /// semadex: what a source file uses of the workspace.
     pub fn file_uses(&self, file_id: FileId) -> Cancellable<FileUses> {
         self.with_db(|db| {
@@ -1315,6 +1328,19 @@ impl Analysis {
     /// semadex: the uses that `move_files` would break because they can't see each other any more.
     pub fn lost_visibility(&self, moves: &[(FileId, String)]) -> Cancellable<Vec<LostVisibility>> {
         self.with_db(|db| lost_visibility::lost_visibility(db, moves))
+    }
+
+    /// semadex: the uses that break because tests and modules that can't see each other come between.
+    pub fn out_of_sight(
+        &self,
+        moves: &[(FileId, std::path::PathBuf)],
+    ) -> Cancellable<Vec<LostVisibility>> {
+        self.with_db(|db| out_of_sight::out_of_sight(db, moves))
+    }
+
+    /// semadex: the package that a file has at a path.
+    pub fn package_at(&self, path: &std::path::Path) -> Cancellable<Option<String>> {
+        self.with_db(|db| out_of_sight::package_at(db, path))
     }
 
     /// 和 `move_files` 相同，但先检查全限定引用、包私有类型和默认包等无法安全改写的用法。

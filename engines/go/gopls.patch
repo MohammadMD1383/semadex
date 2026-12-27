@@ -134,7 +134,7 @@ index 4803576..e8669a8 100644
  // New Creates a new cache for gopls operation results, using the given file
  // set, shared store, and session options.
 diff --git a/internal/cache/check.go b/internal/cache/check.go
-index 0aec859..8d0735f 100644
+index 0aec859..4f78c9c 100644
 --- a/internal/cache/check.go
 +++ b/internal/cache/check.go
 @@ -1475,6 +1475,7 @@ type typeCheckInputs struct {
@@ -174,10 +174,31 @@ index 0aec859..8d0735f 100644
  	typesinternal.SetUsesCgo(cfg)
  	return cfg
  }
+@@ -1844,6 +1853,9 @@ func depsErrors(ctx context.Context, snapshot *Snapshot, mp *metadata.Package) (
+ 		if snapshot.IsWorkspacePackage(PackageID(directImporter)) {
+ 			continue
+ 		}
++		if len(snapshot.view.SemadexChosenTags()) > 0 && strings.Contains(depsError.Err, "is a program, not an importable package") {
++			continue // the tag of the project that keeps its tools in go.mod means the same in the library
++		}
+ 		relevantErrors = append(relevantErrors, depsError)
+ 	}
+ 
 diff --git a/internal/cache/errors.go b/internal/cache/errors.go
-index d7c1ca9..470392c 100644
+index d7c1ca9..d5401f8 100644
 --- a/internal/cache/errors.go
 +++ b/internal/cache/errors.go
+@@ -130,8 +130,8 @@ var unsupportedFeatureRe = regexp.MustCompile(`.*require.* go(\d+\.\d+) or later
+ 
+ func goGetQuickFixes(haveModule bool, uri protocol.DocumentURI, pkg string) []SuggestedFix {
+ 	// Go get only supports module mode for now.
+-	if !haveModule {
+-		return nil
++	if first, _, _ := strings.Cut(pkg, "/"); !haveModule || !strings.Contains(first, ".") {
++		return nil // semadex: such a path is of the standard library or misspelled
+ 	}
+ 	title := fmt.Sprintf("go get package %v", pkg)
+ 	cmd := command.NewGoGetPackageCommand(title, command.GoGetPackageArgs{
 @@ -322,7 +322,7 @@ func toSourceDiagnostic(srcAnalyzer *settings.Analyzer, gobDiag *gobDiagnostic)
  			// Ensure that the analyzer specifies a category for all its no-edit fixes.
  			// This is asserted by analysistest.RunWithSuggestedFixes, but there
@@ -316,7 +337,7 @@ index 380ebf6..e3b9885 100644
  func (s *importsState) stopTimer() {
  	s.refreshTimer.stop()
 diff --git a/internal/cache/load.go b/internal/cache/load.go
-index 351ffcd..c3ac354 100644
+index 351ffcd..f90f1b5 100644
 --- a/internal/cache/load.go
 +++ b/internal/cache/load.go
 @@ -107,6 +107,9 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
@@ -329,7 +350,26 @@ index 351ffcd..c3ac354 100644
  			}
  
  		default:
-@@ -365,8 +368,8 @@ func (s *Snapshot) config(ctx context.Context, allowNetwork AllowNetwork) *packa
+@@ -232,6 +235,9 @@ func (s *Snapshot) load(ctx context.Context, allowNetwork AllowNetwork, scopes .
+ 		if len(pkg.GoFiles) == 0 && len(pkg.CompiledGoFiles) == 0 {
+ 			continue
+ 		}
++		if semadexGone(pkg) {
++			continue
++		}
+ 		// Special case for the builtin package, as it has no dependencies.
+ 		if pkg.PkgPath == "builtin" {
+ 			if len(pkg.GoFiles) != 1 {
+@@ -354,7 +360,7 @@ func (s *Snapshot) config(ctx context.Context, allowNetwork AllowNetwork) *packa
+ 		Context:    ctx,
+ 		Dir:        s.view.root.Path(),
+ 		Env:        s.view.Env(),
+-		BuildFlags: slices.Clone(s.view.folder.Options.BuildFlags),
++		BuildFlags: s.view.listFlags(), // semadex
+ 		Mode: packages.NeedName |
+ 			packages.NeedFiles |
+ 			packages.NeedCompiledGoFiles |
+@@ -365,8 +371,8 @@ func (s *Snapshot) config(ctx context.Context, allowNetwork AllowNetwork) *packa
  			packages.NeedEmbedFiles |
  			packages.LoadMode(packagesinternal.DepsErrors) |
  			packages.NeedForTest,
@@ -340,7 +380,16 @@ index 351ffcd..c3ac354 100644
  		Logf: func(format string, args ...any) {
  			if s.view.folder.Options.VerboseOutput {
  				event.Log(ctx, fmt.Sprintf(format, args...))
-@@ -592,6 +595,10 @@ func computeLoadDiagnostics(ctx context.Context, snapshot *Snapshot, mp *metadat
+@@ -539,7 +545,7 @@ func buildMetadata(updates map[PackageID]*metadata.Package, loadDir string, stan
+ 		// empty package p.
+ 		// TODO(adonovan): clarify this. Perhaps go/packages should
+ 		// report which nodes were synthesized.
+-		if importPath != "unsafe" && len(imported.CompiledGoFiles) == 0 {
++		if importPath != "unsafe" && len(imported.CompiledGoFiles) == 0 || semadexGone(imported) {
+ 			depsByImpPath[importPath] = "" // missing
+ 			continue
+ 		}
+@@ -592,6 +598,10 @@ func computeLoadDiagnostics(ctx context.Context, snapshot *Snapshot, mp *metadat
  		// Filter out parse errors from go list. We'll get them when we
  		// actually parse, and buggy overlay support may generate spurious
  		// errors. (See TestNewModule_Issue38207.)
@@ -549,7 +598,7 @@ index 2394bd2..499cbd3 100644
  }
  
 diff --git a/internal/cache/view.go b/internal/cache/view.go
-index a696b08..e65b149 100644
+index a696b08..f7470c1 100644
 --- a/internal/cache/view.go
 +++ b/internal/cache/view.go
 @@ -67,6 +67,7 @@ type GoEnv struct {
@@ -592,6 +641,15 @@ index a696b08..e65b149 100644
  				}
  			}
  		}
+@@ -946,7 +939,7 @@ func defineView(ctx context.Context, fs file.Source, folder *Folder, forFile fil
+ 
+ 	// Prefer a go.work file if it is available and contains the module relevant
+ 	// to forURI.
+-	if def.adjustedGO111MODULE() != "off" && folder.Env.ExplicitGOWORK != "off" && def.gowork != "" {
++	if def.adjustedGO111MODULE() != "off" && folder.Env.ExplicitGOWORK != "off" && def.gowork != "" && !def.withoutWork(ctx, fs) {
+ 		def.typ = GoWorkView
+ 		if goworkFromEnv {
+ 			// The go.work file could be anywhere, which can lead to confusing error
 @@ -1033,6 +1026,7 @@ func FetchGoEnv(ctx context.Context, folder protocol.DocumentURI, opts *settings
  		"GOPRIVATE":   &env.GOPRIVATE,
  		"GOMODCACHE":  &env.GOMODCACHE,
@@ -614,7 +672,7 @@ index 4fe5565..9eed73e 100644
  type memKey struct {
  	kind string
 diff --git a/internal/golang/addtest.go b/internal/golang/addtest.go
-index 3da6eae..87b31f5 100644
+index 3da6eae..d731f22 100644
 --- a/internal/golang/addtest.go
 +++ b/internal/golang/addtest.go
 @@ -118,7 +118,7 @@ func {{.TestFuncName}}(t *{{.TestingPackageName}}.T) {
@@ -701,6 +759,15 @@ index 3da6eae..87b31f5 100644
  
  	// populateArgs fills fn.Args from sig's parameters, applying the conventions
  	// used by the test-generation template:
+@@ -527,7 +546,7 @@ func AddTestForFunc(ctx context.Context, snapshot *cache.Snapshot, loc protocol.
+ 				f.Value, _ = typesinternal.ZeroString(typ, qual)
+ 			default:
+ 				f.Type = types.TypeString(typ, qual)
+-				f.Name = name
++				f.Name = semadexField(name)
+ 			}
+ 			fn.Args = append(fn.Args, f)
+ 		}
 @@ -549,6 +568,14 @@ func AddTestForFunc(ctx context.Context, snapshot *cache.Snapshot, loc protocol.
  			Name: name,
  			Type: types.TypeString(typ, qual),
@@ -731,8 +798,39 @@ index adb17c8..d493a01 100644
  	// TODO(adonovan): opt: before parsing, trim the bodies of functions
  	// that don't contain the reference, using either a scanner-based
  	// implementation such as https://go.dev/play/p/KUrObH1YkX8
+diff --git a/internal/golang/change_signature.go b/internal/golang/change_signature.go
+index 6fb8afc..d1845ba 100644
+--- a/internal/golang/change_signature.go
++++ b/internal/golang/change_signature.go
+@@ -110,7 +110,7 @@ import (
+ // removeParam computes a refactoring to remove the parameter indicated by the
+ // given range.
+ func removeParam(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, rng protocol.Range) ([]protocol.DocumentChange, error) {
+-	pkg, pgf, err := NarrowestPackageForFile(ctx, snapshot, fh.URI())
++	_, pgf, err := NarrowestPackageForFile(ctx, snapshot, fh.URI())
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -126,7 +126,7 @@ func removeParam(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle,
+ 			newParams = append(newParams, i)
+ 		}
+ 	}
+-	return ChangeSignature(ctx, snapshot, pkg, pgf, rng, newParams)
++	return SemadexReorder(ctx, snapshot, pgf, rng, newParams)
+ }
+ 
+ // ChangeSignature computes a refactoring to update the signature according to
+@@ -375,7 +375,7 @@ func rewriteSignature(fset *token.FileSet, declIdx int, src0 []byte, newDecl *as
+ 
+ 	// Format the modified signature and apply a textual replacement. This
+ 	// minimizes comment disruption.
+-	formattedType := FormatNode(fset, newDecl.Type)
++	formattedType := FormatNode(fset, &ast.FuncType{Func: newDecl.Type.Func, Params: newDecl.Type.Params, Results: newDecl.Type.Results})
+ 	expr, err := parser.ParseExprFrom(fset, "", []byte(formattedType), 0)
+ 	if err != nil {
+ 		return nil, bug.Errorf("parsing modified signature: %v", err)
 diff --git a/internal/golang/codeaction.go b/internal/golang/codeaction.go
-index 29217d2..2c555d1 100644
+index 29217d2..32567ca 100644
 --- a/internal/golang/codeaction.go
 +++ b/internal/golang/codeaction.go
 @@ -323,6 +323,8 @@ func quickFix(ctx context.Context, req *codeActionsRequest) error {
@@ -762,6 +860,15 @@ index 29217d2..2c555d1 100644
  				msg := fmt.Sprintf("Declare missing method %s.%s", si.Receiver.Obj().Name(), si.MethodName)
  				req.addApplyFixAction(msg, fixMissingCalledFunction, req.loc)
  			}
+@@ -386,7 +388,7 @@ func quickFix(ctx context.Context, req *codeActionsRequest) error {
+ 			strings.HasPrefix(msg, "undefined: "):
+ 			cur, _ := req.pgf.Cursor().FindByPos(start, end)
+ 			title := undeclaredFixTitle(cur, msg)
+-			if title != "" {
++			if title != "" && !semadexTorn(req.pgf, start) && semadexCreates(req.pkg, req.pgf, cur) {
+ 				req.addApplyFixAction(title, fixCreateUndeclared, req.loc)
+ 			}
+ 		}
 @@ -511,7 +513,7 @@ func goDoc(ctx context.Context, req *codeActionsRequest) error {
  // refactorExtractFunction produces "Extract function" code actions.
  // See [extractFunction] for command implementation.
@@ -780,11 +887,84 @@ index 29217d2..2c555d1 100644
  		req.addApplyFixAction("Extract method", fixExtractMethod, req.loc)
  	}
  	return nil
+@@ -892,8 +894,8 @@ func selectionContainsStruct(cursor inspector.Cursor, start, end token.Pos, remo
+ 	if !ok {
+ 		return false
+ 	}
+-	if _, ok := cur.Node().(*ast.StructType); ok {
+-		return true
++	if t, ok := cur.Node().(*ast.StructType); ok {
++		return !removeTags || selectionContainsStructField(t, t.Pos(), t.End(), true) // semadex: with a tag
+ 	}
+ 
+ 	// Handles case where selection is within struct.
 diff --git a/internal/golang/extract.go b/internal/golang/extract.go
-index d359a1d..a677592 100644
+index d359a1d..4432d07 100644
 --- a/internal/golang/extract.go
 +++ b/internal/golang/extract.go
-@@ -950,6 +950,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+@@ -170,6 +170,11 @@ Outer:
+ 		}
+ 		insertPos = beforePos
+ 		indentation = "\n" + indent
++		if !constant {
++			if err := staysTheSame(pgf, info, funcDecl, insertPos, curExprs); err != nil { // semadex
++				return nil, nil, err
++			}
++		}
+ 
+ 		// Currently, we always extract a constant expression
+ 		// to a const declaration (and logic in CodeAction
+@@ -596,6 +601,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 			safetoken.StartPosition(fset, start), err)
+ 	}
+ 	curEnclosing, curStart, curEnd, curFuncDecl := p.curEnclosing, p.curStart, p.curEnd, p.curFuncDecl
++	if err := semadexBound(pgf, info, curStart, curEnd); err != nil {
++		return nil, nil, err
++	}
+ 
+ 	// Narrow (start, end) to the located nodes.
+ 	start, end = curStart.Node().Pos(), curEnd.Node().End()
+@@ -749,6 +757,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 	// variable in the extracted function. Determine the outcome(s) for each variable
+ 	// based on whether it is free, altered within the selected block, and used outside
+ 	// of the selected block.
++	sel := newSelected(pgf, info, curFuncDecl, curStart, start, end) // semadex
++	keeps := make(map[ast.Expr]bool)                                 // semadex: types of what is given back also when the new function returns early
++	early := make(map[ast.Expr]bool)
+ 	for _, v := range variables {
+ 		if _, ok := seenVars[v.obj]; ok {
+ 			continue
+@@ -772,7 +783,19 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 			continue
+ 		}
+ 		isUsed, firstUseAfter := objUsed(info, end, vscope.End(), v.obj)
+-		if v.assigned && isUsed && !varOverridden(info, firstUseAfter, v.obj, v.free, outer) {
++		overridden := varOverridden(info, firstUseAfter, v.obj, v.free, outer)
++		if o, ok := v.obj.(*types.Var); ok && v.free { // semadex
++			changed, seen, always := sel.seen(o)
++			if changed && seen {
++				isUsed, overridden = true, false
++			}
++			if err := sel.check(o, isUsed); err != nil {
++				return nil, nil, err
++			}
++			v.assigned = v.assigned || changed
++			keeps[typ], early[typ] = always, true
++		}
++		if v.assigned && isUsed && !overridden {
+ 			returnTypes = append(returnTypes, &ast.Field{Type: typ})
+ 			returns = append(returns, identifier)
+ 			if !v.free {
+@@ -938,7 +961,7 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 			// signature of the extracted function as described above. Adjust all of
+ 			// the return statements in the extracted function to reflect this change in
+ 			// signature.
+-			if err := adjustReturnStatements(returnTypes, seenVars, extractedBlock, qual, isErrHandlingReturnsCase); err != nil {
++			if err := adjustReturnStatements(returnTypes, seenVars, keeps, extractedBlock, qual, isErrHandlingReturnsCase); err != nil {
+ 				return nil, nil, err
+ 			}
+ 		}
+@@ -950,6 +973,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
  		if err != nil {
  			return nil, nil, err
  		}
@@ -794,6 +974,85 @@ index d359a1d..a677592 100644
  	}
  
  	// If the extracted block contains free branch statements, we add another
+@@ -1025,6 +1051,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 			for obj, typ := range seenVars {
+ 				if typ == returnType.Type {
+ 					val, isValid = typesinternal.ZeroExpr(obj.Type(), qual)
++					if early[typ] {
++						val, isValid = ast.NewIdent(obj.Name()), true // semadex: a loop goes on with it
++					}
+ 					break
+ 				}
+ 			}
+@@ -1059,7 +1088,7 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 	hasReturnValues := len(returns)+len(retVars) > 0
+ 	if hasReturnValues && !hasNonNestedReturn {
+ 		extractedBlock.List = append(extractedBlock.List, &ast.ReturnStmt{
+-			Results: append(returns, getZeroVals(retVars)...),
++			Results: slices.Concat(returns, getZeroVals(retVars)),
+ 		})
+ 	}
+ 
+@@ -1081,7 +1110,7 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 		funName, _ = freshName(info, file, start, "newFunction", 0)
+ 	}
+ 	extractedFunCall := generateFuncCall(hasNonNestedReturn, hasReturnValues, params,
+-		append(returns, getNames(retVars)...), funName, sym, receiverName)
++		slices.Concat(returns, getNames(retVars)), funName, sym, receiverName)
+ 
+ 	// Create variable declarations for any identifiers that need to be initialized prior to
+ 	// calling the extracted function. We do not manually initialize variables if every return
+@@ -1127,7 +1156,7 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 		Name: ast.NewIdent(funName),
+ 		Type: &ast.FuncType{
+ 			Params:  &ast.FieldList{List: paramTypes},
+-			Results: &ast.FieldList{List: append(returnTypes, getDecls(retVars)...)},
++			Results: &ast.FieldList{List: slices.Concat(returnTypes, getDecls(retVars))},
+ 		},
+ 		// Body handled separately -- see above.
+ 	}
+@@ -1191,7 +1220,21 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 	}
+ 
+ 	// Add the switch statement for free branch statements after the new function call.
+-	if len(freeBranches) > 0 {
++	if slices.ContainsFunc(freeBranches, func(b *ast.BranchStmt) bool { return b.Tok == token.BREAK && b.Label == nil }) {
++		// semadex: break would only leave the switch
++		for i, br := range freeBranches {
++			text, err := pgf.PosText(br.Pos(), br.End())
++			if err != nil {
++				return nil, nil, err
++			}
++			if i == 0 {
++				fullReplacement.WriteString(newLineIndent)
++			} else {
++				fullReplacement.WriteString(" else ")
++			}
++			fmt.Fprintf(&fullReplacement, "if %s == %d {%s\t%s%s}", ctrlVar, i+1, newLineIndent, text, newLineIndent)
++		}
++	} else if len(freeBranches) > 0 {
+ 		fmt.Fprintf(&fullReplacement, "%[1]sswitch %[2]s {%[1]s", newLineIndent, ctrlVar)
+ 		for i, br := range freeBranches {
+ 			// Preserve spacing at the beginning of the line containing the branch statement.
+@@ -1738,7 +1781,7 @@ func varNameForType(t types.Type) (string, bool) {
+ 
+ // adjustReturnStatements adds "zero values" of the given types to each return
+ // statement in the given AST node.
+-func adjustReturnStatements(returnTypes []*ast.Field, seenVars map[types.Object]ast.Expr, extractedBlock *ast.BlockStmt, qual types.Qualifier, isErrHandlingReturnsCase bool) error {
++func adjustReturnStatements(returnTypes []*ast.Field, seenVars map[types.Object]ast.Expr, keeps map[ast.Expr]bool, extractedBlock *ast.BlockStmt, qual types.Qualifier, isErrHandlingReturnsCase bool) error {
+ 	var zeroVals []ast.Expr
+ 	// Create "zero values" for each type.
+ 	for _, returnType := range returnTypes {
+@@ -1747,6 +1790,9 @@ func adjustReturnStatements(returnTypes []*ast.Field, seenVars map[types.Object]
+ 		for obj, typ := range seenVars {
+ 			if typ == returnType.Type {
+ 				val, isValid = typesinternal.ZeroExpr(obj.Type(), qual)
++				if keeps[typ] {
++					val, isValid = ast.NewIdent(obj.Name()), true // semadex
++				}
+ 				break
+ 			}
+ 		}
 diff --git a/internal/golang/implementation.go b/internal/golang/implementation.go
 index c6487cd..88267f6 100644
 --- a/internal/golang/implementation.go
@@ -811,19 +1070,79 @@ index c6487cd..88267f6 100644
  	pkg, pgf, err := NarrowestPackageForFile(ctx, snapshot, fh.URI())
  	if err != nil {
 diff --git a/internal/golang/inline.go b/internal/golang/inline.go
-index cb344e5..418407d 100644
+index cb344e5..b6a6032 100644
 --- a/internal/golang/inline.go
 +++ b/internal/golang/inline.go
-@@ -264,7 +264,7 @@ func inlineVariableOne(pkg *cache.Package, pgf *parsego.File, start, end token.P
+@@ -100,16 +100,27 @@ func inlineCall(ctx context.Context, snapshot *cache.Snapshot, callerPkg *cache.
+ 	// why a particular inlining strategy was chosen.
+ 	logf := logger(ctx, "inliner", snapshot.Options().VerboseOutput)
+ 
++	if err := evaluatedLater(callerPGF, callerPkg.TypesInfo(), curCall); err != nil { // semadex
++		return nil, nil, err
++	}
+ 	callee, err := inline.AnalyzeCallee(logf, calleePkg.FileSet(), calleePkg.Types(), calleePkg.TypesInfo(), calleeDecl, calleePGF.Src)
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
+ 
+ 	// Inline the call.
++	callerFile, callerTypes, callerInfo := callerPGF.File, callerPkg.Types(), callerPkg.TypesInfo()
++	full, err := spellTypeArguments(logf, callerPkg, callerPGF.URI, callerPGF.Src, callerFile, callerInfo, []inspector.Cursor{curCall})
++	if err != nil {
++		return nil, nil, err
++	}
++	if full != nil {
++		callerFile, callerTypes, callerInfo, curCall = full.file, full.tpkg, full.info, full.calls[0]
++	}
+ 	caller := &inline.Caller{
+ 		Fset:      callerPkg.FileSet(),
+-		Types:     callerPkg.Types(),
+-		Info:      callerPkg.TypesInfo(),
++		Types:     callerTypes,
++		Info:      callerInfo,
+ 		Call:      curCall,
+ 		CountUses: nil, // (use inefficient default implementation)
+ 	}
+@@ -123,6 +134,25 @@ func inlineCall(ctx context.Context, snapshot *cache.Snapshot, callerPkg *cache.
+ 		return nil, nil, err
+ 	}
+ 
++	for i, e := range res.Edits {
++		res.Edits[i].NewText = withoutTypeParameters(e.NewText)
++	}
++	grouped(callerInfo, curCall, res.Edits) // semadex
++	if full != nil {
++		at := func(pos token.Pos) token.Pos {
++			return callerPGF.File.FileStart + token.Pos(full.before(int(pos-callerFile.FileStart)))
++		}
++		for i, e := range res.Edits {
++			res.Edits[i].Pos, res.Edits[i].End = at(e.Pos), at(e.End)
++		}
++	}
++
++	if calleeDecl.Type.TypeParams != nil {
++		if res.Edits, err = plainer(logf, callerPkg, callerPGF, res.Edits); err != nil {
++			return nil, nil, err
++		}
++	}
++
+ 	return callerPkg.FileSet(), &analysis.SuggestedFix{
+ 		Message:   fmt.Sprintf("inline call of %v", callee),
+ 		TextEdits: res.Edits,
+@@ -263,8 +293,11 @@ func inlineVariableOne(pkg *cache.Package, pgf *parsego.File, start, end token.P
+ 
  	// Add parens to 'new' as needed by the 'use' context.
  	rhs = astutil.MaybeParenthesize(curUse.Parent().Node(), use, rhs)
++	if regroups(pkg.TypesInfo(), curUse, rhs) { // semadex
++		rhs = &ast.ParenExpr{X: rhs}
++	}
  
 -	return pkg.FileSet(), &analysis.SuggestedFix{
 +	fix := &analysis.SuggestedFix{
  		Message: fmt.Sprintf("Replace variable %q by its initializer expression", use.Name),
  		TextEdits: []analysis.TextEdit{
  			{
-@@ -273,5 +273,9 @@ func inlineVariableOne(pkg *cache.Package, pgf *parsego.File, start, end token.P
+@@ -273,5 +306,9 @@ func inlineVariableOne(pkg *cache.Package, pgf *parsego.File, start, end token.P
  				NewText: []byte(FormatNode(pkg.FileSet(), rhs)),
  			},
  		},
@@ -834,6 +1153,129 @@ index cb344e5..418407d 100644
 +	}
 +	return pkg.FileSet(), fix, nil
  }
+diff --git a/internal/golang/inline_all.go b/internal/golang/inline_all.go
+index 35594ca..df30dec 100644
+--- a/internal/golang/inline_all.go
++++ b/internal/golang/inline_all.go
+@@ -9,7 +9,7 @@ import (
+ 	"fmt"
+ 	"go/ast"
+ 	"go/parser"
+-	"go/types"
++	"slices"
+ 
+ 	"golang.org/x/tools/go/ast/edge"
+ 	"golang.org/x/tools/go/ast/inspector"
+@@ -233,18 +233,41 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
+ 			content = callInfo.pgf.Src
+ 		)
+ 
+-		// Check for overlapping calls (such as Foo(Foo())). We can't handle these
+-		// because inlining may change the source order of the inner call with
+-		// respect to the inlined outer call, and so the heuristic we use to find
+-		// the next call (counting from top-to-bottom) does not work.
++		// Check for overlapping calls (such as Foo(Foo())). Inlining may change the
++		// source order of the inner call with respect to the inlined outer call, and
++		// so the heuristic we use to find the next call (counting from top-to-bottom)
++		// does not work.
++		overlapping := false
++		slices.SortFunc(calls, func(a, b inspector.Cursor) int { return int(a.Index() - b.Index()) })
+ 		for i := range calls {
+ 			if i > 0 {
+ 				prev, call := calls[i-1].Node().(*ast.CallExpr), calls[i].Node()
+ 				if prev.End() > call.Pos() {
+-					return nil, fmt.Errorf("%s: can't inline overlapping call %s", uri, types.ExprString(prev))
++					overlapping = true
+ 				}
+ 			}
+ 		}
++		if overlapping { // each call that goes leaves one less, so begin with one that has none in it
++			if post != nil {
++				return nil, fmt.Errorf("%s: can't rewrite a call in another call of the same function", uri)
++			}
++			slices.Reverse(calls)
++		}
++
++		if post == nil {
++			for _, call := range calls { // semadex
++				if err := evaluatedLater(callInfo.pgf, tinfo, call); err != nil {
++					return nil, err
++				}
++			}
++		}
++		full, err := spellTypeArguments(func(string, ...any) {}, callInfo.pkg, uri, content, file, tinfo, calls)
++		if err != nil {
++			return nil, err
++		}
++		if full != nil {
++			content, file, tpkg, tinfo, calls = full.content, full.file, full.tpkg, full.info, full.calls
++		}
+ 
+ 		currentCall := 0
+ 		for currentCall < len(calls) {
+@@ -259,6 +282,7 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
+ 			if err != nil {
+ 				return nil, fmt.Errorf("inlining failed: %v", err)
+ 			}
++			grouped(tinfo, calls[currentCall], res.Edits) // semadex
+ 
+ 			// applyEdits transforms content by applying the specified edits
+ 			// (whose positions are defined by fset), reformatting the file, and
+@@ -270,7 +294,7 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
+ 					dedits[i] = diff.Edit{
+ 						Start: int(edit.Pos - file.FileStart),
+ 						End:   int(edit.End - file.FileStart),
+-						New:   string(edit.NewText),
++						New:   string(withoutTypeParameters(edit.NewText)),
+ 					}
+ 				}
+ 				got, err := diff.ApplyBytes(content, dedits)
+@@ -335,11 +359,18 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
+ 			var calls2 []inspector.Cursor
+ 			for curCall := range inspector.New([]*ast.File{file}).Root().Preorder((*ast.CallExpr)(nil)) {
+ 				fn := typeutil.StaticCallee(tinfo, curCall.Node().(*ast.CallExpr))
+-				if fn != nil && fn.Pkg().Path() == string(pkg.Metadata().PkgPath) && fn.Name() == origDecl.Name.Name {
++				if fn != nil && fn.Pkg() != nil && fn.Pkg().Path() == string(pkg.Metadata().PkgPath) && fn.Name() == origDecl.Name.Name && semadexReceiver(fn) == receiverName(origDecl) {
+ 					calls2 = append(calls2, curCall)
+ 				}
+ 			}
+ 
++			if overlapping {
++				if len(calls2) >= len(calls) {
++					return nil, fmt.Errorf("a call of `%s` in %s is still there after it was inlined", origDecl.Name.Name, uri.Base())
++				}
++				slices.Reverse(calls2)
++			}
++
+ 			// If the number of calls has increased, this process will never cease.
+ 			// If the number of calls has decreased, assume that inlining removed a
+ 			// call.
+@@ -363,6 +394,9 @@ func inlineAllCalls(ctx context.Context, snapshot *cache.Snapshot, pkg *cache.Pa
+ 			}
+ 		}
+ 
++		if origDecl.Type.TypeParams != nil {
++			content = withoutConversions(func(string, ...any) {}, callInfo.pkg, uri, callInfo.pgf.Src, content)
++		}
+ 		result[callInfo.pgf.URI] = content
+ 	}
+ 	return result, nil
+diff --git a/internal/golang/move_decl.go b/internal/golang/move_decl.go
+index 9f08eca..5541524 100644
+--- a/internal/golang/move_decl.go
++++ b/internal/golang/move_decl.go
+@@ -937,6 +937,11 @@ func canMove(snapshot *cache.Snapshot, srcPkg *cache.Package, dest moveDest, des
+ 	// We don't need to check for import cycles or package-level symbols conflicts
+ 	// if the move is in the same package.
+ 	if isCrossPkg {
++		for obj := range moving { // semadex
++			if fn, ok := obj.(*types.Func); ok && fn.Name() == "main" && srcName == "main" && fn.Signature().Recv() == nil {
++				return fmt.Errorf("the program begins with `main`, which has to stay in its package")
++			}
++		}
+ 		if referencesMoving {
+ 			// Check for internal import rule violations.
+ 			if !metadata.IsValidImport(srcPkgPath, dest.pkgPath, true) {
 diff --git a/internal/golang/references.go b/internal/golang/references.go
 index bc0a2e4..8f30550 100644
 --- a/internal/golang/references.go
@@ -851,10 +1293,38 @@ index bc0a2e4..8f30550 100644
  	defer done()
  
 diff --git a/internal/golang/rename.go b/internal/golang/rename.go
-index 84e95b5..ea9a349 100644
+index 84e95b5..287bc4b 100644
 --- a/internal/golang/rename.go
 +++ b/internal/golang/rename.go
-@@ -817,6 +817,11 @@ func renameReceivers(pkg *cache.Package, method *types.Func, newName string, edi
+@@ -130,7 +130,7 @@ func PrepareRename(ctx context.Context, snapshot *cache.Snapshot, f file.Handle,
+ 	// knowledge of VSCode-specific behavior. Can we avoid that?
+ 	pkg, pgf, err := NarrowestPackageForFile(ctx, snapshot, f.URI())
+ 	if err != nil {
+-		return nil, nil, err
++		return nil, err, err
+ 	}
+ 	start, end, err := pgf.RangePos(rng)
+ 	if err != nil {
+@@ -575,7 +575,7 @@ func renameOrdinary(ctx context.Context, snapshot *cache.Snapshot, uri protocol.
+ 		return nil, err
+ 	}
+ 	if len(mps) == 0 {
+-		return nil, fmt.Errorf("no package metadata for file %s", uri)
++		return nil, noPackage(ctx, snapshot, uri)
+ 	}
+ 	widest := mps[len(mps)-1] // widest variant may include _test.go files
+ 	pkgs, err := snapshot.TypeCheck(ctx, widest.ID)
+@@ -619,6 +619,9 @@ func renameOrdinary(ctx context.Context, snapshot *cache.Snapshot, uri protocol.
+ 		if field, ok := targets[i].obj.(*types.Var); ok && field.IsField() {
+ 			targets[i].obj = field.Origin()
+ 		}
++		if fn, ok := targets[i].obj.(*types.Func); ok { // semadex: so is a method
++			targets[i].obj = fn.Origin()
++		}
+ 	}
+ 
+ 	// Pick a representative object arbitrarily.
+@@ -817,6 +820,11 @@ func renameReceivers(pkg *cache.Package, method *types.Func, newName string, edi
  // selectors used only in an ITV, but life is short. Also sin must be
  // punished.)
  func typeCheckReverseDependencies(ctx context.Context, snapshot *cache.Snapshot, declURI protocol.DocumentURI, transitive bool) ([]*cache.Package, error) {
@@ -866,7 +1336,7 @@ index 84e95b5..ea9a349 100644
  	variants, err := snapshot.MetadataForFile(ctx, declURI, false)
  	if err != nil {
  		return nil, err
-@@ -1209,7 +1214,7 @@ func renameImports(ctx context.Context, snapshot *cache.Snapshot, mp *metadata.P
+@@ -1209,7 +1217,7 @@ func renameImports(ctx context.Context, snapshot *cache.Snapshot, mp *metadata.P
  				//
  				// We do not prevent moves from an internal directory to a
  				// non-internal directory.
@@ -890,6 +1360,64 @@ index 1f2094b..11f78bc 100644
  			if len(pkg.ParseErrors()) > 0 || len(pkg.TypeErrors()) > 0 {
  				var filename string
  				if len(pkg.ParseErrors()) > 0 {
+diff --git a/internal/golang/resolve_target.go b/internal/golang/resolve_target.go
+index aa9ba36..0ef93c6 100644
+--- a/internal/golang/resolve_target.go
++++ b/internal/golang/resolve_target.go
+@@ -259,7 +259,7 @@ func packagesAt(ctx context.Context, snapshot *cache.Snapshot, uri protocol.Docu
+ 			return nil, err
+ 		}
+ 		if len(mps) == 0 {
+-			return nil, fmt.Errorf("no package metadata for file %s", uri)
++			return nil, noPackage(ctx, snapshot, uri)
+ 		}
+ 		return mps, nil
+ 	}
+diff --git a/internal/golang/snapshot.go b/internal/golang/snapshot.go
+index e4e9dc7..eeec06a 100644
+--- a/internal/golang/snapshot.go
++++ b/internal/golang/snapshot.go
+@@ -6,7 +6,6 @@ package golang
+ 
+ import (
+ 	"context"
+-	"fmt"
+ 	"go/token"
+ 	"go/types"
+ 
+@@ -90,7 +89,7 @@ func selectPackageForFile(ctx context.Context, snapshot *cache.Snapshot, uri pro
+ 		return nil, nil, err
+ 	}
+ 	if len(mps) == 0 {
+-		return nil, nil, fmt.Errorf("no package metadata for file %s", uri)
++		return nil, nil, noPackage(ctx, snapshot, uri)
+ 	}
+ 	mp := selector(mps)
+ 	pkgs, err := snapshot.TypeCheck(ctx, mp.ID)
+diff --git a/internal/golang/stub.go b/internal/golang/stub.go
+index 54bea64..9307782 100644
+--- a/internal/golang/stub.go
++++ b/internal/golang/stub.go
+@@ -25,6 +25,7 @@ import (
+ 	"golang.org/x/tools/gopls/internal/util/tokeninternal"
+ 	"golang.org/x/tools/internal/diff"
+ 	"golang.org/x/tools/internal/packagepath"
++	"golang.org/x/tools/internal/versions"
+ )
+ 
+ // stubMissingInterfaceMethodsFixer returns a suggested fix to declare the missing
+@@ -181,6 +182,11 @@ func insertDeclsAfter(ctx context.Context, snapshot *cache.Snapshot, mp *metadat
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
++	if m := declMeta.Module; m != nil && m.GoVersion != "" && versions.Before("go"+m.GoVersion, "go1.18") { // semadex
++		text := anyName.ReplaceAll(buf.Bytes()[insertOffset:], []byte("interface{}"))
++		buf.Truncate(insertOffset)
++		buf.Write(text)
++	}
+ 	buf.Write(input[insertOffset:])
+ 
+ 	// Re-parse the file.
 diff --git a/internal/golang/stubmethods/stubcalledfunc.go b/internal/golang/stubmethods/stubcalledfunc.go
 index c996b83..bc7c481 100644
 --- a/internal/golang/stubmethods/stubcalledfunc.go
@@ -919,26 +1447,121 @@ index b4bc7e2..0c0f39c 100644
  				symbols = append(symbols, fs)
  			}
 diff --git a/internal/golang/undeclared.go b/internal/golang/undeclared.go
-index ac98876..0161397 100644
+index ac98876..039f550 100644
 --- a/internal/golang/undeclared.go
 +++ b/internal/golang/undeclared.go
-@@ -140,12 +140,16 @@ func createUndeclared(pkg *cache.Package, pgf *parsego.File, start, end token.Po
- 		return nil, nil, err
- 	}
- 	typ := typesutil.FromContext(info, curId)
-+	unknown := typ == nil
- 	if tuple, ok := typ.(*types.Tuple); ok {
- 		typ = tuple.At(0).Type()
- 	} else if typ == nil {
- 		// Default to 0.
- 		typ = types.Typ[types.Int]
- 	}
-+	if (types.IsInterface(typ) || unknown) && strings.HasPrefix(strings.ToLower(ident.Name), "err") {
-+		typ = types.Universe.Lookup("error").Type() // as in `if err != nil`
-+	}
- 	qual := typesinternal.FileQualifier(file, pkg.Types())
- 	decl := fmt.Sprintf("var %s %s\n%s", ident.Name, types.TypeString(typ, qual), indent)
+@@ -22,7 +22,6 @@ import (
+ 	"golang.org/x/tools/gopls/internal/util/typesutil"
+ 	"golang.org/x/tools/internal/astutil"
+ 	"golang.org/x/tools/internal/cursorutil"
+-	"golang.org/x/tools/internal/moreiters"
+ 	"golang.org/x/tools/internal/typesinternal"
+ )
  
+@@ -76,8 +75,7 @@ func createUndeclared(pkg *cache.Package, pgf *parsego.File, start, end token.Po
+ 		pos  = start // don't use end
+ 	)
+ 	curId, _ := pgf.Cursor().FindByPos(pos, pos)
+-	ident, ok := curId.Node().(*ast.Ident)
+-	if !ok {
++	if _, ok := curId.Node().(*ast.Ident); !ok {
+ 		return nil, nil, fmt.Errorf("no identifier found")
+ 	}
+ 
+@@ -86,92 +84,7 @@ func createUndeclared(pkg *cache.Package, pgf *parsego.File, start, end token.Po
+ 	if curId.ParentEdgeKind() == edge.CallExpr_Fun {
+ 		return newFunctionDeclaration(curId, file, pkg.Types(), info, fset)
+ 	}
+-	// We should insert the new declaration before the
+-	// first occurrence of the undefined ident.
+-	var curFirstRef inspector.Cursor // *ast.Ident
+-
+-	// Search from the innermost enclosing function (FuncDecl or FuncLit)
+-	// to the first use, since := syntax cannot be used outside a function
+-	// and uses in sibling closures are not in scope.
+-	//
+-	// Adds the missing colon under the following conditions:
+-	// 1) parent node must be an *ast.AssignStmt with Tok set to token.ASSIGN.
+-	// 2) ident must not be self assignment.
+-	//
+-	// For example, we should not add a colon when
+-	// a = a + 1
+-	// ^   ^ cursor here
+-	curFunc, ok := moreiters.First(curId.Enclosing((*ast.FuncDecl)(nil), (*ast.FuncLit)(nil)))
+-	if !ok {
+-		return nil, nil, fmt.Errorf("no enclosing function found: %v", curId)
+-	}
+-	for curRef := range curFunc.Preorder((*ast.Ident)(nil)) {
+-		n := curRef.Node().(*ast.Ident)
+-		if n.Name == ident.Name && info.ObjectOf(n) == nil {
+-			if curRef.ParentEdgeKind() == edge.AssignStmt_Lhs {
+-				assign := curRef.Parent().Node().(*ast.AssignStmt)
+-				if assign.Tok == token.ASSIGN && !referencesIdent(info, assign, ident) {
+-					// replace = with :=
+-					return fset, &analysis.SuggestedFix{
+-						TextEdits: []analysis.TextEdit{{
+-							Pos:     assign.TokPos,
+-							End:     assign.TokPos,
+-							NewText: []byte(":"),
+-						}},
+-					}, nil
+-				}
+-			}
+-			curFirstRef = curRef
+-			break
+-		}
+-	}
+-
+-	// firstRef should never be nil; at least one ident at cursor
+-	// position should be found. But be defensive.
+-	if !curFirstRef.Valid() {
+-		return nil, nil, fmt.Errorf("no identifier found")
+-	}
+-	insertPos, err := stmtToInsertVarBefore(curFirstRef, nil)
+-	if err != nil {
+-		return nil, nil, fmt.Errorf("could not locate insertion point: %v", err)
+-	}
+-	indent, err := pgf.Indentation(insertPos)
+-	if err != nil {
+-		return nil, nil, err
+-	}
+-	typ := typesutil.FromContext(info, curId)
+-	if tuple, ok := typ.(*types.Tuple); ok {
+-		typ = tuple.At(0).Type()
+-	} else if typ == nil {
+-		// Default to 0.
+-		typ = types.Typ[types.Int]
+-	}
+-	qual := typesinternal.FileQualifier(file, pkg.Types())
+-	decl := fmt.Sprintf("var %s %s\n%s", ident.Name, types.TypeString(typ, qual), indent)
+-
+-	return fset, &analysis.SuggestedFix{
+-		TextEdits: []analysis.TextEdit{
+-			{
+-				Pos:     insertPos,
+-				End:     insertPos,
+-				NewText: []byte(decl),
+-			},
+-		},
+-	}, nil
+-}
+-
+-// referencesIdent checks whether the given undefined ident appears in the right-hand side
+-// of an assign statement
+-func referencesIdent(info *types.Info, assign *ast.AssignStmt, ident *ast.Ident) bool {
+-	for _, rhs := range assign.Rhs {
+-		for n := range ast.Preorder(rhs) {
+-			if id, ok := n.(*ast.Ident); ok &&
+-				id.Name == ident.Name && info.Uses[id] == nil {
+-				return true
+-			}
+-		}
+-	}
+-	return false
++	return semadexDeclare(pkg, pgf, curId)
+ }
+ 
+ // newFunctionDeclaration returns a suggested declaration for the ident identified by curId
 diff --git a/internal/golang/workspace_symbol.go b/internal/golang/workspace_symbol.go
 index 53216fd..e95edb5 100644
 --- a/internal/golang/workspace_symbol.go
@@ -1111,7 +1734,7 @@ index d9e195f..83bb43a 100644
  			if err != nil {
  				return nil, err
 diff --git a/internal/server/command.go b/internal/server/command.go
-index fe318ab..5cfa1b8 100644
+index fe318ab..91b5eb8 100644
 --- a/internal/server/command.go
 +++ b/internal/server/command.go
 @@ -995,7 +995,7 @@ func computeEditChange(ctx context.Context, snapshot *cache.Snapshot, uri protoc
@@ -1134,6 +1757,24 @@ index fe318ab..5cfa1b8 100644
  	response, err := cli.ApplyEdit(ctx, &protocol.ApplyWorkspaceEditParams{
  		Edit: *protocol.NewWorkspaceEdit(changes...),
  	})
+@@ -1705,7 +1709,7 @@ func (c *commandHandler) ChangeSignature(ctx context.Context, args command.Chang
+ 	err := c.run(ctx, commandConfig{
+ 		forURI: args.Location.URI,
+ 	}, func(ctx context.Context, deps commandDeps) error {
+-		pkg, pgf, err := golang.NarrowestPackageForFile(ctx, deps.snapshot, args.Location.URI)
++		_, pgf, err := golang.NarrowestPackageForFile(ctx, deps.snapshot, args.Location.URI)
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -1719,7 +1723,7 @@ func (c *commandHandler) ChangeSignature(ctx context.Context, args command.Chang
+ 			perm = append(perm, newParam.OldIndex)
+ 		}
+ 
+-		docedits, err := golang.ChangeSignature(ctx, deps.snapshot, pkg, pgf, args.Location.Range, perm)
++		docedits, err := golang.SemadexReorder(ctx, deps.snapshot, pgf, args.Location.Range, perm)
+ 		if err != nil {
+ 			return err
+ 		}
 diff --git a/internal/server/definition.go b/internal/server/definition.go
 index bc02325..66eafe3 100644
 --- a/internal/server/definition.go
@@ -1301,12 +1942,23 @@ index 05eeb6e..146d1ef 100644
  		return mod.References(ctx, snapshot, fh, params)
  	case file.Asm:
 diff --git a/internal/server/rename.go b/internal/server/rename.go
-index e12e915..fc8ab51 100644
+index e12e915..3c5d06b 100644
 --- a/internal/server/rename.go
 +++ b/internal/server/rename.go
-@@ -26,14 +26,40 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
+@@ -8,6 +8,7 @@ import (
+ 	"context"
+ 	"fmt"
+ 
++	"golang.org/x/tools/gopls/internal/cache"
+ 	"golang.org/x/tools/gopls/internal/file"
+ 	"golang.org/x/tools/gopls/internal/golang"
+ 	"golang.org/x/tools/gopls/internal/label"
+@@ -25,15 +26,54 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
+ 		return nil, err
  	}
  	defer release()
++	ctx, forget := cache.SemadexKeep(ctx)
++	defer forget()
  
 +	if edit, ok, err := s.renameTemplate(ctx, snapshot, params); ok || err != nil {
 +		return edit, err
@@ -1339,13 +1991,24 @@ index e12e915..fc8ab51 100644
 +		return nil, err
 +	}
 +	changes = mergeChanges(changes, outside)
++	examples, err := golang.SemadexRenameExamples(ctx, snapshot, params.NewName, changes)
++	if err != nil {
++		return nil, err
++	}
++	changes = mergeChanges(changes, examples)
 +	if changes, err = s.renameInTemplates(ctx, snapshot, params, changes); err != nil {
 +		return nil, err
++	}
++	// What has a method because of an interface, or a field in another type like this one, is not always found.
++	if golang.SemadexIsMember(ctx, snapshot, fh, params.Range) {
++		if err := golang.SemadexVerify(ctx, snapshot, changes); err != nil {
++			return nil, refusal(s, err)
++		}
 +	}
  	return protocol.NewWorkspaceEdit(changes...), nil
  }
  
-@@ -53,10 +79,25 @@ func (s *server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
+@@ -53,10 +93,25 @@ func (s *server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
  	}
  	defer release()
  
@@ -1549,6 +2212,19 @@ index c8257e3..f781a97 100644
  		if t != nil && !containsInvalid(t) {
  			return types.Default(t)
  		} else {
+diff --git a/internal/work/diagnostics.go b/internal/work/diagnostics.go
+index 06ca48e..859179b 100644
+--- a/internal/work/diagnostics.go
++++ b/internal/work/diagnostics.go
+@@ -73,7 +73,7 @@ func diagnoseOne(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle)
+ 				Range:    rng,
+ 				Severity: protocol.SeverityError,
+ 				Source:   cache.WorkFileError,
+-				Message:  fmt.Sprintf("directory %v does not contain a module", use.Path),
++				Message:  fmt.Sprintf("directory %v does not contain a module, so nothing builds with this file; the modules are read without it", use.Path),
+ 			})
+ 		}
+ 	}
 diff --git a/main.go b/main.go
 index 4343652..ed023cc 100644
 --- a/main.go

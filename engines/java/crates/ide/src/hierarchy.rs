@@ -41,6 +41,7 @@ pub(crate) fn prepare_call_hierarchy(
 /// 在类上打开调用层级：类里只写了一个构造器时就是它；一个都没写（默认构造器、record 的规范构造器、
 /// Lombok 生成的构造器）时是类本身，调用方是创建它的实例的地方（见 [`creates_instance`]）。
 /// 写了多个构造器时不知道指哪个。
+/// semadex: with several it's the class, for all of them.
 fn class_call_target(db: &dyn Db, class: ClassId) -> Option<Definition> {
     let data = class_data(db, class)?;
     if !data.is_source || !matches!(data.kind, ClassKind::Class | ClassKind::Record) {
@@ -54,7 +55,7 @@ fn class_call_target(db: &dyn Db, class: ClassId) -> Option<Definition> {
     match explicit.as_slice() {
         [] => Some(Definition::Class(class)),
         [idx] => Some(Definition::Method(MethodId { class, idx: *idx })),
-        _ => None,
+        _ => Some(Definition::Class(class)),
     }
 }
 
@@ -106,7 +107,22 @@ pub(crate) fn incoming_calls(db: &dyn Db, from: hir::Platform, key: &DefKey) -> 
     // 类本身作为调用层级的起点时（没有写构造器），只算创建实例的地方，不算类型引用
     let instances_only = matches!(def, Definition::Class(_));
     let mut edges = Vec::new();
-    for reference in find_references(db, &def) {
+    let mut references = find_references(db, &def);
+    // semadex: `this(…)` and `super(…)` don't name the class.
+    if let Definition::Class(class) = def {
+        for (idx, _) in class_data(db, class)
+            .iter()
+            .flat_map(|it| it.constructors())
+        {
+            let constructor = Definition::Method(MethodId { class, idx });
+            for found in find_references(db, &constructor) {
+                if !references.contains(&found) {
+                    references.push(found);
+                }
+            }
+        }
+    }
+    for reference in references {
         let Some(file) = base_db::source_file(db, reference.file_id) else {
             continue;
         };
@@ -121,7 +137,11 @@ pub(crate) fn incoming_calls(db: &dyn Db, from: hir::Platform, key: &DefKey) -> 
                 None => continue,
             },
         };
-        if instances_only && !creates_instance(&node) {
+        let is_call = node
+            .ancestors()
+            .take(2)
+            .any(|it| it.kind() == SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL);
+        if instances_only && !is_call && !creates_instance(&node) {
             continue;
         }
         // 调用者：包含调用点的方法；字段初始化式和初始化块里的调用记在类上

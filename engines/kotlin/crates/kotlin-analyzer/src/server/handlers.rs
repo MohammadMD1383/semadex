@@ -522,6 +522,16 @@ pub(super) fn will_rename_files(
     if !snapshot.loaded {
         return Response::new_ok(id, serde_json::Value::Null);
     }
+    // semadex: an agent can still change its mind.
+    if snapshot.resolves_symbol_ranges {
+        match refusal(snapshot, moves) {
+            Ok(None) => {}
+            Ok(Some(why)) => {
+                return Response::new_err(id, ErrorCode::RequestFailed as i32, why);
+            }
+            Err(_cancelled) => return CancelledAnswer::ContentModified.to(id),
+        }
+    }
     let edit = snapshot
         .analysis
         .will_rename_files(moves)
@@ -534,6 +544,31 @@ pub(super) fn will_rename_files(
         Ok(edit) => Response::new_ok(id, edit),
         Err(_cancelled) => CancelledAnswer::ContentModified.to(id),
     }
+}
+
+/// semadex: the places that a move takes out of each other's sight, in the words of the engine
+/// for Java.
+fn refusal(snapshot: &Snapshot, moves: &[ide::FileMove]) -> Cancellable<Option<String>> {
+    const SHOWN: usize = 20;
+    let lost = snapshot.analysis.out_of_sight(moves)?;
+    if lost.is_empty() {
+        return Ok(None);
+    }
+    let mut text = "these could not be seen after the move, as main code doesn't see tests, and a module only those it depends on:".to_owned();
+    for one in lost.iter().take(SHOWN) {
+        let path = snapshot.paths.get(one.file.index()).cloned();
+        let content = snapshot.analysis.file_text(one.file)?;
+        let before = content
+            .as_deref()
+            .and_then(|it| it.get(..one.offset as usize));
+        let line = before.map_or(0, |it| it.matches('\n').count()) + 1;
+        let place = path.unwrap_or_default();
+        text.push_str(&format!("\n{}:{line} uses `{}`", place.display(), one.name));
+    }
+    if lost.len() > SHOWN {
+        text.push_str(&format!("\nand {} more", lost.len() - SHOWN));
+    }
+    Ok(Some(text))
 }
 
 /// `inlayHint/resolve`: the hint with each library class name linked to

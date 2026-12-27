@@ -226,7 +226,12 @@ impl<'db> Inferrer<'db> {
 
     /// semadex: a value called: a function, or what has an `invoke`. `None`
     /// when it has none.
-    fn invoke_value(&mut self, value: Ty, arguments: &mut [Argument<'_>]) -> Option<Ty> {
+    fn invoke_value(
+        &mut self,
+        callee: Option<SyntaxNode<'_>>,
+        value: Ty,
+        arguments: &mut [Argument<'_>],
+    ) -> Option<Ty> {
         if let Some(function) = self.as_function(&value) {
             return Some(self.invoke(Some(function), arguments));
         }
@@ -236,7 +241,14 @@ impl<'db> Inferrer<'db> {
         let levels = self.receiver_levels(&value);
         let name = Name::new("invoke");
         let site = NameSite::Member(value);
+        self.called.clear();
         let result = self.resolve(None, name, site, levels, arguments, &[], None);
+        // `(` or the lambda after the value.
+        if let Some(given) = callee.and_then(syntax::next_named_sibling) {
+            let start = given.start_byte();
+            let at = syntax::TextRange::new(start, start + 1);
+            self.record_implicit_call(at, name, result.is_some());
+        }
         if result.is_none() {
             self.invoke(None, arguments);
         }
@@ -251,7 +263,7 @@ impl<'db> Inferrer<'db> {
         value: &Ty,
         arguments: &mut [Argument<'_>],
     ) -> Ty {
-        let result = self.invoke_value(value.clone(), arguments);
+        let result = self.invoke_value(Some(callee), value.clone(), arguments);
         let is_callable = result.is_some();
         let result = result.unwrap_or(Ty::Unknown);
         if let Some(reference) = reference {
@@ -861,17 +873,22 @@ impl<'db> Inferrer<'db> {
             return None;
         }
         let name = Name::new(function);
+        self.called.clear();
         let mut argument = Argument::typed(right_type);
         argument.written = Some(right);
         argument.operator = Some(operation);
         let levels = self.receiver_levels(left);
         let site = NameSite::Member(left.clone());
-        self.resolve(None, name, site, levels, &mut [argument], &[], None)
+        let result = self.resolve(None, name, site, levels, &mut [argument], &[], None);
+        if let Some(sign) = super::reassociation::operator_sign(operation) {
+            self.record_implicit_call(syntax::TextRange::of(sign), name, result.is_some());
+        }
+        result
     }
 
     /// `componentN()` of a workspace data class: its N-th constructor
     /// property.
-    fn data_class_component(&self, receiver: &Ty, name: Name) -> Option<Ty> {
+    fn data_class_component(&mut self, receiver: &Ty, name: Name) -> Option<Ty> {
         let index: usize = name.as_str().strip_prefix("component")?.parse().ok()?;
         let class_type = receiver.class()?;
         let tree = hir_def::item_tree(self.db, class_type.class.container);
@@ -889,6 +906,8 @@ impl<'db> Inferrer<'db> {
         let parameter = parameters.get(index.checked_sub(1)?)?;
         let scope = TypeScope::of_declaration(self.db, self.file, class_type.class);
         let ty = lower_type(self.db, scope, parameter.type_ref.as_ref()?);
+        let property = self.constructor_property(class_type.class, parameter.name);
+        self.called = property.into_iter().collect();
         Some(ty.substitute(&class_substitution(class_type)))
     }
 
@@ -1485,7 +1504,13 @@ impl<'db> Inferrer<'db> {
             expected: None,
         };
         let levels = vec![Level::Constructing(class)];
+        self.called.clear();
         let result = self.resolve_site(&call, NameSite::Constructor, levels, &mut arguments);
+        let keyword = ["this", "super"]
+            .into_iter()
+            .find_map(|word| syntax::token(name_node, word));
+        let at = syntax::TextRange::of(keyword.unwrap_or(name_node));
+        self.record_implicit_call(at, Name::new("constructor"), result.is_some());
         if result.is_none() {
             self.type_remaining(&mut arguments);
         }
@@ -2256,6 +2281,11 @@ impl<'db> Inferrer<'db> {
         reference: Reference,
         result: &Ty,
     ) {
+        self.called = match &reference {
+            Reference::Declaration(location) => vec![*location],
+            Reference::Candidates(locations) => locations.to_vec(),
+            _ => Vec::new(),
+        };
         if let Some(name_node) = name_node {
             self.record(name_node, reference, result.clone());
         }

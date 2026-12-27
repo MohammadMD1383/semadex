@@ -223,3 +223,38 @@ func main() { sort.Sort(log.New()) }
 		env.Rename(env.RegexpSearch("log.go", `\) (Free)\(`), "Open")
 	})
 }
+
+func TestTasksAcrossModules(t *testing.T) {
+	const files = modules + `
+-- lib/more.go --
+package lib
+
+func Only() {}
+
+func Nowhere() {}
+-- app/main_test.go --
+package main
+
+import (
+	"testing"
+
+	"example.com/lib"
+)
+
+func TestOnly(t *testing.T) { lib.Only() }
+`
+	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
+		for range 2 {
+			got := shapeText(t, env, "unused", "--public")
+			for _, want := range []string{"Nothing uses (3):\n  alone/a.go:5 var x\n  lib/lib.go:5 func use\n  lib/more.go:5 func Nowhere", "Only tests use (1):\n  lib/more.go:3 func Only"} {
+				if !strings.Contains(got, want) {
+					t.Errorf("no %q in\n%s", want, got)
+				}
+			}
+			if got := shapeText(t, env, "affected-tests", "lib/more.go"); got != "1 test of 1 can notice 1 file:\n  go test -C app ." {
+				t.Errorf("got\n%s", got)
+			}
+			env.OpenFile("app/main.go") // brings a view of its module
+		}
+	})
+}

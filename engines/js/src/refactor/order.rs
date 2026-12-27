@@ -1,0 +1,195 @@
+//! Whether an expression can be evaluated later than where it stands: what it does must not come
+//! after something that it had come before, and what it looks at must not have changed by then.
+
+use super::scope::{self, walk};
+use super::{File, Refusal};
+use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, Symbol, SymbolFlags};
+use tsrs_checker::TypeFlags;
+use tsrs_core::P;
+
+/// What evaluating something has to do with everything else.
+#[derive(Default, Clone, Copy)]
+pub struct Doing {
+    /// It calls, waits or assigns, so its place among others like it matters.
+    pub acts: bool,
+    /// It looks at what others may change.
+    pub looks: bool,
+}
+
+/// Methods and functions of the language that only give an answer.
+const ANSWERS: &[&str] = &[
+    "Array.at Array.concat Array.entries Array.every Array.filter Array.find Array.findIndex Array.findLast Array.flat Array.flatMap Array.includes \
+     Array.indexOf Array.join Array.keys Array.lastIndexOf Array.map Array.reduce Array.slice Array.some Array.toReversed Array.toSorted Array.values Array.with",
+    "Map.get Map.has Map.keys Map.values Map.entries Set.has Set.keys Set.values Set.entries WeakMap.get WeakMap.has WeakSet.has Object.hasOwnProperty",
+    "ObjectConstructor.keys ObjectConstructor.values ObjectConstructor.entries ObjectConstructor.fromEntries ObjectConstructor.hasOwn \
+     ObjectConstructor.getPrototypeOf ArrayConstructor.from ArrayConstructor.isArray ArrayConstructor.of JSON.stringify JSON.parse",
+];
+
+/// Whether a member of an interface of the language, such as `Array.map`, only gives an answer.
+fn only_answers(owner: &str, name: &str) -> bool {
+    let owner = owner.strip_prefix("Readonly").filter(|o| !o.is_empty()).unwrap_or(owner);
+    match owner {
+        "String" | "Number" | "BigInt" | "Boolean" | "StringConstructor" | "NumberConstructor" => true,
+        "Math" => name != "random",
+        _ => ANSWERS.iter().flat_map(|a| a.split_whitespace()).any(|a| a.split_once('.') == Some((owner, name))),
+    }
+}
+
+/// Whether the language itself, or the platform, declares this.
+fn is_of_library(f: &File, s: P<Symbol>) -> bool {
+    s.declarations().first().and_then(|&d| ast::get_source_file_of_node(d)).is_some_and(|d| f.program.is_source_file_default_library(d.path()))
+}
+
+/// Whether reading this property runs code of its own.
+pub fn is_getter(s: P<Symbol>) -> bool {
+    s.flags().intersects(SymbolFlags::GetAccessor) && s.declarations().iter().any(|d| ast::get_source_file_of_node(*d).is_some_and(|f| !f.is_declaration_file()))
+}
+
+/// Whether an expression reads a property that runs code of its own.
+pub fn has_getter(f: &mut File, n: P<Node>) -> bool {
+    let mut found = false;
+    walk(n, &mut |n| {
+        if n.kind() == Kind::PropertyAccessExpression {
+            found |= n.name().and_then(|m| f.checker.get_symbol_at_location_exported(m)).is_some_and(is_getter);
+        }
+        !found
+    });
+    found
+}
+
+/// Whether a call only gives an answer. Its arguments are looked at elsewhere.
+fn answers(f: &mut File, call: P<Node>) -> bool {
+    let Some(callee) = call.expression() else { return false };
+    let name = match callee.kind() {
+        Kind::PropertyAccessExpression => callee.name(),
+        Kind::Identifier => Some(callee),
+        _ => None,
+    };
+    let Some(symbol) = name.and_then(|n| f.checker.get_symbol_at_location_exported(n)) else { return false };
+    if !is_of_library(f, symbol) {
+        return false;
+    }
+    let name = symbol.name();
+    if callee.kind() == Kind::Identifier {
+        return matches!(name, "String" | "Number" | "Boolean" | "BigInt" | "Symbol" | "parseInt" | "parseFloat" | "isNaN" | "isFinite" | "encodeURIComponent" | "decodeURIComponent" | "encodeURI" | "decodeURI" | "structuredClone")
+            || call.kind() == Kind::NewExpression && matches!(name, "Map" | "Set" | "WeakMap" | "WeakSet" | "Array" | "Error" | "TypeError" | "RangeError" | "URL" | "RegExp" | "Uint8Array");
+    }
+    let owner = symbol.declarations().first().and_then(|d| d.parent()).and_then(|p| p.name()).map_or("", |n| n.text());
+    only_answers(owner, name)
+}
+
+/// What one node does by itself, without what is in it.
+fn alone(f: &mut File, n: P<Node>) -> Doing {
+    let (acts, looks) = (Doing { acts: true, looks: true }, Doing { acts: false, looks: true });
+    let p = n.parent();
+    match n.kind() {
+        Kind::CallExpression | Kind::NewExpression => {
+            if answers(f, n) { looks } else { acts }
+        }
+        Kind::AwaitExpression | Kind::YieldExpression | Kind::DeleteExpression | Kind::TaggedTemplateExpression => acts,
+        Kind::PropertyAccessExpression | Kind::ElementAccessExpression => {
+            let callee = p.is_some_and(|p| matches!(p.kind(), Kind::CallExpression | Kind::NewExpression) && p.expression() == Some(n));
+            if ast::is_write_access(n) {
+                return acts;
+            }
+            if callee {
+                return Doing::default();
+            }
+            let symbol = n.name().filter(|_| n.kind() == Kind::PropertyAccessExpression).and_then(|m| f.checker.get_symbol_at_location_exported(m));
+            let Some(symbol) = symbol else { return looks };
+            if is_getter(symbol) {
+                return acts;
+            }
+            let fixed = SymbolFlags::Method | SymbolFlags::EnumMember | SymbolFlags::Function | SymbolFlags::Class | SymbolFlags::Enum | SymbolFlags::BlockScopedVariable;
+            let is_text = n.expression().map(|e| f.checker.get_type_at_location(e)).is_some_and(|t| t.flags().intersects(TypeFlags::StringLike));
+            let readonly = tsrs_checker::get_declaration_modifier_flags_from_symbol_exported(symbol).intersects(ModifierFlags::Readonly);
+            if symbol.flags().intersects(fixed) || is_text || readonly && !is_of_library(f, symbol) { Doing::default() } else { looks }
+        }
+        Kind::ObjectBindingPattern | Kind::ArrayBindingPattern | Kind::SpreadElement | Kind::SpreadAssignment | Kind::ForOfStatement | Kind::ForInStatement => looks,
+        // What only this function has, others neither see nor change.
+        Kind::Identifier if p.is_some_and(|p| p.name() != Some(n) || p.kind() == Kind::ShorthandPropertyAssignment) => {
+            let Some(s) = f.checker.get_symbol_at_location_exported(n).filter(|s| s.flags().intersects(SymbolFlags::Variable)) else { return Doing::default() };
+            let home = s.value_declaration().and_then(ast::get_containing_function);
+            let all = f.checker.get_references_to_symbol_in_file(f.file, s);
+            let shared = all.iter().any(|r| ast::get_containing_function(*r) != home);
+            let changes = all.iter().any(|r| ast::is_write_access(*r) && !scope::names(*r, s));
+            match shared && changes {
+                true if ast::is_write_access(n) => acts,
+                true => looks,
+                false => Doing::default(),
+            }
+        }
+        _ => Doing::default(),
+    }
+}
+
+/// What evaluating an expression does. A function in it runs only when it is handed to a call.
+pub fn of(f: &mut File, n: P<Node>) -> Doing {
+    let mut all = Doing::default();
+    walk(n, &mut |n| {
+        if ast::is_part_of_type_node(n) || ast::is_function_like(n) && !n.parent().is_some_and(|p| p.kind() == Kind::CallExpression) {
+            return false;
+        }
+        let one = alone(f, n);
+        (all.acts, all.looks) = (all.acts || one.acts, all.looks || one.looks);
+        !all.acts
+    });
+    all
+}
+
+/// Refuses when the value of the variable `d` can't be evaluated where `at` is, in the same function.
+pub fn later(f: &mut File, d: P<Node>, value: P<Node>, at: P<Node>) -> Result<(), Refusal> {
+    let does = of(f, value);
+    if !does.acts && !does.looks {
+        return Ok(());
+    }
+    let line = f.line(f.start(at));
+    let list = d.parent().unwrap_or(d);
+    let block = list.parent().and_then(|s| s.parent()).unwrap_or(list);
+    if does.acts {
+        let mut n = at;
+        while let Some(p) = n.parent().filter(|_| n != block) {
+            let maybe = match p.kind() {
+                Kind::IfStatement | Kind::SwitchStatement | Kind::WhileStatement => p.expression() != Some(n),
+                Kind::ConditionalExpression => p.as_conditional_expression().condition != n,
+                Kind::BinaryExpression => {
+                    let b = p.as_binary_expression();
+                    b.right.get() == n && matches!(b.operator_token.kind(), Kind::AmpersandAmpersandToken | Kind::BarBarToken | Kind::QuestionQuestionToken | Kind::AmpersandAmpersandEqualsToken | Kind::BarBarEqualsToken | Kind::QuestionQuestionEqualsToken)
+                }
+                Kind::CallExpression | Kind::ElementAccessExpression => p.expression() != Some(n) && ast::is_optional_chain(p),
+                Kind::CatchClause | Kind::CaseClause | Kind::DefaultClause | Kind::TryStatement => true,
+                _ => false,
+            };
+            if maybe {
+                return Err(format!("its value does something, and line {line} may not run, or inside a `try`"));
+            }
+            n = p;
+        }
+    }
+    let (from, to) = (d.end(), f.start(at) as u32);
+    let mut found = None;
+    walk(block, &mut |n| {
+        if found.is_some() || n.end() <= from || f.start(n) as u32 >= to || ast::is_part_of_type_node(n) || ast::is_function_like(n) {
+            return false;
+        }
+        let over = n.pos() < from || n.end() > at.end() || f.end(n) as u32 > to;
+        // `a.b = value`: what is assigned to is not read, and is changed at the end.
+        let target = n.parent().is_some_and(|p| p.kind() == Kind::BinaryExpression && p.as_binary_expression().left == n && p.as_binary_expression().operator_token.kind() == Kind::EqualsToken && p.end() >= at.end());
+        if over || target {
+            return true;
+        }
+        let leaves = matches!(n.kind(), Kind::ReturnStatement | Kind::ThrowStatement | Kind::BreakStatement | Kind::ContinueStatement);
+        let one = alone(f, n);
+        if one.acts || does.acts && (one.looks || leaves) {
+            found = Some((f.line(f.start(n)), one.acts, leaves));
+        }
+        found.is_none()
+    });
+    match found {
+        Some((l, _, true)) => Err(format!("its value does something, and line {l} may leave before line {line}")),
+        Some((l, true, _)) if does.acts => Err(format!("its value would be made after what line {l} does, and now is before it")),
+        Some((l, true, _)) => Err(format!("line {l} may change what its value looks at")),
+        Some((l, ..)) => Err(format!("its value may change what line {l} looks at")),
+        None => Ok(()),
+    }
+}

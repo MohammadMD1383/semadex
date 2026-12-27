@@ -21,6 +21,8 @@ pub struct Workspace {
     starting: Mutex<()>,
     /// By engine, for those that serve all roots of a project together.
     common_roots: Mutex<HashMap<String, PathBuf>>,
+    /// `engines_below`, for the many questions of one command.
+    below: Mutex<Option<(std::time::Instant, Vec<String>)>>,
     log: Option<PathBuf>,
     failures: Mutex<Vec<String>>,
     /// Written while an engine is shown text that is not on disk, read by every other query.
@@ -69,7 +71,7 @@ fn is_root_of(spec: &EngineSpec, f: &Path) -> bool {
 impl Workspace {
     pub fn new(root: PathBuf, log: Option<PathBuf>) -> Workspace {
         let (plugins, plugin_problems) = crate::plugin::discover();
-        Workspace { root, plugins, plugin_problems, sessions: Default::default(), starting: Default::default(), common_roots: Default::default(), log, failures: Default::default(), drafts: Default::default() }
+        Workspace { root, plugins, plugin_problems, sessions: Default::default(), starting: Default::default(), common_roots: Default::default(), below: Default::default(), log, failures: Default::default(), drafts: Default::default() }
     }
 
     pub fn sessions(&self) -> Vec<Arc<Session>> {
@@ -490,7 +492,22 @@ impl Workspace {
     /// Whether a task's engine has a project in the root. Others can be run, but are not listed.
     pub fn is_here(&self, t: &TaskSpec) -> bool {
         let Some(engine) = &t.engine else { return true };
-        self.has_project_of(engine)
+        // One engine for all projects below has them in folders.
+        self.has_project_of(engine) || self.engines_below().contains(engine)
+    }
+
+    /// Engines that take all projects of the root together and have one in some folder.
+    fn engines_below(&self) -> Vec<String> {
+        let mut below = self.below.lock().unwrap();
+        if let Some((_, all)) = below.as_ref().filter(|(at, _)| at.elapsed().as_secs() < 2) {
+            return all.clone();
+        }
+        let shared: Vec<&EngineSpec> = self.specs().filter(|e| e.together && !self.has_project_of(&e.id)).collect();
+        let is_of = |f: &Path, e: &EngineSpec| e.roots.iter().any(|r| f.ends_with(r));
+        let marks = if shared.is_empty() { vec![] } else { session::walk(&self.root, |f| shared.iter().any(|e| is_of(f, e))) };
+        let all: Vec<String> = shared.iter().filter(|e| marks.iter().any(|f| is_of(f, e))).map(|e| e.id.clone()).collect();
+        *below = Some((std::time::Instant::now(), all.clone()));
+        all
     }
 
     /// Whether there is anything here that a task's engine could look at.

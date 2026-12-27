@@ -36,18 +36,27 @@ impl Operation {
 
 /// The operator function a `+`, `*`, `..` and the like calls.
 pub(super) fn operator_function(node: SyntaxNode<'_>) -> Option<&'static str> {
-    [
-        ("+", "plus"),
-        ("-", "minus"),
-        ("*", "times"),
-        ("/", "div"),
-        ("%", "rem"),
-        ("..<", "rangeUntil"),
-        ("..", "rangeTo"),
-    ]
-    .into_iter()
-    .find(|(token, _)| has_token(node, token))
-    .map(|(_, function)| function)
+    FUNCTIONS
+        .into_iter()
+        .find(|(token, _)| has_token(node, token))
+        .map(|(_, function)| function)
+}
+
+const FUNCTIONS: [(&str, &str); 7] = [
+    ("+", "plus"),
+    ("-", "minus"),
+    ("*", "times"),
+    ("/", "div"),
+    ("%", "rem"),
+    ("..<", "rangeUntil"),
+    ("..", "rangeTo"),
+];
+
+/// semadex: the sign itself.
+pub(super) fn operator_sign(node: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
+    FUNCTIONS
+        .into_iter()
+        .find_map(|(token, _)| syntax::token(node, token))
 }
 
 /// A misparsed chain's top: the operation at its base, its leading operand,

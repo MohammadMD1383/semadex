@@ -87,6 +87,11 @@ func (base) Mark(depth int) {}
 type leaf struct{ base }
 
 var _ Node = leaf{}
+
+func Later(f func()) {
+	defer f()
+	println()
+}
 -- main.go --
 package main
 
@@ -197,6 +202,7 @@ func TestRefactorings(t *testing.T) {
 		{"handle an ignored error", `()os.Remove`, "refactor.rewrite.handleError", "", []string{"\tif err := os.Remove(path); err != nil {\n\t\treturn nil, err\n\t} // the old one"}, "", false},
 		{"handle an error put away", `()s, _ :=`, "refactor.rewrite.handleError", "log.Print(err); return nil, err", []string{"\ts, err := g.Get(1)\n\tif err != nil {\n\t\tlog.Print(err)\n\t\treturn nil, err\n\t}", `"log"`}, "", false},
 		{"surround statements", `(os.Remove.path.) //`, "refactor.rewrite.surround", "if path != os.DevNull", []string{"\tif path != os.DevNull {\n\t\tos.Remove(path) // the old one\n\t}"}, "", false},
+		{"surround a defer with a function", `(defer f..)`, "refactor.rewrite.surround", "func", []string{"`defer` at line"}, "", true},
 		{"surround what later code needs", `(s, _ := g.Get.1.)`, "refactor.rewrite.surround", "func", []string{"not used: s"}, "", true},
 		{"unwrap", `()if path`, "refactor.rewrite.unwrap", "", []string{"\t}\n\tfmt.Println(\"done\")\n"}, `path != ""`, false},
 		{"unwrap a loop whose variable is used", `()for i`, "refactor.rewrite.unwrap", "", []string{"undefined: i"}, "", true},

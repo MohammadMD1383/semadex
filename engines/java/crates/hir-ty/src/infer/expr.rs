@@ -1510,7 +1510,33 @@ impl InferCtx<'_> {
     pub(super) fn infer_expr(&mut self, expr: &ast::Expr, expected: Option<&Ty>) -> Ty {
         match self.infer_value(expr, expected) {
             Value::Ty(ty) => ty,
-            Value::Type(_) | Value::Package(_) => Ty::Unknown,
+            Value::Type(_) => {
+                self.report_no_value(expr, false);
+                Ty::Unknown
+            }
+            Value::Package(_) => {
+                self.report_no_value(expr, true);
+                Ty::Unknown
+            }
+        }
+    }
+
+    /// semadex: `expr` names a type or a package where a value is needed.
+    #[inline(never)]
+    fn report_no_value(&mut self, expr: &ast::Expr, is_package: bool) {
+        let name = match expr {
+            ast::Expr::NameExpr(it) => it.name_ref(),
+            ast::Expr::FieldAccess(it) => it.name_ref(),
+            _ => None,
+        };
+        let Some(name) = name.filter(|it| !it.text().is_empty() && !is_qualifier(it)) else {
+            return;
+        };
+        if self.can_report_unqualified(false) && !self.suppress_unresolved {
+            let range = name.syntax().text_range();
+            let name = name.text();
+            let kind = InferDiagnosticKind::NotAValue { name, is_package };
+            self.diagnostic(range, kind);
         }
     }
 

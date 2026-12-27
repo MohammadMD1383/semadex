@@ -9,7 +9,7 @@ use syntax::{SyntaxNode, TextRange};
 use super::java::{JavaChange, tell_java};
 use super::{Change, Changes, Context, ancestors, first_byte, whole_lines};
 use crate::diagnostics::TextEdit;
-use crate::references::declaration_occurrences;
+use crate::references::declaration_uses;
 
 /// The declaration in the selection that can be moved: a top-level one.
 pub(super) fn declaration<'a>(context: &'a Context<'_>) -> Option<(SyntaxNode<'a>, ItemLocation)> {
@@ -73,7 +73,7 @@ pub(super) fn relocate(
     let new = qualified(&new_package);
 
     let own_range = super::whole_range(node);
-    let mut uses = declaration_occurrences(context.db, location);
+    let mut uses = declaration_uses(context.db, location);
     uses.retain(|used| used.file != own || !own_range.contains_range(used.range));
     let is_private = item.visibility == Visibility::Private;
     if is_private && uses.iter().any(|used| Some(used.file) != to) {

@@ -4,6 +4,7 @@ package semadex
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -388,6 +389,100 @@ a/a.go:3 cannot use 1 (untyped int constant) as string value in variable declara
 a/examples/x.go:5 cannot use a.A (variable of type string) as int value in variable declaration
 tools/one/one.go:3 cannot use 1 (untyped int constant) as string value in variable declaration
 tools/two/two.go:5 cannot use one.One (variable of type string) as int value in variable declaration
+`)
+	})
+}
+
+// The go command wants cgo to link programs for phones, and lists none of their imports without it.
+func TestCheckProgramsForPhones(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- android/main_android.go --
+package main
+
+import "os"
+
+func main() { os.Exit("") }
+-- ios/main.go --
+//go:build ios
+
+package main
+
+import "os"
+
+func main() { os.Exit("") }
+`
+	Run(t, files, func(t *testing.T, env *Env) {
+		compare(t, checkAll(t, env), `
+android/main_android.go:5 cannot use "" (untyped string constant) as int value in argument to os.Exit
+ios/main.go:7 cannot use "" (untyped string constant) as int value in argument to os.Exit
+`)
+	})
+}
+
+// The go command loads nothing then, and one error says so instead of one for each import.
+func TestCheckWithoutTidyModule(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+
+require example.com/other v1.0.0
+-- go.work --
+go 1.99
+
+use .
+-- a/a.go --
+package a
+
+import "example.com/m/b"
+
+var A = b.B
+-- b/b.go --
+package b
+
+var B = (1
+`
+	Run(t, files, func(t *testing.T, env *Env) {
+		compare(t, strings.Split(regexp.MustCompile(` \(running .*`).ReplaceAllString(strings.Join(checkAll(t, env), "\n"), ""), "\n"), `
+b/b.go:3 expected ')', found newline
+b/b.go:4 expected ';', found 'EOF'
+go.mod:1 go.work requires go >= 1.99
+`)
+	})
+}
+
+// The go command lists no import of a package of which one is no path at all.
+func TestCheckBadImport(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- a.go --
+package a
+
+import (
+	""
+	"mime"
+)
+
+var A = mime.TypeByExtension("a")
+-- b.go --
+package a
+
+import "fmt"
+
+var B = fmt.Sprint(nothing)
+`
+	Run(t, files, func(t *testing.T, env *Env) {
+		compare(t, checkAll(t, env), `
+a.go:4 invalid import path (empty string)
+b.go:5 undefined: nothing
 `)
 	})
 }

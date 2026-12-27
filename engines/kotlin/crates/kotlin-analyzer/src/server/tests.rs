@@ -827,6 +827,34 @@ fn renaming_files_and_folders_edits_what_follows_them() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// semadex: an agent is told what a move would hide, instead of getting a broken project.
+#[test]
+fn main_code_loses_nothing_to_the_tests() {
+    let root = workspace("sight");
+    let main = root.join("src/main/kotlin/app");
+    let tests = root.join("src/test/kotlin/app");
+    std::fs::create_dir_all(&tests).unwrap();
+    std::fs::write(main.join("Order.kt"), "package app\nclass Order\n").unwrap();
+    std::fs::write(main.join("User.kt"), "package app\nval order = Order()\n").unwrap();
+    std::fs::write(tests.join("Other.kt"), "package app\nval other = Order()\n").unwrap();
+    let (mut client, _) = Client::start_offering(
+        &root,
+        json!({ "gradleExport": false }),
+        json!({ "workspace": { "symbol": { "resolveSupport": { "properties": ["location.range"] } } } }),
+    );
+    client.wait_for_load(1);
+    let moved = |old: &std::path::Path, new: &std::path::Path| json!({ "files": [{ "oldUri": uri(old), "newUri": uri(new) }] });
+    let refused = client.request_result(
+        "workspace/willRenameFiles",
+        moved(&main.join("Order.kt"), &tests.join("Order.kt")),
+    );
+    let why = refused.expect_err("a refusal").message;
+    assert!(why.contains("User.kt:2 uses `Order`"), "{why}");
+    assert!(!why.contains("Other.kt"), "{why}");
+    client.shut_down();
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn positions_count_utf8_bytes_when_the_client_offers_them() {
     let root = workspace("utf8");
