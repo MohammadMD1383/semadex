@@ -48,6 +48,7 @@ tempfile = "3"
 
 # A copy with one change, see ../UPSTREAM.md.
 [patch.crates-io]
+tsrs_parser = { path = "vendor/tsrs_parser" }
 tsrs_project = { path = "vendor/tsrs_project" }
 
 [profile.release]

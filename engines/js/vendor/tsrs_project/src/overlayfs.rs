@@ -64,7 +64,12 @@ impl FileBase {
 
     // overlayfs.go:61
     fn lsp_line_map(&self) -> Arc<LSPLineMap> {
-        Arc::clone(self.line_map.get_or_init(|| lsconv::compute_lsp_line_starts(&self.content)))
+        // semadex: only `\n` ends a line, as everywhere else in semadex; a lone `\r` does not.
+        Arc::clone(self.line_map.get_or_init(|| {
+            let ends = self.content.bytes().enumerate().filter(|(_, b)| *b == b'\n');
+            let line_starts = std::iter::once(0).chain(ends.map(|(i, _)| i as u32 + 1)).collect();
+            Arc::new(LSPLineMap { line_starts, ascii_only: self.content.is_ascii() })
+        }))
     }
 
     // overlayfs.go:68

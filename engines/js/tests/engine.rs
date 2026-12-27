@@ -731,6 +731,23 @@ fn a_constant_does_not_come_before_what_was_done_first() {
     assert!(refactor("a.ts", &format!("{head}export function f() {{\n  const «»o = new G();\n  return o.w + o.w;\n}}\n"), "Destructure").unwrap_err().contains("each time it is read"));
 }
 
+/// jQuery's own minified file, which TypeScript 7 can't read.
+#[test]
+fn in_is_an_operator_in_a_function_in_the_head_of_a_for() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"allowJs": true}}"#),
+        ("a.js", "var n, e = {};\nfor (!(function () { n in e || 1; })(); ; ) break;\nfor (var x = () => { if (n) n in e; else 2; for (n in e); }; ; ) break;\n"),
+    ]);
+    assert_eq!(errors(&mut e, "a.js"), Vec::<String>::new());
+}
+
+/// A lone `\r` is no end of a line for the core, so it must be none for the engine.
+#[test]
+fn a_lone_carriage_return_moves_nothing() {
+    let mut e = Engine::on(&[("a.ts", "let a = 1;\r let b = a;\nexport const c: string = b;\n")]);
+    assert_eq!(errors(&mut e, "a.ts"), ["2 2322"]);
+}
+
 /// Issue 286.
 #[test]
 fn callers_of_a_constructor_are_those_of_super_too() {
