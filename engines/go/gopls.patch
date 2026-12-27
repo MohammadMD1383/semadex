@@ -1293,7 +1293,7 @@ index bc0a2e4..8f30550 100644
  	defer done()
  
 diff --git a/internal/golang/rename.go b/internal/golang/rename.go
-index 84e95b5..56ec128 100644
+index 84e95b5..287bc4b 100644
 --- a/internal/golang/rename.go
 +++ b/internal/golang/rename.go
 @@ -130,7 +130,7 @@ func PrepareRename(ctx context.Context, snapshot *cache.Snapshot, f file.Handle,
@@ -1314,7 +1314,17 @@ index 84e95b5..56ec128 100644
  	}
  	widest := mps[len(mps)-1] // widest variant may include _test.go files
  	pkgs, err := snapshot.TypeCheck(ctx, widest.ID)
-@@ -817,6 +817,11 @@ func renameReceivers(pkg *cache.Package, method *types.Func, newName string, edi
+@@ -619,6 +619,9 @@ func renameOrdinary(ctx context.Context, snapshot *cache.Snapshot, uri protocol.
+ 		if field, ok := targets[i].obj.(*types.Var); ok && field.IsField() {
+ 			targets[i].obj = field.Origin()
+ 		}
++		if fn, ok := targets[i].obj.(*types.Func); ok { // semadex: so is a method
++			targets[i].obj = fn.Origin()
++		}
+ 	}
+ 
+ 	// Pick a representative object arbitrarily.
+@@ -817,6 +820,11 @@ func renameReceivers(pkg *cache.Package, method *types.Func, newName string, edi
  // selectors used only in an ITV, but life is short. Also sin must be
  // punished.)
  func typeCheckReverseDependencies(ctx context.Context, snapshot *cache.Snapshot, declURI protocol.DocumentURI, transitive bool) ([]*cache.Package, error) {
@@ -1326,7 +1336,7 @@ index 84e95b5..56ec128 100644
  	variants, err := snapshot.MetadataForFile(ctx, declURI, false)
  	if err != nil {
  		return nil, err
-@@ -1209,7 +1214,7 @@ func renameImports(ctx context.Context, snapshot *cache.Snapshot, mp *metadata.P
+@@ -1209,7 +1217,7 @@ func renameImports(ctx context.Context, snapshot *cache.Snapshot, mp *metadata.P
  				//
  				// We do not prevent moves from an internal directory to a
  				// non-internal directory.
@@ -1932,7 +1942,7 @@ index 05eeb6e..146d1ef 100644
  		return mod.References(ctx, snapshot, fh, params)
  	case file.Asm:
 diff --git a/internal/server/rename.go b/internal/server/rename.go
-index e12e915..b2a523d 100644
+index e12e915..3c5d06b 100644
 --- a/internal/server/rename.go
 +++ b/internal/server/rename.go
 @@ -8,6 +8,7 @@ import (
@@ -1943,7 +1953,7 @@ index e12e915..b2a523d 100644
  	"golang.org/x/tools/gopls/internal/file"
  	"golang.org/x/tools/gopls/internal/golang"
  	"golang.org/x/tools/gopls/internal/label"
-@@ -25,15 +26,48 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
+@@ -25,15 +26,54 @@ func (s *server) Rename(ctx context.Context, params *protocol.RenameParams) (*pr
  		return nil, err
  	}
  	defer release()
@@ -1989,10 +1999,16 @@ index e12e915..b2a523d 100644
 +	if changes, err = s.renameInTemplates(ctx, snapshot, params, changes); err != nil {
 +		return nil, err
 +	}
++	// What has a method because of an interface, or a field in another type like this one, is not always found.
++	if golang.SemadexIsMember(ctx, snapshot, fh, params.Range) {
++		if err := golang.SemadexVerify(ctx, snapshot, changes); err != nil {
++			return nil, refusal(s, err)
++		}
++	}
  	return protocol.NewWorkspaceEdit(changes...), nil
  }
  
-@@ -53,10 +87,25 @@ func (s *server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
+@@ -53,10 +93,25 @@ func (s *server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
  	}
  	defer release()
  

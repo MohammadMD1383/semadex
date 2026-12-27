@@ -279,3 +279,40 @@ func six(m map[int]int) int {
 		}
 	})
 }
+
+// A method is renamed from a call of it on a generic type made concrete, and a rename that leaves
+// out what only looks alike is refused.
+func TestRenameMembers(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- a.go --
+package m
+
+type box[T any] struct{ v T }
+
+func (b *box[T]) get() T { return b.v }
+
+var n = (&box[int]{}).get()
+
+var p *struct{ x int }
+
+func same() {
+	var q struct{ x int }
+	p = &q
+}
+`
+	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
+		env.OpenFile("a.go")
+		env.Rename(env.RegexpSearch("a.go", `.\.(get)`), "take")
+		if got := env.BufferText("a.go"); strings.Contains(got, "get") {
+			t.Error(got)
+		}
+		err := env.Editor.Rename(env.Ctx, env.RegexpSearch("a.go", `var p .struct. (x)`), "y")
+		if err == nil || !strings.Contains(err.Error(), "would not compile") {
+			t.Error(err)
+		}
+	})
+}
