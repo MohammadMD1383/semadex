@@ -134,7 +134,7 @@ index 4803576..e8669a8 100644
  // New Creates a new cache for gopls operation results, using the given file
  // set, shared store, and session options.
 diff --git a/internal/cache/check.go b/internal/cache/check.go
-index 0aec859..4f78c9c 100644
+index 0aec859..c5319d4 100644
 --- a/internal/cache/check.go
 +++ b/internal/cache/check.go
 @@ -1475,6 +1475,7 @@ type typeCheckInputs struct {
@@ -184,6 +184,15 @@ index 0aec859..4f78c9c 100644
  		relevantErrors = append(relevantErrors, depsError)
  	}
  
+@@ -1967,7 +1979,7 @@ func missingPkgError(from PackageID, pkgPath string, viewType ViewType) error {
+ 			return fmt.Errorf("no required module provides package %q", pkgPath)
+ 		}
+ 	case AdHocView:
+-		return fmt.Errorf("cannot find package %q in GOROOT", pkgPath)
++		return fmt.Errorf("without a go.mod, which `go mod init` makes, Go finds only the packages in GOROOT") // semadex
+ 	case GoPackagesDriverView:
+ 		return fmt.Errorf("go/packages driver could not load %q", pkgPath)
+ 	case GOPATHView:
 diff --git a/internal/cache/errors.go b/internal/cache/errors.go
 index d7c1ca9..d5401f8 100644
 --- a/internal/cache/errors.go
@@ -566,7 +575,7 @@ index 117190f..fb4678b 100644
  				}
  			}
 diff --git a/internal/cache/snapshot.go b/internal/cache/snapshot.go
-index 2394bd2..30ff679 100644
+index 2394bd2..a161b0c 100644
 --- a/internal/cache/snapshot.go
 +++ b/internal/cache/snapshot.go
 @@ -861,7 +861,7 @@ func (s *Snapshot) fileWatchingGlobPatterns() set.Set[protocol.RelativePattern]
@@ -578,7 +587,17 @@ index 2394bd2..30ff679 100644
  	for _, ext := range s.Options().TemplateExtensions {
  		extensions.WriteString(",")
  		extensions.WriteString(ext)
-@@ -1765,6 +1765,10 @@ func (s *Snapshot) clone(ctx, bgCtx context.Context, changed StateChange, done f
+@@ -1368,6 +1368,9 @@ searchOverlays:
+ 		)
+ 		if initialErr != nil {
+ 			msg = fmt.Sprintf("initialization failed: %v", initialErr.MainError)
++			if errors.Is(initialErr.MainError, ErrKeptOut) { // semadex
++				msg = ErrKeptOut.Error()
++			}
+ 		} else if goMod, err := findRootPattern(ctx, fh.URI().Dir(), "go.mod", file.Source(s)); err == nil && goMod != "" {
+ 			// Check if the file's module should be loadable by considering both
+ 			// loaded modules and workspace modules. The former covers cases where
+@@ -1765,6 +1768,10 @@ func (s *Snapshot) clone(ctx, bgCtx context.Context, changed StateChange, done f
  		for id := range filePackageIDs {
  			directIDs[id] = directIDs[id] || invalidateMetadata // may insert 'false'
  		}
@@ -589,7 +608,7 @@ index 2394bd2..30ff679 100644
  
  		// contentChanged reports whether the content of
  		// the file changed, including by creation or deletion.
-@@ -2154,6 +2158,7 @@ func metadataChanges(ctx context.Context, lockedSnapshot *Snapshot, oldFH, newFH
+@@ -2154,6 +2161,7 @@ func metadataChanges(ctx context.Context, lockedSnapshot *Snapshot, oldFH, newFH
  		newFulls, newErr := lockedSnapshot.view.parseCache.parseFiles(ctx, fset, parsego.Full, false, newFH)
  		if oldErr == nil && newErr == nil {
  			invalidate = magicCommentsChanged(origFulls[0].File, newFulls[0].File)
@@ -597,7 +616,7 @@ index 2394bd2..30ff679 100644
  		} else {
  			// At this point, we shouldn't ever fail to produce a parsego.File, as
  			// we're already past header parsing.
-@@ -2215,6 +2220,7 @@ func extractMagicComments(f *ast.File) []string {
+@@ -2215,6 +2223,7 @@ func extractMagicComments(f *ast.File) []string {
  			}
  		}
  	}
@@ -606,7 +625,7 @@ index 2394bd2..30ff679 100644
  }
  
 diff --git a/internal/cache/view.go b/internal/cache/view.go
-index a696b08..f7470c1 100644
+index a696b08..551e790 100644
 --- a/internal/cache/view.go
 +++ b/internal/cache/view.go
 @@ -67,6 +67,7 @@ type GoEnv struct {
@@ -625,7 +644,27 @@ index a696b08..f7470c1 100644
  	)
  }
  
-@@ -870,19 +872,10 @@ func defineView(ctx context.Context, fs file.Source, folder *Folder, forFile fil
+@@ -692,6 +694,10 @@ func (s *Snapshot) initialize(ctx context.Context, firstAttempt bool) {
+ 				continue
+ 			}
+ 			if parsed.File == nil || parsed.File.Module == nil {
++				if parsed.File != nil && len(scopes) == 0 && len(s.view.workspaceModFiles) == 1 && keepsOut(modURI.Path(), parsed.Mapper.Content) { // semadex
++					addError(modURI, ErrKeptOut)
++					continue
++				}
+ 				addError(modURI, fmt.Errorf("no module path for %s", modURI))
+ 				continue
+ 			}
+@@ -742,7 +748,7 @@ func (s *Snapshot) initialize(ctx context.Context, firstAttempt bool) {
+ 		}
+ 	case len(modDiagnostics) > 0:
+ 		initialErr = &InitializationError{
+-			MainError: errors.New(modDiagnostics[0].Message),
++			MainError: semadexError(modDiagnostics[0].Message),
+ 		}
+ 	}
+ 
+@@ -870,19 +876,10 @@ func defineView(ctx context.Context, fs file.Source, folder *Folder, forFile fil
  				// does not have any constraints. See the related note in [RelevantViews]: this
  				// choice of behavior shouldn't actually matter. In this case, we should
  				// only call defineView with Overlays, which always have content.
@@ -649,7 +688,7 @@ index a696b08..f7470c1 100644
  				}
  			}
  		}
-@@ -946,7 +939,7 @@ func defineView(ctx context.Context, fs file.Source, folder *Folder, forFile fil
+@@ -946,7 +943,7 @@ func defineView(ctx context.Context, fs file.Source, folder *Folder, forFile fil
  
  	// Prefer a go.work file if it is available and contains the module relevant
  	// to forURI.
@@ -658,7 +697,7 @@ index a696b08..f7470c1 100644
  		def.typ = GoWorkView
  		if goworkFromEnv {
  			// The go.work file could be anywhere, which can lead to confusing error
-@@ -1033,6 +1026,7 @@ func FetchGoEnv(ctx context.Context, folder protocol.DocumentURI, opts *settings
+@@ -1033,6 +1030,7 @@ func FetchGoEnv(ctx context.Context, folder protocol.DocumentURI, opts *settings
  		"GOPRIVATE":   &env.GOPRIVATE,
  		"GOMODCACHE":  &env.GOMODCACHE,
  		"GOFLAGS":     &env.GOFLAGS,

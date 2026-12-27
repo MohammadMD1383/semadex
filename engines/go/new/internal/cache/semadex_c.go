@@ -117,7 +117,7 @@ func cErrors(ctx context.Context, msg string, mp *metadata.Package, source file.
 	if !SemadexCFailed(mp) || len(mp.GoFiles) == 0 {
 		return nil, false
 	}
-	if strings.HasPrefix(msg, cSilent) && len(mp.Errors) > 1 {
+	if strings.HasPrefix(msg, cSilent) && (len(mp.Errors) > 1 || len(mp.DepsErrors) > 0) {
 		return nil, true // another one says why
 	}
 	if of := cHeader.FindAllStringSubmatch(msg, -1); of != nil && !slices.ContainsFunc(of, func(m []string) bool { return m[1] == string(mp.PkgPath) }) {

@@ -348,6 +348,9 @@ func (s *Session) SemadexOtherModules(ctx context.Context, v *View, views []*Vie
 		if name != "go.mod" || slices.ContainsFunc(defs, func(d *viewDefinition) bool { return d.workspaceModFiles.Contains(uri) }) {
 			return nil
 		}
+		if src, err := os.ReadFile(path); err == nil && keepsOut(path, src) {
+			return nil
+		}
 		b, err := s.semadexModule(ctx, v, uri)
 		if b != nil {
 			defs = append(defs, b.def)
@@ -356,6 +359,26 @@ func (s *Session) SemadexOtherModules(ctx context.Context, v *View, views []*Vie
 		return err
 	})
 	return out, err
+}
+
+// ErrKeptOut is why nothing of a folder with an empty go.mod loads.
+var ErrKeptOut = errors.New("the empty go.mod of this folder keeps it out of every build, so only the syntax of its files is checked")
+
+func semadexError(msg string) error {
+	if msg == ErrKeptOut.Error() {
+		return ErrKeptOut
+	}
+	return errors.New(msg)
+}
+
+// keepsOut reports whether a go.mod says nothing. Projects put such a file into a folder to keep it out
+// of the module around it; it is no module itself.
+func keepsOut(path string, src []byte) bool {
+	f, err := modfile.Parse(path, src, nil)
+	return err == nil && !slices.ContainsFunc(f.Syntax.Stmt, func(e modfile.Expr) bool {
+		_, comment := e.(*modfile.CommentBlock)
+		return !comment
+	})
 }
 
 // SemadexNeighbours returns the other modules of the repository that use this one, or that it uses,
@@ -723,7 +746,7 @@ func (d *viewDefinition) semadexEnv(path string, content []byte) map[string]stri
 // semadexKnownTag reports whether the go command sets the tag by itself.
 func semadexKnownTag(tag string) bool {
 	switch tag {
-	case "cgo", "gc", "gccgo", "unix", "ignore",
+	case "cgo", "gc", "gccgo", "unix", "ignore", "nobuild",
 		// Other compilers, with a runtime of their own.
 		"tinygo", "tamago", "noos", "tailscale_go", "compiler_bootstrap",
 		// Systems and processors that Go knows by name only.
