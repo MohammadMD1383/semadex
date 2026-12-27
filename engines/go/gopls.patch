@@ -1792,6 +1792,34 @@ index fe318ab..91b5eb8 100644
  		if err != nil {
  			return err
  		}
+diff --git a/internal/server/completion.go b/internal/server/completion.go
+index 18653bb..c0d2d7c 100644
+--- a/internal/server/completion.go
++++ b/internal/server/completion.go
+@@ -9,6 +9,7 @@ import (
+ 	"fmt"
+ 	"strings"
+ 
++	"golang.org/x/tools/gopls/internal/cache"
+ 	"golang.org/x/tools/gopls/internal/file"
+ 	"golang.org/x/tools/gopls/internal/golang"
+ 	"golang.org/x/tools/gopls/internal/golang/completion"
+@@ -45,7 +46,14 @@ func (s *server) Completion(ctx context.Context, params *protocol.CompletionPara
+ 	var surrounding *completion.Selection
+ 	switch snapshot.FileKind(fh) {
+ 	case file.Go:
+-		candidates, surrounding, err = completion.Completion(ctx, snapshot, fh, pos, params.Context)
++		var in *cache.Snapshot // semadex
++		var release func()
++		in, fh, release, err = finishedLine(ctx, snapshot, fh, pos)
++		defer release()
++		if err != nil {
++			break
++		}
++		candidates, surrounding, err = completion.Completion(ctx, in, fh, pos, params.Context)
+ 	case file.Mod:
+ 		candidates, surrounding = nil, nil
+ 	case file.Work:
 diff --git a/internal/server/definition.go b/internal/server/definition.go
 index bc02325..66eafe3 100644
 --- a/internal/server/definition.go
@@ -2141,7 +2169,7 @@ index 24656ce..7902786 100644
  	return notImplemented("WillSave")
  }
 diff --git a/internal/settings/analysis.go b/internal/settings/analysis.go
-index 470239d..60d1141 100644
+index 470239d..3a318a9 100644
 --- a/internal/settings/analysis.go
 +++ b/internal/settings/analysis.go
 @@ -22,6 +22,7 @@ import (
@@ -2152,21 +2180,23 @@ index 470239d..60d1141 100644
  	"golang.org/x/tools/gopls/internal/analysis/fillreturns"
  	"golang.org/x/tools/gopls/internal/analysis/infertypeargs"
  	"golang.org/x/tools/gopls/internal/analysis/maprange"
-@@ -32,6 +33,8 @@ import (
+@@ -32,6 +33,9 @@ import (
  	"golang.org/x/tools/gopls/internal/analysis/simplifycompositelit"
  	"golang.org/x/tools/gopls/internal/analysis/simplifyrange"
  	"golang.org/x/tools/gopls/internal/analysis/simplifyslice"
 +	"golang.org/x/tools/gopls/internal/analysis/sqlargs"
++	"golang.org/x/tools/gopls/internal/analysis/testsignature"
 +	"golang.org/x/tools/gopls/internal/analysis/unclosed"
  	"golang.org/x/tools/gopls/internal/analysis/unusedfunc"
  	"golang.org/x/tools/gopls/internal/analysis/unusedparams"
  	"golang.org/x/tools/gopls/internal/analysis/unusedvariable"
-@@ -203,6 +206,9 @@ func initAnalyzers() (res []*Analyzer) {
+@@ -203,6 +207,10 @@ func initAnalyzers() (res []*Analyzer) {
  		// other simplifiers
  		{analyzer: infertypeargs.Analyzer, severity: protocol.SeverityInformation},
  		{analyzer: maprange.Analyzer, severity: protocol.SeverityHint},
 +		{analyzer: unclosed.Analyzer},
 +		{analyzer: failed.Analyzer},
++		{analyzer: testsignature.Analyzer, severity: protocol.SeverityError},
 +		{analyzer: sqlargs.Analyzer},
  		{analyzer: unusedparams.Analyzer, severity: protocol.SeverityInformation},
  		{analyzer: unusedfunc.Analyzer, severity: protocol.SeverityInformation},
