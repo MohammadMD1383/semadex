@@ -466,12 +466,16 @@ pub fn uses(f: &mut File, statements: &[P<Node>]) -> (Facts, Vec<&'static str>) 
 
 /// Whether the code reads a variable or class while its file is being loaded.
 fn when_loaded(facts: &Facts, statements: &[P<Node>], symbol: P<Symbol>) -> bool {
+    let lazy = symbol.flags().intersects(SymbolFlags::Function) || !symbol.flags().intersects(SymbolFlags::Value);
+    !lazy && is_early(facts, statements, symbol)
+}
+
+fn is_early(facts: &Facts, statements: &[P<Node>], symbol: P<Symbol>) -> bool {
     let extended = |n: P<Node>| {
         let base = |c: P<Node>| ast::is_class_like(c) && statements.contains(&c) && ast::get_class_extends_heritage_element(c).is_some_and(|b| b.contains(Some(n)));
         ast::find_ancestor(n, base).is_some()
     };
-    let lazy = symbol.flags().intersects(SymbolFlags::Function) || !symbol.flags().intersects(SymbolFlags::Value);
-    !lazy && facts.of_symbol(symbol).any(|u| (!u.nested || extended(u.node)) && !ast::is_part_of_type_node(u.node))
+    facts.of_symbol(symbol).any(|u| (!u.nested || extended(u.node)) && !ast::is_part_of_type_node(u.node))
 }
 
 struct Files {
@@ -889,6 +893,18 @@ fn receive(f: &mut File, names: &[(String, bool)], old: &Path, parts: &Files) ->
         }
     }
     add_imports(f, &parts.imports, &mut edits)?;
+    // `class A extends B` needs the `B` that comes to stand above it.
+    let symbols: Vec<P<Symbol>> = own.iter().flat_map(|s| specifiers(*s)).filter(|e| names.iter().any(|(n, _)| n == imported_name(**e))).filter_map(|e| e.name()).filter_map(|n| f.checker.get_symbol_at_location_exported(n)).collect();
+    let code: Vec<P<Node>> = own.iter().copied().filter(|s| s.kind() != Kind::ImportDeclaration).collect();
+    let early = code.iter().copied().find(|s| {
+        let (used, _) = uses(f, &[*s]);
+        symbols.iter().any(|x| !f.checker.skip_alias(*x).flags().intersects(SymbolFlags::Function) && is_early(&used, &[*s], *x))
+    });
+    if let Some(s) = early {
+        let at = above(f, s);
+        edits.push(Edit { at: at..at, text: format!("{}\n\n", parts.code.trim_end()) });
+        return Ok(edits);
+    }
     let end = f.text.trim_end().len();
     let gap = if end == 0 { "" } else { "\n\n" };
     edits.push(Edit { at: end..f.text.len(), text: format!("{gap}{}\n", parts.code.trim_end()) });

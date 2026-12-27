@@ -2,6 +2,7 @@
 //! running tsrs session, and build their edits from the source text, so that comments and layout
 //! stay as they were.
 
+mod certain;
 mod convert;
 mod exports;
 mod extract;
@@ -12,12 +13,14 @@ mod inline;
 mod inline_function;
 mod invert;
 mod lint;
+mod loading;
 mod lower;
 mod members;
 mod modules;
 mod moving;
 pub use moving::package;
 mod order;
+mod overloads;
 mod pattern;
 pub mod plain;
 mod project;
@@ -99,7 +102,7 @@ impl File<'_> {
         offset(n.end())
     }
 
-    fn slice(&self, n: P<Node>) -> &'static str {
+    pub fn slice(&self, n: P<Node>) -> &'static str {
         &self.text[self.start(n)..self.end(n)]
     }
 
@@ -167,7 +170,9 @@ impl File<'_> {
     /// Without semicolons a line that begins with one of these goes on from the line above.
     fn semicolon_before(&self, n: P<Node>, code: &str) -> &'static str {
         let start = self.start(n);
-        let begins = tsrs_ast::find_ancestor(n, |n| n.kind() == Kind::ExpressionStatement).is_some_and(|s| self.start(s) == start);
+        // After `if (a)` or `else` a semicolon would be the whole body.
+        let in_list = |s: P<Node>| s.parent().is_some_and(|p| matches!(p.kind(), Kind::Block | Kind::SourceFile | Kind::ModuleBlock | Kind::CaseClause | Kind::DefaultClause));
+        let begins = tsrs_ast::find_ancestor(n, |n| n.kind() == Kind::ExpressionStatement).is_some_and(|s| self.start(s) == start && in_list(s));
         let before = self.text[..start].trim_end();
         let open = !before.is_empty() && !before.ends_with([';', '{']);
         if begins && open && code.starts_with(['(', '[', '`', '/', '+', '-']) { ";" } else { "" }
@@ -266,6 +271,7 @@ fn all(f: &mut File, range: Range<usize>, name: Option<&str>) -> Vec<Refactoring
     add(&mut || moving::offered(f, &range).into_iter().collect());
     add(&mut || project::offered(f, &range, name));
     add(&mut || convert::offered(f, &range, name));
+    add(&mut || overloads::offered(f, &range).into_iter().collect());
     add(&mut || exports::offered(f, &range, name).into_iter().collect());
     add(&mut || rewrite::offered(f, &range));
     add(&mut || members::of_name(f, &range, name));
@@ -385,6 +391,14 @@ pub fn offer(e: &Engine, p: &Value) -> Answer {
 
 /// The edit of a refactoring offered before. `None` when the action is one of tsrs.
 pub fn resolve(e: &Engine, action: &Value) -> Option<Answer> {
+    let answer = resolved(e, action)?;
+    Some(answer.and_then(|a| match loading::new_circle(e, &a["edit"]) {
+        Some(why) => Err(failure(why)),
+        None => Ok(a),
+    }))
+}
+
+fn resolved(e: &Engine, action: &Value) -> Option<Answer> {
     let data = &action["data"];
     let (id, uri) = (data["refactoring"].as_str()?, data["uri"].as_str()?);
     if id == moving::ID {

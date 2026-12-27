@@ -4,6 +4,7 @@
 
 use super::fixes::at;
 use super::inline::{parentheses, reads};
+use super::order;
 use super::project::{Changed, Usages, call_of, deletion, edited, function_of, name_at, own_parameters, removal};
 use super::scope::{self, Facts, visible};
 use super::{Edit, File, Refusal, bytes, with_file};
@@ -332,7 +333,7 @@ impl Inlined {
         for (i, (symbol, uses)) in parameters.iter().enumerate() {
             let a = arguments.get(i).copied();
             let once = uses.len() == 1 && !uses[0].nested && scope::is_pure(value) && always(uses[0].node, value);
-            let pure = a.is_none_or(scope::is_pure);
+            let pure = a.is_none_or(|a| scope::is_pure(a) && !order::has_getter(f, a));
             if !pure && !once && !forwards {
                 return Err(format!("the argument for `{}` on line {line} has to be computed once, and first", symbol.name()));
             }
@@ -475,7 +476,7 @@ impl Inlined {
             }
             Place::Return(_) if !kept.last().is_some_and(|s| scope::exits(*s)) && !scope::is_last_in_function(s) => c.lines.push(format!("return{semi}")),
             Place::Statement(_) if !self.early => {
-                if let Some(r) = self.result.filter(|r| !scope::is_pure(*r) && !reads(*r)) {
+                if let Some(r) = self.result.filter(|r| !order::can_go(f, *r)) {
                     let code = self.expression_alone(f, &c, &inner);
                     let code = if code.starts_with('{') || r.kind() == Kind::FunctionExpression || code.starts_with("function") || code.starts_with("class") { format!("({code})") } else { code };
                     c.lines.push(format!("{code}{semi}"));
@@ -586,7 +587,7 @@ impl Inlined {
             };
             let key = key?;
             match wanted.iter().position(|(k, _)| *k == key.text()) {
-                None if scope::is_pure(value) || reads(value) => {}
+                None if order::can_go(f, value) => {}
                 None => return None,
                 Some(i) => {
                     let (_, name) = wanted.remove(i);
@@ -722,7 +723,11 @@ impl Inlined {
                 let written = uses.iter().any(|u| u.write);
                 if uses.is_empty() {
                     let does = if rest(p) { arguments.iter().skip(i).copied().collect() } else { given.into_iter().collect::<Vec<_>>() };
-                    c.lines.extend(does.into_iter().filter(|a| !scope::is_pure(*a) && !reads(*a)).map(|a| format!("{}{}", f.slice(a), f.semi)));
+                    for a in does {
+                        if !order::can_go(f, a) {
+                            c.lines.push(format!("{}{}", f.slice(a), f.semi));
+                        }
+                    }
                     continue;
                 }
                 let needs_name = |f: &File, u: P<Node>| {
@@ -763,7 +768,7 @@ impl Inlined {
             self.declare(f, c, call, p, i, if written { "let" } else { "const" }, &pattern, value)?;
         }
         for a in arguments.iter().skip(self.parameters.len()).filter(|_| !self.parameters.last().is_some_and(|p| rest(*p))) {
-            if !scope::is_pure(*a) && !reads(*a) {
+            if !order::can_go(f, *a) {
                 c.lines.push(format!("{}{}", f.slice(*a), f.semi));
             }
         }

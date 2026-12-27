@@ -105,6 +105,13 @@ struct Source {
     names: Vec<String>,
     /// Files of modules that only tests are built with, by the module's path.
     test_modules: Vec<String>,
+    /// The modules declared here, and whether each is `pub`.
+    modules: Vec<(String, bool)>,
+    /// What `pub use` passes on by its name, and the modules of which it passes on everything.
+    passed_on: Vec<String>,
+    wholly: Vec<String>,
+    /// Where an `impl` names its trait. The conditions before it name traits as well.
+    implemented: HashMap<usize, Place>,
 }
 
 pub struct Graph {
@@ -118,6 +125,10 @@ pub struct Graph {
     words: BTreeMap<(usize, usize), (usize, u32)>,
     targets: Vec<cargo::Target>,
     unread: Vec<PathBuf>,
+    /// Macro calls whose tests are items of their own here.
+    split: HashSet<usize>,
+    /// Items of private modules that no `pub use` passes on.
+    hidden: HashSet<usize>,
 }
 
 fn place(p: proc_macro2::LineColumn) -> Place {
@@ -230,6 +241,7 @@ impl Reader<'_> {
             let full = |n: &syn::Ident| format!("{path}{n}");
             match i {
                 syn::Item::Mod(x) => {
+                    self.source.modules.push((full(&x.ident), is_public(&x.vis)));
                     if let Some((_, items)) = &x.content {
                         self.items(items, &format!("{path}{}::", x.ident), m);
                     } else if m.for_tests {
@@ -245,6 +257,9 @@ impl Reader<'_> {
                 }
                 syn::Item::Use(x) => {
                     self.other_names(&x.tree);
+                    if is_public(&x.vis) {
+                        self.passed_on(&x.tree, "");
+                    }
                     continue;
                 }
                 syn::Item::ExternCrate(_) => continue,
@@ -297,6 +312,9 @@ impl Reader<'_> {
                     let short = of.split('<').next().unwrap_or("").trim_start_matches('&').to_owned();
                     let what = if x.trait_.is_some() { "impl of a trait" } else { "impl" };
                     let n = self.add(i, format!("{path}{short}"), x.impl_token.span, what, Kind::Impl, false, m, None);
+                    if let Some(of) = x.trait_.as_ref().and_then(|(path, _)| path.segments.last()) {
+                        self.source.implemented.insert(n, place(of.ident.span().start()));
+                    }
                     for f in &x.items {
                         let (attrs, vis, ident, what) = match f {
                             syn::ImplItem::Fn(f) => (&f.attrs, &f.vis, &f.sig.ident, "method"),
@@ -313,6 +331,13 @@ impl Reader<'_> {
                     if let Some(items) = moving::items_in(x) {
                         self.items(&items, path, m);
                         continue;
+                    }
+                    let tokens = x.mac.tokens.to_string();
+                    let all = || tokens.split(|c| !text::is_name_char(c)).filter(|w| !w.is_empty());
+                    if all().any(|w| w == "pub") {
+                        // It may pass on or declare anything that it names.
+                        self.source.passed_on.extend(all().map(str::to_owned));
+                        self.source.wholly.extend(all().filter(|w| !matches!(*w, "self" | "super" | "crate")).map(str::to_owned));
                     }
                     if let Some(n) = &x.ident {
                         let exported = x.attrs.iter().any(|a| a.path().is_ident("macro_export"));
@@ -350,6 +375,17 @@ impl Reader<'_> {
         }
     }
 
+    fn passed_on(&mut self, t: &syn::UseTree, of: &str) {
+        match t {
+            syn::UseTree::Path(p) => self.passed_on(&p.tree, &p.ident.to_string()),
+            syn::UseTree::Group(g) => g.items.iter().for_each(|t| self.passed_on(t, of)),
+            syn::UseTree::Name(n) if n.ident == "self" => self.source.passed_on.push(of.to_owned()),
+            syn::UseTree::Name(n) => self.source.passed_on.push(n.ident.to_string()),
+            syn::UseTree::Rename(r) => self.source.passed_on.push(r.ident.to_string()),
+            syn::UseTree::Glob(_) => self.source.wholly.push(of.to_owned()),
+        }
+    }
+
     fn words(&mut self, tokens: TokenStream, in_macro: bool) {
         let all: Vec<TokenTree> = tokens.into_iter().collect();
         let is = |i: usize, c: char| matches!(all.get(i), Some(TokenTree::Punct(p)) if p.as_char() == c);
@@ -357,6 +393,10 @@ impl Reader<'_> {
             match t {
                 // `#[cfg(feature = "net")]` names nothing.
                 TokenTree::Group(g) if i > 0 && is(i - 1, '#') && of_compiler(g) => {}
+                TokenTree::Group(g) if i > 0 && is(i - 1, '#') => {
+                    self.words(g.stream(), in_macro);
+                    self.named_in_attribute(g.stream());
+                }
                 TokenTree::Group(g) => {
                     let named = i > 1 && is(i - 2, '!') || i > 0 && is(i - 1, '!');
                     self.words(g.stream(), in_macro || named);
@@ -379,9 +419,50 @@ impl Reader<'_> {
                         bang,
                     });
                 }
+                // `"{LIMIT}"`. A variable, which is far more common there, is no item.
+                TokenTree::Literal(l) if in_macro => {
+                    let text = l.to_string();
+                    for part in text.split('{').skip(1) {
+                        let end = part.find(|c| !text::is_name_char(c)).unwrap_or(part.len());
+                        if part[..end].starts_with(char::is_uppercase) && part[end..].starts_with(['}', ':']) {
+                            self.word_in_text(&part[..end], l);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
+    }
+
+    /// `#[serde(serialize_with = "keyed::serialize", with = "timestamps")]`: what the code that a derive makes calls.
+    fn named_in_attribute(&mut self, tokens: TokenStream) {
+        let all: Vec<TokenTree> = tokens.into_iter().collect();
+        for (i, t) in all.iter().enumerate() {
+            match t {
+                TokenTree::Group(g) => self.named_in_attribute(g.stream()),
+                TokenTree::Literal(l) if i > 1 => {
+                    let key = all[i - 2].to_string();
+                    let is_given = matches!(&all[i - 1], TokenTree::Punct(p) if p.as_char() == '=');
+                    let text = l.to_string();
+                    let path = text.trim_matches('"');
+                    let is_path = !path.is_empty() && path.chars().all(|c| text::is_name_char(c) || c == ':');
+                    if !is_given || !is_path || ["rename", "rename_all", "alias", "tag", "content", "name", "about"].contains(&key.as_str())
+                    {
+                        continue;
+                    }
+                    path.split("::").for_each(|w| self.word_in_text(w, l));
+                    if key == "with" {
+                        ["serialize", "deserialize"].iter().for_each(|w| self.word_in_text(w, l));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn word_in_text(&mut self, w: &str, l: &proc_macro2::Literal) {
+        let at = place(l.span().start());
+        self.source.words.push(Word { at, text: w.to_owned(), in_macro: true, item_like: true, bang: false });
     }
 }
 
@@ -429,8 +510,12 @@ impl Graph {
             nodes,
             targets: cargo::targets(root),
             unread,
+            split: HashSet::new(),
+            hidden: HashSet::new(),
         };
         g.link(e, &sources)?;
+        g.written_tests(e, &sources)?;
+        g.hidden = g.hidden(&sources);
         g.keep_to_packages(&cargo::within_reach(root));
         Ok(g)
     }
@@ -473,6 +558,13 @@ impl Graph {
             for (w, d) in words.iter().zip(a["definitions"].as_array().into_iter().flatten()) {
                 let from = self.at(&by_file, file, w.at);
                 let number = |i: usize| d[i].as_u64().unwrap_or(0) as u32;
+                if let (false, true, Some(from)) = (d.is_array(), w.in_macro, from)
+                    && w.at == self.nodes[from].at
+                    && self.nodes[from].kind != Kind::Call
+                {
+                    self.nodes[from].built = false;
+                    continue;
+                }
                 if let (true, Some(from)) = (w.in_macro && w.item_like, from) {
                     // One macro can use several of one name.
                     self.perhaps[from].extend(named(w));
@@ -508,7 +600,7 @@ impl Graph {
                     if self.nodes[from].kind == Kind::Impl && self.nodes[to].kind != Kind::Impl {
                         // Named in the head of an `impl`: that belongs to the type and to the trait.
                         self.uses[to].insert(from);
-                        if self.nodes[to].kind == Kind::Trait && self.nodes[from].what != "impl" {
+                        if self.nodes[to].kind == Kind::Trait && s.implemented.get(&from) == Some(&w.at) {
                             known_trait.entry(from).or_insert(to);
                         }
                     }
@@ -553,6 +645,8 @@ impl Graph {
                     .take_while(|m| *m == *t || self.nodes[*m].parent == Some(*t))
                     .find(|m| self.nodes[*m].name.ends_with(&format!("::{last}")))
             });
+            // Who calls this one calls what the trait declares.
+            self.uses[n].extend(declared);
             // Who calls the trait's method may call this one. A trait of a library is called from there.
             self.uses[declared.unwrap_or(p)].insert(n);
         }
@@ -564,6 +658,118 @@ impl Graph {
                 let own: Vec<usize> =
                     mains.iter().filter(|m| self.package(self.nodes[**m].file).map(|t| &t.package) == package.as_ref()).copied().collect();
                 self.uses[n].extend(own);
+            }
+        }
+        Ok(())
+    }
+
+    /// The items that nobody outside of their package can name.
+    fn hidden(&self, sources: &[Source]) -> HashSet<usize> {
+        let module = |f: usize| {
+            let package = self.package(f).map_or("", |t| t.package_name.as_str());
+            let path = early::module_of(&self.files[f], &self.targets);
+            (package.to_owned(), path.split("::").skip(1).map(|m| format!("{m}::")).collect::<String>())
+        };
+        let mut private: HashMap<(String, String), bool> = HashMap::new();
+        for (f, s) in sources.iter().enumerate() {
+            let (package, path) = module(f);
+            for (name, public) in &s.modules {
+                *private.entry((package.clone(), format!("{path}{name}"))).or_insert(true) &= !public;
+            }
+        }
+        let named: HashSet<&str> = sources.iter().flat_map(|s| s.passed_on.iter().map(String::as_str)).collect();
+        let wholly: HashSet<&str> = sources.iter().flat_map(|s| s.wholly.iter().map(String::as_str)).collect();
+        if ["", "self", "super", "crate"].iter().any(|n| wholly.contains(n)) {
+            return HashSet::new();
+        }
+        let modules: Vec<(String, String)> = (0..self.files.len()).map(module).collect();
+        let is_hidden = |n: &usize| {
+            // `#[macro_export]` puts a macro at the root of its crate.
+            if self.nodes[*n].kind == Kind::Macro {
+                return false;
+            }
+            let (package, path) = &modules[self.nodes[*n].file];
+            let whole = format!("{path}{}", self.nodes[*n].name);
+            let parts: Vec<&str> = whole.split("::").collect();
+            let mut behind = false;
+            for (i, part) in parts.iter().enumerate() {
+                let is_private = private.get(&(package.clone(), parts[..=i].join("::"))) == Some(&true);
+                behind |= is_private;
+                // What is passed on is no longer behind the doors before it.
+                if named.contains(part) || wholly.contains(part) {
+                    behind = false;
+                }
+            }
+            behind
+        };
+        (0..self.nodes.len()).filter(is_hidden).collect()
+    }
+
+    /// The tests that macro calls write, each as an item of its own. The index declares them where the call names them.
+    fn written_tests(&mut self, e: &Engine, sources: &[Source]) -> Result<(), Value> {
+        let ridx = e.ridx()?;
+        for call in (0..self.nodes.len()).filter(|&n| self.nodes[n].kind == Kind::Call && self.is_test(n)).collect::<Vec<_>>() {
+            let (file, from, to) = (self.nodes[call].file, self.nodes[call].from, self.nodes[call].to);
+            let words: Vec<&Word> = sources[file].words.iter().filter(|w| from <= w.at && w.at < to && !w.bang).collect();
+            let uri = text::uri(&self.files[file]);
+            let places: Vec<Value> = words.iter().map(|w| json!([w.at.0, w.at.1])).collect();
+            let a = ridx.request("ridx/definitions", json!({"textDocument": {"uri": uri}, "places": places}), LIMIT)?;
+            let here = |d: &Value| {
+                let known = d[0].as_u64().and_then(|f| a["files"][f as usize].as_str());
+                known.is_some_and(|f| Path::new(f) == self.files[file])
+            };
+            let mut made: Vec<(String, Place)> = Vec::new();
+            for (w, d) in words.iter().zip(a["definitions"].as_array().into_iter().flatten()) {
+                let itself = here(d) && d[1].as_u64() == Some(w.at.0.into()) && d[2].as_u64() == Some(w.at.1.into());
+                if !itself || made.iter().any(|(n, _)| *n == w.text) {
+                    continue;
+                }
+                let ask = json!({"query": format!("{}#*", w.text)});
+                let known = ridx.request("workspace/symbol", ask, LIMIT)?;
+                let is_made = |s: &Value| {
+                    let start = &s["location"]["range"]["start"];
+                    s["name"] == json!(w.text)
+                        && s["kind"] == json!(12)
+                        && s["location"]["uri"] == json!(uri)
+                        && start["line"] == json!(w.at.0 - 1)
+                };
+                if known.as_array().into_iter().flatten().any(is_made) {
+                    made.push((w.text.clone(), w.at));
+                }
+            }
+            let module = self.nodes[call].name.rsplit_once("::").map(|(m, _)| format!("{m}::")).unwrap_or_default();
+            if !made.is_empty() {
+                self.split.insert(call);
+                if let Some(w) = sources[file].words.iter().find(|w| from <= w.at && w.at < to && w.bang) {
+                    self.nodes[call].name = format!("{module}{}!", w.text);
+                }
+            }
+            for (i, (name, at)) in made.iter().enumerate() {
+                let end = match made.get(i + 1) {
+                    Some((_, next)) if next.0 > at.0 => (next.0 - 1, u32::MAX),
+                    Some((_, next)) => *next,
+                    None => to,
+                };
+                let own = Node {
+                    file,
+                    name: format!("{module}{name}"),
+                    what: "function",
+                    kind: Kind::Item,
+                    from: *at,
+                    to: end,
+                    at: *at,
+                    parent: Some(call),
+                    public: false,
+                    test: true,
+                    for_tests: true,
+                    root: false,
+                    allowed: false,
+                    launches: false,
+                    built: true,
+                };
+                self.nodes.push(own);
+                self.uses.push(BTreeSet::from([call]));
+                self.perhaps.push(BTreeSet::new());
             }
         }
         Ok(())
@@ -612,7 +818,7 @@ impl Graph {
 
     fn is_test(&self, n: usize) -> bool {
         let x = &self.nodes[n];
-        x.test || x.kind == Kind::Call && (x.for_tests || self.of_tests(x.file))
+        x.test || x.kind == Kind::Call && (x.for_tests || self.of_tests(x.file)) && !self.split.contains(&n)
     }
 
     /// All that some items use, directly or not. `along` can be the uses, or the users.
@@ -746,6 +952,26 @@ fn shown(e: &Engine, f: &Path) -> String {
 }
 
 impl Graph {
+    /// What others can reach of the libraries: what is offered, what that uses, and the public methods of all these types,
+    /// also of those that only the signature of a function gives away.
+    fn api(&self, offered: &dyn Fn(usize) -> bool) -> HashSet<usize> {
+        let mut api = Graph::reach(&self.uses, (0..self.nodes.len()).filter(|&n| offered(n)));
+        loop {
+            let given = |n: &usize| {
+                let x = &self.nodes[*n];
+                x.public
+                    && !api.contains(n)
+                    && self.hidden.contains(n)
+                    && x.parent.is_some_and(|p| self.uses[p].iter().any(|t| api.contains(t) && self.uses[*t].contains(&p)))
+            };
+            let more: Vec<usize> = (0..self.nodes.len()).filter(given).collect();
+            if more.is_empty() {
+                return api;
+            }
+            api.extend(Graph::reach(&self.uses, more));
+        }
+    }
+
     fn unused(&self, e: &Engine, root: &Path, paths: &[PathBuf], public: bool) -> Value {
         let all = 0..self.nodes.len();
         let private: HashSet<PathBuf> = self.targets.iter().filter(|t| !t.published).map(|t| t.package.clone()).collect();
@@ -753,7 +979,10 @@ impl Graph {
         let offered = |n: usize| {
             let x = &self.nodes[n];
             let has_lib = |package: &Path| self.targets.iter().any(|t| t.package == package && t.kind == "lib");
-            x.public && !self.of_tests(x.file) && self.package(x.file).is_some_and(|t| !private.contains(&t.package) && has_lib(&t.package))
+            x.public
+                && !self.of_tests(x.file)
+                && !self.hidden.contains(&n)
+                && self.package(x.file).is_some_and(|t| !private.contains(&t.package) && has_lib(&t.package))
         };
         let is_root = |n: usize| {
             let x = &self.nodes[n];
@@ -767,10 +996,10 @@ impl Graph {
         let run = Graph::reach(&self.uses, all.clone().filter(of_program));
         let mut every = self.uses.clone();
         every.iter_mut().zip(&self.perhaps).for_each(|(a, b)| a.extend(b));
+        let api = self.api(&offered);
         // Nobody is told that something is unused while a line with its name could not be followed.
-        let maybe = Graph::reach(&every, all.clone().filter(|n| of_program(n) || offered(*n) || !self.nodes[*n].built));
+        let maybe = Graph::reach(&every, all.clone().filter(|n| of_program(n) || api.contains(n) || !self.nodes[*n].built));
         let tested = Graph::reach(&self.uses, all.clone().filter(|&n| self.is_test(n) || is_root(n) && !run.contains(&n)));
-        let api = Graph::reach(&self.uses, all.clone().filter(|&n| offered(n)));
         let is_asked = |n: usize| paths.is_empty() || paths.iter().any(|p| self.files[self.nodes[n].file].starts_with(p));
         let candidate = |n: usize| {
             let x = &self.nodes[n];
@@ -790,7 +1019,7 @@ impl Graph {
             } else {
                 vec![p]
             };
-            !owners.is_empty() && owners.iter().all(|o| !run.contains(o) && tested.contains(o) == tested.contains(&n))
+            !owners.is_empty() && owners.iter().all(|o| !run.contains(o) && !api.contains(o) && tested.contains(o) == tested.contains(&n))
         };
         let (mut nothing, mut tests, mut open, mut other, mut unsure) = (Vec::new(), Vec::new(), 0, 0, 0);
         for n in all.filter(|&n| candidate(n)) {

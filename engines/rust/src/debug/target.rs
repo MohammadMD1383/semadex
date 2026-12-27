@@ -105,6 +105,21 @@ fn parse(args: &[String]) -> Result<Asked, String> {
     Ok(a)
 }
 
+/// Settings that make Cargo keep what a debugger needs. Many projects save time with `debug = "line-tables-only"`, and
+/// then there are no variables. Where it is the default already, nothing is built again.
+fn whole(asked: &Asked) -> Vec<(String, &'static str)> {
+    let o = &asked.options;
+    let named = o.iter().zip(o.iter().skip(1)).find_map(|(a, b)| (a == "--profile").then_some(b.as_str()));
+    let named = named.or_else(|| o.iter().find_map(|a| a.strip_prefix("--profile=")));
+    let profiles = match named {
+        _ if o.iter().any(|a| a == "--release" || a == "-r") => vec!["RELEASE".to_owned()],
+        None | Some("dev" | "test") if asked.command != "bench" => vec!["DEV".into(), "TEST".into()],
+        None | Some("bench") => vec!["BENCH".into()],
+        Some(p) => vec![p.to_uppercase().replace('-', "_")],
+    };
+    profiles.iter().flat_map(|p| [(format!("CARGO_PROFILE_{p}_DEBUG"), "2"), (format!("CARGO_PROFILE_{p}_STRIP"), "none")]).collect()
+}
+
 /// Finds the program of a command, and builds it first when cargo starts it. `say` gets cargo's progress.
 pub fn find(command: &[String], cwd: &Path, env: &[(String, String)], mut say: impl FnMut(&str)) -> Result<Target, String> {
     let name = Path::new(&command[0]).file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -124,6 +139,11 @@ pub fn find(command: &[String], cwd: &Path, env: &[(String, String)], mut say: i
     let mut c = cargo::command("cargo");
     c.current_dir(cwd).envs(env.iter().filter(|(k, _)| k != "RUSTUP_TOOLCHAIN" && k != "CARGO").map(|(k, v)| (k, v)));
     c.envs(more);
+    for (k, v) in whole(&asked) {
+        if std::env::var_os(&k).is_none() && !env.iter().any(|(given, _)| *given == k) {
+            c.env(k, v);
+        }
+    }
     c.args(&asked.before).arg(if run { "build" } else { asked.command.as_str() });
     if !run {
         c.arg("--no-run");
@@ -240,6 +260,9 @@ fn one_to_test<'a>(built: &[&'a Value], asked: &Asked, cwd: &Path) -> Result<(&'
             with.push((m, count));
         }
     }
+    // Cargo names them in the order in which they got ready.
+    let place = |m: &Value| ["lib", "bin", "test"].iter().position(|k| m["target"]["kind"][0] == **k).unwrap_or(9);
+    with.sort_by_key(|(m, _)| (place(m), title(m)));
     match (&with[..], built) {
         ([], [one]) => Ok((one, None)),
         ([], []) => Err("nothing to test was built".into()),
@@ -278,6 +301,11 @@ mod tests {
         assert_eq!(a.options, ["-p", "shop", "--release", "-F", "a,b"]);
         let a = asked("run --bin x file --release");
         assert_eq!((a.options, a.words), (vec!["--bin".into(), "x".into()], vec!["file".into(), "--release".into()]));
+        let keys = |line| whole(&asked(line)).into_iter().map(|(k, _)| k).filter(|k| k.ends_with("DEBUG")).collect::<Vec<_>>();
+        assert_eq!(keys("test sums"), ["CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG"]);
+        assert_eq!(keys("run --profile=quick-dev"), ["CARGO_PROFILE_QUICK_DEV_DEBUG"]);
+        assert_eq!(keys("run -r"), ["CARGO_PROFILE_RELEASE_DEBUG"]);
+        assert_eq!(keys("bench"), ["CARGO_PROFILE_BENCH_DEBUG"]);
         assert!(parse(&["build".into()]).is_err());
         assert!(parse(&["test".into(), "--doc".into()]).is_err());
     }

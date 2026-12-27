@@ -23,6 +23,7 @@ command = ["{plugin}/bin/java-analyzer"]
 languages = { java = "java" }
 packages = true
 roots = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts", "pom.xml"]
+whole = ["settings.gradle", "settings.gradle.kts", "pom.xml: <modules>"]
 watch = ["*.gradle", "*.gradle.kts", "libs.versions.toml", "gradle.properties"]
 generated = ["build/generated", "target/generated-sources", "target/generated-test-sources"]
 exclude = ['/src/[^/]+/resources/']
@@ -37,6 +38,7 @@ command = ["{plugin}/bin/kotlin-analyzer"]
 languages = { kt = "kotlin", kts = "kotlin" }
 packages = true
 roots = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts", "pom.xml"]
+whole = ["settings.gradle", "settings.gradle.kts", "pom.xml: <modules>"]
 watch = ["*.java", "*.gradle", "libs.versions.toml", "gradle.properties"]
 generated = ["build/generated", "target/generated-sources", "target/generated-test-sources"]
 exclude = ['/src/[^/]+/resources/']

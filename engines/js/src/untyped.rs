@@ -4,6 +4,7 @@
 
 use crate::commonjs::{definitions, is_js, same};
 use crate::{Answer, Engine, text};
+use crate::refactor::{node_at, with_file};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{AssignmentExpression, AssignmentTarget, BindingProperty, Expression, ObjectMethodProperty, ObjectProperty, PropertyKey, StaticMemberExpression};
 use oxc_ast_visit::{Visit, walk};
@@ -11,6 +12,7 @@ use oxc_parser::Parser;
 use oxc_span::{SourceType, Span};
 use oxc_syntax::operator::AssignmentOperator;
 use serde_json::{Value, json};
+use tsrs_ast::Kind;
 
 #[derive(Default)]
 struct Members<'n> {
@@ -201,9 +203,28 @@ pub fn left_alone(e: &Engine, p: &Value, edited: &[Value]) -> Result<(), Value> 
     Ok(())
 }
 
+/// The variable of `const { a } = value` where the type of `value` has no `a`: tsrs looks for the property.
+fn own_declaration(e: &Engine, p: &Value) -> Result<Option<Value>, Value> {
+    let uri = p["textDocument"]["uri"].as_str().unwrap_or("");
+    let found = with_file(e, uri, |f| {
+        let at = text::offset(f.text, &p["position"]);
+        let n = node_at(f, &(at..at)).filter(|n| n.kind() == Kind::Identifier)?;
+        let binding = n.parent().filter(|b| b.kind() == Kind::BindingElement && b.name() == Some(n))?;
+        let start = f.start(binding.name()?);
+        Some(text::range(f.text, start, start + n.text().len()))
+    })?;
+    Ok(found.map(|range| json!([{"uri": uri, "range": range}])))
+}
+
 pub fn definition(e: &Engine, p: &Value) -> Answer {
     let known = e.ask("textDocument/definition", p.clone())?;
     if !(known.is_null() || known.as_array().is_some_and(Vec::is_empty)) {
+        return Ok(known);
+    }
+    if let Some(own) = own_declaration(e, p)? {
+        return Ok(own);
+    }
+    if !p["textDocument"]["uri"].as_str().is_some_and(crate::commonjs::is_js) {
         return Ok(known);
     }
     let found = declarations(e, p)?;
