@@ -88,6 +88,7 @@ fn at(p: &Value) -> At {
 pub fn refuse(ws: &Workspace, s: &Session, edit: &Value, to: &str, renames: bool) -> Result<()> {
     let mut files: HashMap<PathBuf, Changes> = HashMap::new();
     let mut places: Vec<(PathBuf, At)> = Vec::new();
+    let mut own: BTreeSet<(PathBuf, At)> = BTreeSet::new();
     let mut taken = false;
     // The file of a module that is renamed as well can't be asked about before it is there.
     if edit["documentChanges"].as_array().is_some_and(|all| all.iter().any(|c| c.get("kind").is_some())) {
@@ -104,12 +105,13 @@ pub fn refuse(ws: &Workspace, s: &Session, edit: &Value, to: &str, renames: bool
         places.extend(there.into_iter().map(|p| (path.clone(), p)));
         let edits = edits.as_array().map_or(&[][..], Vec::as_slice);
         let renamed = |e: &&Value| renames && e["newText"].as_str().is_some_and(|n| n.trim_matches('`') == to);
-        places.extend(edits.iter().filter(renamed).map(|e| (path.clone(), at(&e["range"]["start"]))));
+        own.extend(edits.iter().filter(renamed).map(|e| (path.clone(), at(&e["range"]["start"]))));
         files.insert(path, Changes::read(content, edits)?);
     }
-    if !taken || places.len() > MOST_PLACES || !s.client.supports("definitionProvider") {
+    if !taken || places.len() + own.len() > MOST_PLACES || !s.client.supports("definitionProvider") {
         return Ok(());
     }
+    places.extend(own.iter().cloned());
     places.sort();
     places.dedup();
     let begin = Instant::now();
@@ -132,13 +134,18 @@ pub fn refuse(ws: &Workspace, s: &Session, edit: &Value, to: &str, renames: bool
     };
     // `import "x"` that becomes `import y "x"` is declared where it was, or behind the new name.
     let inserted = |(path, place): &(PathBuf, At)| Some((path.clone(), files.get(path)?.behind(*place, to)?));
+    // Engines go from a declaration to the definition and back, each of them renamed.
+    let own_after: Places = own.iter().filter_map(moved).collect();
     // What each place leads to now, told as it is after the changes.
     let mut before = Vec::new();
     for (path, place) in &places {
         s.open(path)?;
         let Some(now) = leads_to(path, *place) else { continue };
         let (Some((_, new)), Some(should)) = (moved(&(path.clone(), *place)), now.iter().map(moved).collect::<Option<Places>>()) else { continue };
-        let should = should.into_iter().chain(now.iter().filter_map(inserted)).collect();
+        let mut should: Places = should.into_iter().chain(now.iter().filter_map(inserted)).collect();
+        if own.contains(&(path.clone(), *place)) {
+            should.extend(own_after.iter().cloned());
+        }
         before.push((path, *place, new, should));
     }
     let drafts: Vec<(&Path, &str)> = files.iter().map(|(p, c)| (p.as_path(), c.new.as_str())).collect();
