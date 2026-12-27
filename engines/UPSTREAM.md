@@ -42,6 +42,10 @@ List every change to engine code here, so upstream fixes can still be merged.
   project's list, because what TypeScript makes of merged interfaces depends on the order.
 - `js/vendor/tsrs_project/src/configfileregistrybuilder.rs`: a config that another one extends learns
   of new files, too.
+- `js/vendor/tsrs_project/src/snapshot.rs`, `session.rs`: what is known for auto imports is brought up
+  to date when one is asked for, not with every file that is opened or changed.
+- `js/vendor/tsrs_project/src/projectcollection.rs`: of several projects that have a file, the one
+  whose config includes it wins, then the one with the nearest config, not the first by name.
 - `php/phpantom.patch`: a way to check the whole project in one call, to tell mismatches with
   native types from those with docblocks, a cache for the calls of a long method, and a project's
   own function winning over one of an extension that is not part of PHP (`defer` of Swoole),

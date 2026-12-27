@@ -12,9 +12,9 @@ use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, Symbol};
 use tsrs_core::P;
 
 /// A file and a place in it.
-type Key = (String, usize);
+pub type Key = (String, usize);
 
-fn keys(s: P<Symbol>) -> Vec<Key> {
+pub fn keys(s: P<Symbol>) -> Vec<Key> {
     s.declarations().iter().filter_map(|d| Some((ast::get_source_file_of_node(*d)?.file_name().to_owned(), d.end().expect_source("a node of the file") as usize))).collect()
 }
 

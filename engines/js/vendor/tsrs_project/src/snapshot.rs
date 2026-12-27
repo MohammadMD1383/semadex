@@ -43,6 +43,31 @@ use crate::snapshotfs::{
 use crate::snapshothost::SnapshotHost;
 use crate::watch::WatchedFiles;
 
+// semadex: the part of `autoimport::RegistryChange` that adds up.
+#[derive(Clone, Default)]
+struct ImportChanges {
+    changed: Set<lsproto::DocumentUri>,
+    created: Set<lsproto::DocumentUri>,
+    deleted: Set<lsproto::DocumentUri>,
+    rebuilt_programs: FxHashMap<ProjectID, bool>,
+    user_preferences: Option<UserPreferences>,
+}
+
+impl ImportChanges {
+    fn and(mut self, change: &SnapshotChange, rebuilt: FxHashMap<ProjectID, bool>) -> Self {
+        self.changed.union(&change.file_changes.changed);
+        self.created.union(&change.file_changes.created);
+        self.deleted.union(&change.file_changes.deleted);
+        for (project, new_files) in rebuilt {
+            *self.rebuilt_programs.entry(project).or_default() |= new_files;
+        }
+        if change.new_config.is_some() {
+            self.user_preferences.clone_from(&change.new_config);
+        }
+        self
+    }
+}
+
 // Shared as `Arc<Snapshot>`; Go's explicit `ref`/`Deref` counts are kept (they release parse cache entries and
 // programs), the `Arc` only keeps the memory alive (docs/LSP.md "Threading model").
 pub struct Snapshot {
@@ -59,6 +84,8 @@ pub struct Snapshot {
     pub config_file_registry: Arc<ConfigFileRegistry>,
     pub(crate) auto_imports: Option<Arc<autoimport::Registry>>,
     pub(crate) auto_imports_watch: Option<Arc<WatchedFiles<FxHashMap<Path, String>>>>,
+    // semadex: what happened since `auto_imports` was made. See `import_changes`.
+    unseen_by_auto_imports: Option<Arc<ImportChanges>>,
     compiler_options_for_inferred_projects: Option<P<CompilerOptions>>,
     inferred_project_content_mappers: Vec<Mapper>,
     pub(crate) inferred_project_content_mapper_extensions: Vec<String>,
@@ -76,6 +103,11 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    // semadex: none while there are changes that it does not know, so that whoever needs it asks for it.
+    pub(crate) fn current_auto_imports(&self) -> Option<Arc<autoimport::Registry>> {
+        self.auto_imports.clone().filter(|_| self.unseen_by_auto_imports.is_none())
+    }
+
     // snapshot.go:62
     pub(crate) fn content_mapper_watch_state(&self) -> (Vec<String>, Arc<Set<Path>>) {
         self.content_mapper_watch_state
@@ -140,6 +172,7 @@ impl SnapshotHost {
             user_preferences,
             auto_imports,
             auto_imports_watch,
+            unseen_by_auto_imports: None,
             inferred_project_content_mappers: Vec::new(),
             inferred_project_content_mapper_extensions: Vec::new(),
             content_mapper_watch_state: OnceLock::new(),
@@ -887,31 +920,43 @@ impl Snapshot {
                 change.resource_request.auto_imports.path(self.use_case_sensitive_file_names());
             prepare_auto_imports_file_name = change.resource_request.auto_imports.file_name();
         }
-        let old_auto_imports = match &self.auto_imports {
-            Some(auto_imports) => Arc::clone(auto_imports),
-            None => {
-                autoimport::new_registry(Arc::clone(&store.to_path), self.user_preferences.clone())
-            }
+        // semadex: upstream brings the registry up to date with every opened file, which took more than
+        // half of the time that opening one takes in a large workspace. Nothing but a request for auto
+        // imports needs it, so the changes are kept until there is one.
+        let changes = self.unseen_by_auto_imports.as_ref().map_or_else(ImportChanges::default, |c| (**c).clone());
+        let changes = changes.and(&change, projects_with_new_program_structure);
+        let is_asked = !prepare_auto_imports.is_empty();
+        let (auto_imports, auto_imports_watch) = if is_asked {
+            let old_auto_imports = match &self.auto_imports {
+                Some(auto_imports) => Arc::clone(auto_imports),
+                None => autoimport::new_registry(
+                    Arc::clone(&store.to_path),
+                    self.user_preferences.clone(),
+                ),
+            };
+            let auto_imports = old_auto_imports.clone_registry(
+                ctx,
+                &autoimport::RegistryChange {
+                    requested_file: prepare_auto_imports,
+                    requested_file_name: prepare_auto_imports_file_name,
+                    open_files,
+                    changed: changes.changed.clone(),
+                    created: changes.created.clone(),
+                    deleted: changes.deleted.clone(),
+                    rebuilt_programs: changes.rebuilt_programs.clone(),
+                    user_preferences: changes.user_preferences.clone(),
+                },
+                &auto_import_host,
+                logger.fork("UpdateAutoImports"),
+            );
+            let watch = self
+                .auto_imports_watch
+                .as_ref()
+                .map(|w| w.clone_with(auto_imports.node_modules_directories()));
+            (Some(auto_imports), watch)
+        } else {
+            (self.auto_imports.clone(), self.auto_imports_watch.clone())
         };
-        let auto_imports = old_auto_imports.clone_registry(
-            ctx,
-            &autoimport::RegistryChange {
-                requested_file: prepare_auto_imports,
-                requested_file_name: prepare_auto_imports_file_name,
-                open_files,
-                changed: change.file_changes.changed.clone(),
-                created: change.file_changes.created.clone(),
-                deleted: change.file_changes.deleted.clone(),
-                rebuilt_programs: projects_with_new_program_structure,
-                user_preferences: change.new_config.clone(),
-            },
-            &auto_import_host,
-            logger.fork("UpdateAutoImports"),
-        );
-        let auto_imports_watch = self
-            .auto_imports_watch
-            .as_ref()
-            .map(|w| w.clone_with(auto_imports.node_modules_directories()));
 
         let (snapshot_fs, _) = fs.finalize();
         let snapshot_fs = Arc::new(snapshot_fs);
@@ -921,9 +966,10 @@ impl Snapshot {
             Arc::default(),
             compiler_options_for_inferred_projects,
             config,
-            Some(auto_imports),
+            auto_imports,
             auto_imports_watch,
         );
+        new_snapshot.unseen_by_auto_imports = (!is_asked).then(|| Arc::new(changes));
         new_snapshot.parent_id = self.id;
         new_snapshot.project_collection = project_collection;
         new_snapshot.config_file_registry = config_file_registry;
@@ -1147,7 +1193,7 @@ impl tsrs_ls::Host for Snapshot {
 
     // snapshot.go:244
     fn auto_import_registry(&self) -> Option<Arc<autoimport::Registry>> {
-        self.auto_imports.clone()
+        self.current_auto_imports()
     }
 
     // snapshot.go:305
@@ -1201,6 +1247,6 @@ impl Snapshot {
     }
 
     pub fn auto_import_registry(&self) -> Option<Arc<autoimport::Registry>> {
-        self.auto_imports.clone()
+        self.current_auto_imports()
     }
 }
