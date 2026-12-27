@@ -1311,7 +1311,7 @@ pub fn declaration_at(tree: &Value, at: (u64, u64)) -> Option<&Value> {
 }
 
 /// The symbols around a place, outermost first.
-fn declarations_at(tree: &Value, at: (u64, u64)) -> Vec<&Value> {
+pub fn declarations_at(tree: &Value, at: (u64, u64)) -> Vec<&Value> {
     let pos = |p: &Value| (p["line"].as_u64().unwrap_or(0), p["character"].as_u64().unwrap_or(0));
     let around = |s: &&Value| {
         let r = s.get("range").unwrap_or(&s["location"]["range"]);

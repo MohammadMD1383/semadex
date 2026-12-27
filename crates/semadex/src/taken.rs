@@ -9,7 +9,7 @@ use crate::edits::text_edits;
 use crate::error::{Error, Result};
 use crate::session::{self, Session};
 use crate::tokens::{self, Kind};
-use crate::workspace::Workspace;
+use crate::workspace::{self, Workspace};
 use crate::text;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -141,6 +141,107 @@ pub fn refuse(ws: &Workspace, s: &Session, edit: &Value, to: &str) -> Result<()>
     )))
 }
 
+/// Members of other types that would be one with the member declared at `start` of `file` if it were called `to`: those
+/// of the types above, which it would override, and those of the types below, which would override it. As places with
+/// their type's name.
+#[derive(Default)]
+pub struct Overrides {
+    pub above: Vec<String>,
+    pub below: Vec<String>,
+}
+
+pub fn overrides(ws: &Workspace, s: &Session, file: &Path, start: At, to: &str) -> Result<Overrides> {
+    /// Of a type with more relatives the nearest have to do.
+    const MOST_TYPES: usize = 80;
+    let begin = Instant::now();
+    let mut found = Overrides::default();
+    let symbols = |f: &Path| -> Result<Value> {
+        s.open(f)?;
+        s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(f)}}))
+    };
+    let tree = symbols(file)?;
+    let around = workspace::declarations_at(&tree, start);
+    let [.., owner, own] = around[..] else { return Ok(found) };
+    let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let member = |m: &Value| match m["kind"].as_u64() {
+        Some(6) => true,
+        // Java's fields hide each other, which the looks at usages find.
+        Some(7 | 8) => ext != "java",
+        _ => false,
+    };
+    // Classes, enums and interfaces.
+    if !s.client.supports("typeHierarchyProvider") || !member(own) || !matches!(owner["kind"].as_u64(), Some(5 | 10 | 11 | 23)) {
+        return Ok(found);
+    }
+    let private = |f: &Path, m: &Value| {
+        let content = session::read(f).unwrap_or_default();
+        text::line(&content, at(&m["selectionRange"]["start"]).0 as usize).is_some_and(|l| l.split_whitespace().any(|w| w == "private"))
+    };
+    let overloads = matches!(ext, "java" | "kt" | "kts");
+    if overloads && private(file, own) {
+        return Ok(found);
+    }
+    let types = overloads.then(|| types_of(own));
+    let ask = json!({"textDocument": {"uri": text::uri(file)}, "position": owner["selectionRange"]["start"]});
+    let first = s.query("textDocument/prepareTypeHierarchy", ask)?;
+    for (step, out) in [("typeHierarchy/supertypes", &mut found.above), ("typeHierarchy/subtypes", &mut found.below)] {
+        let mut queue: Vec<Value> = first.as_array().into_iter().flatten().take(1).cloned().collect();
+        let mut next = 0;
+        while next < queue.len() && queue.len() < MOST_TYPES && begin.elapsed() < LONGEST {
+            for t in s.query(step, json!({"item": queue[next]}))?.as_array().into_iter().flatten() {
+                let place = |t: &Value| (t["uri"].clone(), at(&t["selectionRange"]["start"]));
+                if queue.iter().any(|q| place(q) == place(t)) {
+                    continue;
+                }
+                queue.push(t.clone());
+                let (uri, start) = place(t);
+                let Some(f) = uri.as_str().and_then(text::path_of).filter(|f| f.is_file()) else { continue };
+                let tree = symbols(&f)?;
+                let Some(ty) = workspace::declaration_at(&tree, start) else { continue };
+                let same = |m: &&Value| {
+                    member(m)
+                        && workspace::last_part(workspace::name_of(m)).trim_matches('`').trim_start_matches('$') == to
+                        && types.as_ref().is_none_or(|t| *t == types_of(m) && !private(&f, m))
+                };
+                if let Some(m) = ty["children"].as_array().into_iter().flatten().find(same) {
+                    let line = at(&m["selectionRange"]["start"]).0 + 1;
+                    out.push(format!("`{to}` of `{}`, {}:{line}", workspace::last_part(workspace::name_of(ty)), ws.shown(&f)));
+                }
+            }
+            next += 1;
+        }
+    }
+    Ok(found)
+}
+
+/// The types of the parameters, from `(int a, String... b): int` or `(a: Int, b: String)`; for a property nothing.
+fn types_of(member: &Value) -> Vec<String> {
+    let detail = member["detail"].as_str().unwrap_or("");
+    let Some(inside) = detail.strip_prefix('(') else { return Vec::new() };
+    let (mut depth, mut one, mut all) = (0, String::new(), Vec::new());
+    // The arrow of a function's type closes nothing.
+    for c in inside.replace("->", "→").chars() {
+        depth += match c {
+            '(' | '<' | '[' => 1,
+            ')' | '>' | ']' => -1,
+            _ => 0,
+        };
+        if depth < 0 {
+            break;
+        }
+        if c == ',' && depth == 0 { all.push(std::mem::take(&mut one)) } else { one.push(c) }
+    }
+    all.push(one);
+    let of = |p: String| {
+        let ty = match p.split_once(": ") {
+            Some((_, ty)) => ty,
+            None => p.trim().rsplit_once(' ').map_or(p.as_str(), |(ty, _)| ty),
+        };
+        ty.trim().rsplit('.').find(|w| !w.is_empty()).unwrap_or("").replace('→', "->")
+    };
+    all.into_iter().filter(|p| !p.trim().is_empty()).map(of).collect()
+}
+
 /// Where a file has the name already.
 fn named(content: &str, path: &Path, name: &str) -> Vec<At> {
     if !content.contains(name) {
@@ -158,6 +259,14 @@ fn named(content: &str, path: &Path, name: &str) -> Vec<At> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn types_of_parameters_are_read_from_what_outlines_say() {
+        let of = |d: &str| types_of(&json!({"detail": d}));
+        assert_eq!(of("(int a, java.util.Map<K, V> b): int"), ["int", "Map<K, V>"]);
+        assert_eq!(of("(a: Int, f: (Int) -> Unit)"), ["Int", "(Int) -> Unit"]);
+        assert!(of("(): int").is_empty() && of("int").is_empty());
+    }
 
     #[test]
     fn places_move_with_the_changes_before_them() {

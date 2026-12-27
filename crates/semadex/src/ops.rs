@@ -1946,6 +1946,19 @@ impl Call<'_> {
         let mut edit = Merged::default();
         let own = ask(&s, &p, &to)?;
         taken::refuse(self.ws, &s, &own, &to)?;
+        // It is a second look: if it fails, what the engine says is the answer.
+        let relatives = || {
+            let (path, start) = self.declaration(&s, &p).ok()??;
+            let at = |k: &str| start[k].as_u64().unwrap_or(0);
+            taken::overrides(self.ws, &s, &path, (at("line"), at("character")), &to).ok()
+        };
+        if let Some(o) = relatives() {
+            if !o.below.is_empty() {
+                return Err(Error::usage(format!("nothing was changed: it would be overridden by {}", o.below.join("; "))));
+            }
+            // That may be what is wanted, such as for a name with a typing mistake.
+            self.unsure.borrow_mut().extend(o.above.iter().map(|m| format!("with its new name it overrides {m}")));
+        }
         let leaves = |edits: &Value| {
             let line = |(uri, edits): (Value, &Value)| {
                 let path = uri.as_str().and_then(text::path_of).map(|p| self.ws.real(p));
