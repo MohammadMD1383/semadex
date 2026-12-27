@@ -28,10 +28,56 @@ index 9a8fa84..baf1b9b 100644
      fn publish(&self, tcx: TyCtxt<'_>, mut record: serde_json::Value, index: &Path) {
          // The index of an installed one is made alone (`sysroot::alone`): it names types as the crate sees them that is
 diff --git a/crates/ridx-driver/src/hir_visitor.rs b/crates/ridx-driver/src/hir_visitor.rs
-index b2c1c65..7b29901 100644
+index b2c1c65..99a90a3 100644
 --- a/crates/ridx-driver/src/hir_visitor.rs
 +++ b/crates/ridx-driver/src/hir_visitor.rs
-@@ -212,6 +212,13 @@ impl<'tcx> Visitor<'tcx> for HirVisitor<'tcx> {
+@@ -130,13 +130,43 @@ impl<'tcx> HirVisitor<'tcx> {
+         }
+     }
+ 
++    /// Notes the method that an operator calls (`a + b`, `!a`, `v[0]`), at the operator. The standard library's are left out,
++    /// and so is what a derive wrote: neither stands in anyone's code.
++    fn note_operator(&mut self, expr: &hir::Expr<'_>, at: Span) {
++        let Some(asked) = self.typeck.and_then(|t| t.type_dependent_def_id(expr.hir_id)) else { return };
++        let args = self.typeck.map(|t| t.node_args(expr.hir_id)).unwrap_or_default();
++        // `a != b` and `a < b` end in the method that an `impl` has to have, and `&a == &b` in the one for what is behind.
++        let needed = match self.tcx.item_name(asked).as_str() {
++            "eq" | "ne" => Some("eq"),
++            "lt" | "le" | "gt" | "ge" => Some("partial_cmp"),
++            _ => None,
++        };
++        let is_library = |did: DefId| matches!(self.tcx.crate_name(did.krate).as_str(), "core" | "alloc" | "std");
++        let mut called = self.resolve_trait_instance(expr.hir_id, asked);
++        if let (true, Some(needed)) = (called.is_none_or(is_library), needed) {
++            let (Some(mut a), Some(mut b)) = (args.types().next(), args.types().nth(1)) else { return };
++            while let (rustc_middle::ty::Ref(_, x, _), rustc_middle::ty::Ref(_, y, _)) = (a.kind(), b.kind()) {
++                (a, b) = (*x, *y);
++            }
++            let mut all = self.tcx.associated_item_def_ids(self.tcx.parent(asked)).iter();
++            let needed = all.find(|d| self.tcx.opt_item_name(**d).is_some_and(|n| n.as_str() == needed));
++            called = needed.and_then(|d| self.resolve_with(expr.hir_id, *d, self.tcx.mk_args(&[a.into(), b.into()])));
++        }
++        let Some(called) = called else { return };
++        if !is_library(called) && !self.tcx.is_automatically_derived(self.tcx.parent(called)) {
++            self.add_ref_at(at, Res::Def(self.tcx.def_kind(called), called), true);
++        }
++    }
++
+     fn resolve_trait_instance(&self, expr_hir_id: hir::HirId, def_id: DefId) -> Option<DefId> {
++        self.resolve_with(expr_hir_id, def_id, self.typeck?.node_args(expr_hir_id))
++    }
++
++    fn resolve_with(&self, expr_hir_id: hir::HirId, def_id: DefId, args: rustc_middle::ty::GenericArgs<'tcx>) -> Option<DefId> {
+         let is_trait_item = self.tcx.opt_associated_item(def_id).map(|a| matches!(a.container, rustc_middle::ty::AssocContainer::Trait)).unwrap_or(false);
+         if !is_trait_item {
+             return None;
+         }
+-        let typeck = self.typeck?;
+-        let args = typeck.node_args(expr_hir_id);
+         // Desugared paths (`for`, `?`) record no arguments; resolving with too few panics inside a query.
+         if args.len() != self.tcx.generics_of(def_id).count() || args.has_infer() || args.has_escaping_bound_vars() || args.references_error() {
+             return None;
+@@ -212,6 +242,13 @@ impl<'tcx> Visitor<'tcx> for HirVisitor<'tcx> {
      }
  
      fn visit_path(&mut self, path: &hir::Path<'tcx>, hir_id: HirId) {
@@ -45,6 +91,28 @@ index b2c1c65..7b29901 100644
          let span = if let Some(last_seg) = path.segments.last() { last_seg.ident.span } else { path.span };
          // A trait function named by a path in a body (`From::from`, `Default::default()`) is the implementation the
          // arguments select, as for a method call. Paths a macro or a desugaring wrote (a derive's
+@@ -358,6 +395,10 @@ impl<'tcx> Visitor<'tcx> for HirVisitor<'tcx> {
+                         }
+                     }
+                 }
++                hir::ExprKind::Binary(op, ..) => self.note_operator(expr, op.span),
++                hir::ExprKind::AssignOp(op, ..) => self.note_operator(expr, op.span),
++                hir::ExprKind::Unary(..) => self.note_operator(expr, first_byte(expr.span)),
++                hir::ExprKind::Index(_, _, brackets) => self.note_operator(expr, first_byte(brackets)),
+                 _ => {}
+             }
+ 
+@@ -375,6 +416,10 @@ impl<'tcx> Visitor<'tcx> for HirVisitor<'tcx> {
+     }
+ }
+ 
++fn first_byte(span: Span) -> Span {
++    span.with_hi(span.lo() + rustc_span::BytePos(1))
++}
++
+ /// The variant a struct literal or struct pattern names: the struct's only variant, or the enum variant its path
+ /// resolves to (`Kind::Cornered { corners }`, `Self::Cornered { .. }`). `None` when the path names no variant.
+ pub(crate) fn literal_variant<'tcx>(adt: rustc_middle::ty::AdtDef<'tcx>, res: Res) -> Option<&'tcx rustc_middle::ty::VariantDef> {
 diff --git a/crates/ridx-driver/src/macro_extract.rs b/crates/ridx-driver/src/macro_extract.rs
 index 71eb5c4..da77c1a 100644
 --- a/crates/ridx-driver/src/macro_extract.rs
@@ -152,6 +220,49 @@ index 3efc127..516b6da 100644
          if let rustc_middle::ty::ClauseKind::Trait(trait_pred) = clause.kind().skip_binder() {
              let self_ty = trait_pred.self_ty();
              if let rustc_middle::ty::TyKind::Param(p) = self_ty.kind() {
+diff --git a/crates/ridx-driver/src/sysroot/cas.rs b/crates/ridx-driver/src/sysroot/cas.rs
+index 11d05c4..fd5ebe7 100644
+--- a/crates/ridx-driver/src/sysroot/cas.rs
++++ b/crates/ridx-driver/src/sysroot/cas.rs
+@@ -19,7 +19,7 @@ use super::{extract_sysroot_crate, SysrootExtractStats};
+ /// Sysroot extraction schema version salt included in `compute_sysroot_cas_key_str`.
+ /// Bump whenever the set of materialized sysroot items or v5 tables changes
+ /// (e.g. v2: `alloc::alloc::Global` and `core::alloc::Allocator` default type definitions).
+-pub const SYSROOT_SCHEMA_VERSION: u32 = 2;
++pub const SYSROOT_SCHEMA_VERSION: u32 = 3;
+ 
+ /// Computes the unique deterministic CAS key for a target triple and optional rustc version string:
+ /// `fnv1a_64(rustc version, target triple, format version, sysroot schema version, driver hash)`.
+diff --git a/crates/ridx-driver/src/sysroot/primitives.rs b/crates/ridx-driver/src/sysroot/primitives.rs
+index 4d5c6a4..1d45e0d 100644
+--- a/crates/ridx-driver/src/sysroot/primitives.rs
++++ b/crates/ridx-driver/src/sysroot/primitives.rs
+@@ -88,6 +88,25 @@ pub fn extract_primitive_inherent_impls<'tcx>(
+         }
+     }
+ 
++    // Types of one library that another gives functions: `core::io::Error::new` is written in `alloc`, `CStr::to_string_lossy` too.
++    for &src_cnum in tcx.crates(()) {
++        if src_cnum == cnum || !matches!(tcx.crate_name(src_cnum).as_str(), "core" | "alloc" | "std") {
++            continue;
++        }
++        let mut types = HashSet::new();
++        for &trait_impl in tcx.trait_impls_in_crate(src_cnum) {
++            let Some(adt) = tcx.type_of(trait_impl).skip_binder().ty_adt_def().filter(|adt| adt.did().krate == src_cnum && types.insert(adt.did())) else {
++                continue;
++            };
++            for &impl_did in tcx.incoherent_impls(SimplifiedType::Adt(adt.did())) {
++                if impl_did.krate == cnum {
++                    collector.register_impl(impl_did);
++                    extract_incoherent_assoc_defs(tcx, impl_did, &compiler_path(tcx, adt.did()), writer, visited, collector, sysroot_src);
++                }
++            }
++        }
++    }
++
+     // Remaining non-ADT incoherent buckets (`!`, `dyn Send + Sync`, `&T`, `&mut T`, tuples, `fn` pointers)
+     let mut extra_buckets = vec![SimplifiedType::Never, SimplifiedType::MarkerTraitObject, SimplifiedType::Ref(Mutability::Not), SimplifiedType::Ref(Mutability::Mut)];
+     for arity in 0..=12 {
 diff --git a/crates/ridx-driver/src/tests/macro_defs.rs b/crates/ridx-driver/src/tests/macro_defs.rs
 index 35f629c..6bebc65 100644
 --- a/crates/ridx-driver/src/tests/macro_defs.rs
@@ -338,6 +449,43 @@ index e7f6e56..431980f 100644
          if !emitted_prelude && !no_implicit_prelude {
              if let Some(prelude_did) = std_imports_cnum.and_then(|c| resolve_edition_prelude_did(tcx, c)) {
                  let target_def = self.lower_def(prelude_did, writer);
+diff --git a/crates/ridx-driver/src/written.rs b/crates/ridx-driver/src/written.rs
+index 2b9ac8e..f619ea1 100644
+--- a/crates/ridx-driver/src/written.rs
++++ b/crates/ridx-driver/src/written.rs
+@@ -25,12 +25,17 @@ impl HirVisitor<'_> {
+         let (start, end) = (file.relative_position(span.lo()), file.relative_position(span.hi()));
+         match file.src.as_deref().and_then(|text| text.get(start.0 as usize..end.0 as usize)) {
+             Some(text) if raw_names::is_token_of(text, name.as_str()) => Written::Name,
+-            Some(text) if is_named_there && !is_macro && !self.in_derived_impl && is_name(text) => Written::OtherName,
++            Some(text) if is_named_there && !is_macro && !self.in_derived_impl && (is_name(text) || is_operator(text)) => Written::OtherName,
+             _ => Written::Unknown,
+         }
+     }
+ }
+ 
++/// Whether `text` is an operator, which calls a method without its name.
++fn is_operator(text: &str) -> bool {
++    !text.is_empty() && text.bytes().all(|b| b"+-*/%^&|<>=!~[".contains(&b))
++}
++
+ /// Whether `text` is a name that an item can have, and not one of the keywords in paths.
+ pub(crate) fn is_name(text: &str) -> bool {
+     raw_names::token_at(text, 0).is_some_and(|name| name == (0..text.len())) && !matches!(text, "Self" | "self" | "super" | "crate" | "_")
+diff --git a/crates/ridx-format/src/format.rs b/crates/ridx-format/src/format.rs
+index 52d3ae5..e2d8357 100644
+--- a/crates/ridx-format/src/format.rs
++++ b/crates/ridx-format/src/format.rs
+@@ -24,7 +24,8 @@ pub const EXTRACTOR_VERSION: &str = "0.1.0";
+ /// crate, with everything in it, under its complete path (issue #106). 5: a name that is a keyword in some editions only
+ /// without `r#` (issue #108). 6: whether a reference has the name of its target, or one that a `use … as` gives it
+ /// (issue #116), and the names in the bodies of `macro_rules!` with what they stand for (issue #148).
+-pub const EXTRACTOR_REVISION: u32 = 6;
++/// 7: calls that operators make. 8: functions that one crate of the standard library gives a type of another.
++pub const EXTRACTOR_REVISION: u32 = 8;
+ 
+ /// Whether a manifest of `format_version` can be opened: versions 3 and 4 read with empty newer tables.
+ pub fn is_readable_format_version(format_version: u32) -> bool {
 diff --git a/crates/ridx-format/src/large_unit.rs b/crates/ridx-format/src/large_unit.rs
 index 54890f8..d85a84d 100644
 --- a/crates/ridx-format/src/large_unit.rs
@@ -378,6 +526,20 @@ index 457676b..281cb5a 100644
  /// `=1` in the driver's environment: no build script or procedural macro is executed while indexing (prod-code,
  /// m=20739).
  pub const NO_BUILD_ENV: &str = "RIDX_NO_BUILD_SCRIPTS";
+diff --git a/crates/ridx-format/src/reader/name_reference.rs b/crates/ridx-format/src/reader/name_reference.rs
+index 002d71d..9ba8576 100644
+--- a/crates/ridx-format/src/reader/name_reference.rs
++++ b/crates/ridx-format/src/reader/name_reference.rs
+@@ -72,7 +72,8 @@ impl<B: AsRef<[u8]>> IndexReader<B> {
+         }
+         // A method or a field is never renamed by an import, so its use spells its name. A derive's generated call
+         // given the span of the field it was made for (`remove_many` on `name: Vec<String>`) does not.
+-        if matches!(kind, DefKind::AssocFn | DefKind::Field) {
++        // An operator calls a method without its name, and is recorded as another name of it.
++        if matches!(kind, DefKind::AssocFn | DefKind::Field) && r.written() != crate::format::Written::OtherName {
+             let span = r.span();
+             let width = span.end_col().saturating_sub(span.start_col()) as usize;
+             let len = name.strip_prefix("r#").unwrap_or(name).chars().count();
 diff --git a/crates/ridx-format/src/workspace/cursor_path.rs b/crates/ridx-format/src/workspace/cursor_path.rs
 index 6bd3bc1..32a1bdd 100644
 --- a/crates/ridx-format/src/workspace/cursor_path.rs
@@ -438,6 +600,50 @@ index 6bd3bc1..32a1bdd 100644
          let snapshot = near_index.chain(near_file).find(|p| p.is_file())?;
          std::fs::read_to_string(snapshot).ok()
      }
+diff --git a/crates/ridx-format/src/workspace/definition_at.rs b/crates/ridx-format/src/workspace/definition_at.rs
+index effd1ed..2397fb9 100644
+--- a/crates/ridx-format/src/workspace/definition_at.rs
++++ b/crates/ridx-format/src/workspace/definition_at.rs
+@@ -78,6 +78,31 @@ impl WorkspaceIndex {
+         best.map(|(def, _)| def)
+     }
+ 
++    /// The field or variant whose name is declared at the cursor. A derive that names variables after fields gives them
++    /// the field's own span (clap: `let count = ..; Self { count }`), so what is recorded there may be such a variable.
++    fn member_declared_at(&self, reader_idx: usize, file_id: u32, line: u32, col: u32, file: &str, ident: &mut Option<Option<(String, u32, u32)>>) -> Option<&DefEntry> {
++        let reader = self.readers.get(reader_idx)?;
++        let on_line = self.unit_match.defs_in_file_up_to(reader_idx, file_id, line).iter().rev().take_while(|d| d.1 == line);
++        let members = on_line.filter_map(|d| reader.definitions().get(d.2 as usize)).filter(|d| {
++            matches!(DefKind::from(d.kind), DefKind::Field | DefKind::Variant) && !d.is_macro_expansion() && d.span().contains(file_id, line, col)
++        });
++        let members: Vec<&DefEntry> = members.collect();
++        if members.is_empty() {
++            return None;
++        }
++        let (name, start, _) = ident.get_or_insert_with(|| self.cursor_ident_at(file, line, col)).as_ref()?;
++        let content = self.read_source_file(file)?;
++        let text = content.lines().nth(line.checked_sub(1)? as usize)?;
++        let is_declared = |d: &&DefEntry| {
++            // Nothing but `pub` stands before the name, no type and no other member.
++            let from = d.span().start_col();
++            let before: String = text.chars().skip(from.saturating_sub(1) as usize).take(start.saturating_sub(from) as usize).collect();
++            is_token_of(name, reader.get_str(d.name_offset())) && !before.contains([':', '{', '='])
++                && !before.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == name)
++        };
++        members.into_iter().filter(is_declared).min_by_key(|d| d.span().approximate_size())
++    }
++
+     pub(crate) fn find_indexed_definition_at<'a>(&'a self, file: &str, line: u32, col: u32) -> Option<ResolvedDefinition<'a>> {
+         let (exact, wide, fmod) = self.find_indexed_definition_candidates(file, line, col);
+         exact.or(wide).or(fmod)
+@@ -110,6 +135,7 @@ impl WorkspaceIndex {
+             let reader = &self.readers[i];
+             let inner_ref = reader.find_innermost_ref_at_file_id(fid, line, col);
+             let def_inside = inner_ref.and_then(|r| self.definition_inside_reference_at(i, fid, line, col, r));
++            let def_inside = def_inside.or_else(|| self.member_declared_at(i, fid, line, col, file, &mut cursor_ident_cache));
+             // A definition found only because its span holds the cursor (a function's whole body, a type parameter a
+             // macro wrote over its whole invocation), with no reference there.
+             let mut enclosing = false;
 diff --git a/crates/ridx-format/src/workspace/discover.rs b/crates/ridx-format/src/workspace/discover.rs
 index 9565e52..6a0b49e 100644
 --- a/crates/ridx-format/src/workspace/discover.rs
@@ -1698,6 +1904,21 @@ index 4992eee..3c247aa 100644
              added = true;
              if let Some(ws) = mr.all_workspaces().last() {
                  super::rebase_open_buffers(ws, ov);
+diff --git a/crates/ridx/src/lsp/hierarchy/call.rs b/crates/ridx/src/lsp/hierarchy/call.rs
+index 805fa95..0733955 100644
+--- a/crates/ridx/src/lsp/hierarchy/call.rs
++++ b/crates/ridx/src/lsp/hierarchy/call.rs
+@@ -128,7 +128,9 @@ pub fn handle_call_hierarchy_incoming_calls(msg: &Value, workspace: Option<&Work
+         if is_fn_declaration_name(&file_lines, span.start_line(), span.start_col()) {
+             continue;
+         }
+-        let is_call = is_call_site_in_lines(&file_lines, span.end_line(), span.end_col());
++        // No import renames a method: one with another name is an operator, which calls it.
++        let is_operator = r.kind == DefKind::AssocFn && r.written == ridx_format::format::Written::OtherName;
++        let is_call = is_operator || is_call_site_in_lines(&file_lines, span.end_line(), span.end_col());
+         if !is_call
+             && !(matches!(r.kind, DefKind::Fn | DefKind::AssocFn)
+                 && !r.is_macro_expansion
 diff --git a/crates/ridx/src/lsp/index_progress.rs b/crates/ridx/src/lsp/index_progress.rs
 index bdfcd68..daf2641 100644
 --- a/crates/ridx/src/lsp/index_progress.rs

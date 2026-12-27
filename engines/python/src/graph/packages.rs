@@ -146,11 +146,14 @@ fn of_project(g: &Graph, root: &SystemPath, whole: &SystemPath, homes: &[&System
         all
     });
     let in_strings = |m: &str| g.strings.iter().flatten().any(|s| s.strip_prefix(m).is_some_and(|r| !r.starts_with(|c: char| c == '_' || c.is_alphanumeric()))) || words.all.contains(m);
+    // `- mkautodoc` under `markdown_extensions` or `plugins`.
+    let pages = ["mkdocs.yml", "mkdocs.yaml", "docs/mkdocs.yml"].iter().filter_map(|f| std::fs::read_to_string(root.join(f).as_std_path()).ok()).collect::<String>();
+    let in_pages = |m: &str| pages.lines().any(|l| l.trim_start().strip_prefix("- ").is_some_and(|l| l.trim_end_matches(':').trim_matches(['"', '\'']) == m));
     for name in &run {
         let Some((modules, offers)) = installed.get(name) else { continue };
         let own: Vec<&String> = modules.iter().filter(|m| shared.get(m).is_none_or(|n| *n == 1)).collect();
         let is_quiet = *offers || LOADED_BY_NAME.contains(&name.as_str()) || name.starts_with("types-") || name.ends_with("-stubs") || own.is_empty();
-        if !is_quiet && !own.iter().any(|m| used.contains(*m) || in_strings(m)) {
+        if !is_quiet && !own.iter().any(|m| used.contains(*m) || in_strings(m) || in_pages(m)) {
             out.unused.push(name.clone());
         }
     }

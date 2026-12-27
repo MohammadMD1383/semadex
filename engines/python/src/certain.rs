@@ -11,7 +11,7 @@ use ruff_db::source::source_text;
 use ruff_python_ast::find_node::covering_node;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal, walk_body};
-use crate::{env, meant, moving, packages, text};
+use crate::{env, meant, moving, packages, sure, text};
 use ruff_python_ast::{self as ast, AnyNodeRef, Expr, PythonVersion, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -42,6 +42,10 @@ pub fn level(db: &ProjectDatabase, policy: &Policy, file: File, d: &Diagnostic) 
         && let Some(level) = in_notebook(db, file, range)
     {
         return level;
+    }
+    // Functions with `@cache` and `@cached_property` are kept as what they are without.
+    if name.as_str() == "missing-attribute" && [".cache_clear", ".cache_info", ".cache_parameters", ".__wrapped__"].iter().any(|a| source_text(db, file).as_str()[range].ends_with(a)) {
+        return None;
     }
     // Whoever wrote this knows what a type checker says here.
     if is_accepted(db, file, range, name.as_str()) {
@@ -74,6 +78,7 @@ pub fn level(db: &ProjectDatabase, policy: &Policy, file: File, d: &Diagnostic) 
         "lost-keyword-for-regular-parameter" => return None,
         _ => false,
     };
+    let certain = certain || is_to_work(db, file, range) && !is_never_evaluated(db, file, range) && sure::fails(db, file, range, d);
     if certain {
         return Some(Error);
     }
@@ -87,6 +92,10 @@ pub fn level(db: &ProjectDatabase, policy: &Policy, file: File, d: &Diagnostic) 
             | "missing-argument" | "unknown-argument" | "too-many-positional-arguments" | "parameter-already-assigned");
     // Of the functions that a name can stand for, one doesn't fit, and others do.
     let is_of_many = d.sub_diagnostics().iter().any(|s| s.concise_message().to_str().contains("Union variant"));
+    // `if fetch():` without the `await` is always true.
+    if name.starts_with("redundant-condition") && sure::forgotten_await(db, file, d).is_some() {
+        return Some(Warning);
+    }
     let is_doubtful = is_of_many || is_guessed && !policy.is_typed || (is_guessed || is_half_guessed) && !is_checked(db, policy, file, range)
         || name.as_str() == "missing-attribute" && is_in_mixin(db, file, range);
     Some(if is_doubtful { Severity::Info } else { d.severity().min(Warning) })
@@ -210,7 +219,7 @@ fn defines_at_run_time(source: &str) -> bool {
     source.contains("if not TYPE_CHECKING") || source.contains("if not typing.TYPE_CHECKING")
 }
 
-fn ancestors<'a>(root: AnyNodeRef<'a>, range: TextRange) -> Vec<AnyNodeRef<'a>> {
+pub fn ancestors<'a>(root: AnyNodeRef<'a>, range: TextRange) -> Vec<AnyNodeRef<'a>> {
     covering_node(root, range).ancestors().collect()
 }
 
@@ -227,7 +236,7 @@ fn is_expected(db: &ProjectDatabase, file: File, range: TextRange) -> bool {
         AnyNodeRef::ExprCall(c) => !c.func.range().contains_range(range) && fails(&c.func),
         AnyNodeRef::StmtFunctionDef(f) => is_decorated_with(parsed.syntax(), source.as_str(), &f.decorator_list, &["xfail", "raises", "expectedfailure", "expected_failure"]),
         AnyNodeRef::StmtTry(t) => {
-            let types = ["TypeError", "AttributeError", "NameError", "Exception"];
+            let types = ["TypeError", "AttributeError", "NameError", "Exception", "IndexError", "LookupError", "ValueError", "re.error", "PatternError"];
             let waits = |h: &ruff_python_ast::ExceptHandler| {
                 let h = h.as_except_handler().expect("there is one kind");
                 h.type_.as_ref().is_none_or(|t| types.iter().any(|w| source.as_str()[t.range()].contains(w)))
@@ -236,6 +245,11 @@ fn is_expected(db: &ProjectDatabase, file: File, range: TextRange) -> bool {
         }
         _ => false,
     })
+}
+
+/// Whether the code there isn't in a test that is skipped or waits for an exception.
+pub fn is_to_work(db: &ProjectDatabase, file: File, range: TextRange) -> bool {
+    !is_expected(db, file, range) && !is_skipped(db, file, range) && !is_for_a_version(db, file, range)
 }
 
 /// Asks something of the class around a place.
@@ -340,8 +354,8 @@ fn is_never_evaluated(db: &ProjectDatabase, file: File, range: TextRange) -> boo
         AnyNodeRef::StmtAnnAssign(a) => a.annotation.range().contains_range(range),
         _ => false,
     });
-    // ty looks into quoted types, and Python doesn't.
-    let quoted = above.iter().any(|n| matches!(n, AnyNodeRef::ExprStringLiteral(_)));
+    // ty looks into quoted types, and Python doesn't. A text as a whole is a value.
+    let quoted = above.iter().any(|n| matches!(n, AnyNodeRef::ExprStringLiteral(s) if s.range() != range));
     let is_local = above.iter().find_map(|n| match n {
         AnyNodeRef::StmtFunctionDef(_) => Some(true),
         AnyNodeRef::StmtClassDef(_) => Some(false),
@@ -608,6 +622,20 @@ fn is_foreign_member(db: &ProjectDatabase, file: File, range: TextRange) -> bool
     !is_known_module(db, module, member) || is_compiled_in(db, module, member) || is_beside_a_package(db, file, module)
 }
 
+/// The name of a package that a folder of the project hides: `from celery import Celery` in
+/// `examples/celery/app.py`, where celery isn't installed.
+pub fn hidden_by_a_folder(db: &ProjectDatabase, file: File, range: TextRange) -> Option<String> {
+    let program = db.program_file(file);
+    let parsed = parsed_module(db, program.python_file(db)).load(db);
+    let module = ancestors(parsed.syntax().into(), range).iter().find_map(|n| match n {
+        AnyNodeRef::StmtImportFrom(i) if i.level == 0 => i.module.as_ref().map(ToString::to_string),
+        _ => None,
+    })?;
+    let there = SemanticModel::new(db, program).resolve_module(Some(&module), 0)?;
+    let top = module.split('.').next().unwrap_or(&module);
+    (there.file(db).is_none() && is_beside_a_package(db, file, there)).then(|| package_of(top))
+}
+
 /// Whether nothing but a folder has this name, which says little: `examples/celery` makes no
 /// package `celery`, and `google` belongs to many packages.
 fn is_only_a_folder(db: &ProjectDatabase, file: File, module: Module<'_>) -> bool {
@@ -733,6 +761,13 @@ fn is_missing_everywhere(db: &ProjectDatabase, file: File, range: TextRange) -> 
     if says_other_than_it_gives(&model, parsed.syntax(), &attribute.value) || certainty::is_kept_by_descriptor(&model, &attribute.value, name) {
         return false;
     }
+    if matches!(&*attribute.value, Expr::Call(c) if sure::is_wrapped(db, &model, &c.func)) {
+        return false;
+    }
+    // A function whose call was forgotten: nothing in the project gives anything this name.
+    if certainty::is_function(&model, &attribute.value) {
+        return attribute.ctx.is_load() && !name.starts_with("__") && !together(db).given.contains(name);
+    }
     match certainty::receiver(&model, &attribute.value, &attribute.attr) {
         Receiver::Known => !may_be_of_a_subclass(db, &model, attribute),
         // A mixin uses what the classes it is mixed into have. Only tests have `self.assertEqual`.
@@ -769,7 +804,7 @@ fn is_for_subclasses(db: &ProjectDatabase, file: File, inside: &Expr, class: &st
 /// code gives something that nobody can tell the type of: `def print(…) -> str: return handler(…)`.
 fn says_other_than_it_gives(model: &SemanticModel, module: &ast::ModModule, value: &Expr) -> bool {
     match value {
-        Expr::Call(c) => certainty::gives_anything(model, &c.func),
+        Expr::Call(c) => certainty::gives(model, c) != Some(certainty::Gives::Later) && certainty::gives_anything(model, &c.func),
         // `{name: None}`, filled later.
         Expr::Subscript(_) => value.inferred_type(model).is_some_and(|t| t.is_none(model.db())),
         // Each value that the function, or else the file, gives the variable.
@@ -949,7 +984,7 @@ fn is_plain_call(db: &ProjectDatabase, file: File, range: TextRange, d: &Diagnos
     }
     // `method = staticmethod(method)` below it.
     let again = format!("{} = ", callee.name);
-    let is_replaced = source.lines().any(|l| l.trim_start().starts_with(&again))
+    let is_replaced = !callee.file.is_stub(db) && source.lines().any(|l| l.trim_start().starts_with(&again))
         || defines_at_run_time(source) && source.matches(&format!("def {}(", callee.name)).count() > 1;
     // Fields without a type, which ty doesn't know as fields.
     let has_other_fields = callee.is_class && (source.contains("attr.ib(") || source.contains("attrib("));
@@ -1039,7 +1074,7 @@ fn together(db: &dyn Db) -> Together {
     all
 }
 
-fn is_defined_again(db: &ProjectDatabase, name: &str) -> bool {
+pub fn is_defined_again(db: &ProjectDatabase, name: &str) -> bool {
     together(db).repeated.contains(name)
 }
 

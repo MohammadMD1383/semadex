@@ -456,6 +456,7 @@ fn function(db: &ProjectDatabase, s: &Source, range: TextRange) -> Result<Change
     let own_names: FxHashSet<String> = scopes::bound(s.body()).into_iter().map(|(n, _)| n).collect();
     let mut change = Change::default();
     let region = f.function.range();
+    let mut is_called = false;
     for (file, ranges) in &by_file {
         let t = Source::new(db, *file);
         let is_own = *file == s.file;
@@ -471,6 +472,7 @@ fn function(db: &ProjectDatabase, s: &Source, range: TextRange) -> Result<Change
                 None => aliases.push(*r),
             }
         }
+        is_called |= !sites.is_empty();
         // Names that the code needs, for a file that may not have them.
         let mut names: Vec<String> = Vec::new();
         for f in scopes::free(&f.function.body, s.text.as_str()).into_iter().chain(defaults(s, f.function)) {
@@ -511,6 +513,9 @@ fn function(db: &ProjectDatabase, s: &Source, range: TextRange) -> Result<Change
             edits.push(without_function(s, f.function)?);
         }
         change.add(db, *file, edits);
+    }
+    if !is_called {
+        return Err(format!("nothing in the project calls `{name}`"));
     }
     if !by_file.contains_key(&s.file) {
         change.add(db, s.file, vec![without_function(s, f.function)?]);
@@ -760,10 +765,15 @@ fn replace(s: &Source, code: &Code, is_method: bool, t: &Source, x: &Site, edits
             if let Some(g) = names.get(n)
                 && g.text != *n
             {
-                if s.str(*at) != n {
-                    return Err(format!("{}: `{n}` can't get another name there", s.place(at.start())));
-                }
-                own.push((*at, g.text.clone()));
+                let text = s.str(*at);
+                let is_import = covering_node(s.parsed.syntax().into(), *at).ancestors().any(|a| matches!(a, AnyNodeRef::Alias(_)));
+                let new = match text.strip_suffix(n.as_str()) {
+                    Some("") if is_import => format!("{n} as {}", g.text),
+                    Some("") => g.text.clone(),
+                    Some(before) if is_import && before.ends_with(char::is_whitespace) => format!("{before}{}", g.text),
+                    _ => return Err(format!("{}: `{n}` can't get another name there", s.place(at.start()))),
+                };
+                own.push((*at, new));
             }
         }
         let mut own = relocate::sorted(own);

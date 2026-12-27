@@ -700,7 +700,9 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   panic. Values are shown as Rust writes them. It needs GDB 14 or newer, or `lldb-dap` of LLVM 18 or newer, which
   comes with Xcode's command line tools. There the system may ask for a password until `sudo DevToolsSecurity -enable`
   has allowed debugging. With GDB, programs that the debugged one starts are followed: a breakpoint in your program also
-  stops there when a test runs it. With LLDB, and so on macOS, join them with `debug attach`. `debug attach PID --at src/lib.rs:12` joins a program that runs already, and `debug stop`
+  stops there when a test runs it. With LLDB, and so on macOS, join them with `debug attach`. `debug eval` takes paths, indexes and
+  arithmetic, and calls functions and methods, also those of traits, through boxes and on slices:
+  `debug eval 'shapes[1].area() * 2.0'`. `debug attach PID --at src/lib.rs:12` joins a program that runs already, and `debug stop`
   lets it run on. On Linux that may need `kernel.yama.ptrace_scope=0` or root.
 - Code for other platforms or features is covered by naming those builds in `Cargo.toml`. Then `check` compiles all of
   them, usages and definitions come from all of them, and a rename changes them together:
@@ -724,12 +726,14 @@ Known gaps:
 
 - Refactorings other than a rename see one set of features and one platform. They are compiled for all `builds` before
   they are shown, and refused if one of them breaks.
-- About one in five refactorings is refused, mostly because of the borrow checker, private fields, or names that
-  are not known at the new place. The refusal has the compiler's words.
+- About one in ten refactorings is refused, mostly because of the borrow checker or because the result would run code
+  another number of times or in another order. The refusal has the compiler's words or the reason.
 - With `rust-project.json`, libraries and their build variables are as exact as that file is, and code that the other
   build tool generates has to be there. A library that doesn't compile is named. Write the file again when dependencies change.
 - LLDB follows one program. To look into one that it starts, use `debug attach PID`, or start that program itself with
   the arguments it gets. GDB follows both.
+- While debugging, only functions that are in the program can be called: a generic one only for types that the code uses
+  it with, and one that nothing calls not at all. Those that take a value for themselves, such as `into_iter`, are refused.
 - Projects that need a compiler newer than Rust 1.101.0 can't be indexed. Those on a nightly compiler can, as far as
   that version knows the unstable features they use. The plugin moves on with each release of Rust.
 
@@ -739,7 +743,8 @@ Any project, with or without a `pyproject.toml`. Python itself is needed for tas
 by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruff).
 
 - `check` calls something an error only if Python fails on that line whatever the values: a name, module or member
-  that isn't there, a call with too few or too many arguments, code that doesn't parse. A value that contradicts an annotation
+  that isn't there, a call with too few or too many arguments, code that doesn't parse, or something done with a value that can't
+  do it, such as `fetch()["a"]` where the `await` is missing, `1 + "a"` or `raise Cart()`. A value that contradicts an annotation
   is a warning, because Python runs such code. In a project that uses no type checker, what follows only from types that
   nobody wrote down is an info, which `--severity info` shows. A rule that `[tool.ty.rules]` sets to `"error"` is an error.
 - `check` includes Ruff, with the project's own rules. Without any, only those that find mistakes are on. `fixes`
@@ -752,6 +757,13 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   Questions give back what they took once it is too much, and renaming a method that 2,228 places use takes 13 seconds on two cores.
 - `refs` of a method that Python calls by itself finds `with cart:` for `__enter__`, `len(cart)` for `__len__`, `Cart()` for `__init__`,
   and the operators, and counts the places where the type is unknown.
+- Fields are followed where no dot leads to them: `replace(self, size=1)`, `case Cart(size=1)`, and the keys of a `TypedDict`
+  in `cart["size"]`, `cart.get("size")` and `{"size": 1}`. `refs`, `def` and `rename` know them all, and start from any.
+- `refs` and `callers` of a method also list where it is called through a class above, and say so. `refs` of an attribute lists who sets it.
+- Code for another system or Python version, and code after something that never returns, is read as well: `refs`, `callers`, `rename`,
+  `def` and `complete` work there.
+- What a function returns is known without annotations, also with `@cached_property`, `@cache` and `@contextmanager`.
+- Values that Python can't read are errors: `re.compile("(")`, `int("1.5")`, `{[1]: 2}`.
 - Mistakes in `pyproject.toml`, `ruff.toml` and `ty.toml` are found by `check` too: what can't be read, and rules, options and versions
   that don't exist.
 - The environment of the project is found by itself: `.venv` and `venv`, and those that uv, Poetry, PDM, Pipenv, Hatch, Conda
@@ -785,7 +797,8 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   known for sure, in the form that the project's oldest Python reads, and lists what it left open. `--apply` writes it.
 - `run package-api NAME` shows what an installed package or a module offers, with signatures and the first line of each
   description; `run package-api click Command` or `json dumps` shows one thing with all of its text.
-- `run install` makes `.venv` if there is no environment and installs what the project needs, with the tool it uses. `run add`,
+- `run install` makes `.venv` if there is no environment and installs what the project needs, with the groups and extras that its tests
+  and development need, with the tool it uses. `run add`,
   `remove`, `packages`, `outdated`, `why NAME`, `audit` and `build` go to the same tool.
 - `run unused` lists functions, classes, methods and variables that nothing uses, or only tests, files that nothing imports, and
   packages that are asked for and not imported, or the other way round. Public names of a project that others can install count as used
@@ -795,7 +808,7 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   surely get there from those that may. `run test --affected` runs them. In 214 tries on Flask and httpx no test that
   ran the function was missing.
 - `run coverage` runs the tests and lists the lines that none of them ran. With a path or `--since main` it runs only the tests that
-  can get there. `run profile FILE.py`, `-m MODULE`, `test` or a command of the environment shows which functions and lines take
+  can get there. Each project of the repository runs its own tests with its own environment. `run profile FILE.py`, `-m MODULE`, `test` or a command of the environment shows which functions and lines take
   the time, over all threads and processes. Both need nothing installed.
 - `run find '$a == None'` lists code by its shape, however it is laid out. `$a` is one expression, statement or name, `$$$a` any
   number of arguments or statements, and the same name twice means the same code twice; `$_` may differ. Named arguments fit in any

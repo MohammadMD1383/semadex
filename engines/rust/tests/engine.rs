@@ -1201,3 +1201,231 @@ fn crates_of_another_build_tool_are_known_from_their_description() {
     let r = e.ask("textDocument/references", p);
     assert_eq!(e.lines(&r), ["app/src/main.rs:3"]);
 }
+
+/// Each extraction leaves code that compiles, though rust-analyzer's own result would not.
+#[test]
+fn an_extracted_function_gets_what_it_needs() {
+    let code = r#"use std::collections::HashMap;
+use std::fmt::Write;
+use std::hash::Hash;
+
+macro_rules! write {
+    ($($t:tt)*) => { std::write!($($t)*).unwrap() }
+}
+
+pub fn told(out: &mut String, name: String) -> usize {
+    write!(out, "{name}");
+    name.len()
+}
+
+pub struct Seen<I, K> {
+    pub items: I,
+    pub known: HashMap<K, ()>,
+}
+
+impl<I: Iterator<Item = K>, K: Eq + Hash> Seen<I, K> {
+    pub fn all(self) -> usize {
+        let (mut known, items) = (self.known, self.items);
+        known.extend(items.map(|k| (k, ())));
+        known.len()
+    }
+}
+
+pub fn parts(all: &str) -> Vec<&str> {
+    let mut it = all.split(':');
+    let (a, b) = (it.next(), it.next());
+    it.chain(a).chain(b).collect()
+}
+
+pub fn long(all: Vec<String>) -> bool {
+    use std::cmp::Ordering::*;
+    fn limit() -> usize {
+        10
+    }
+    let is = match all.len().cmp(&limit()) {
+        Less | Equal => false,
+        Greater => true,
+    };
+    is && !all.is_empty()
+}
+"#;
+    let mut e = Engine::on(&[("Cargo.toml", "[package]\nname = \"cut\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"), ("src/lib.rs", code)]);
+    assert!(e.problems("src/lib.rs").is_empty());
+    let mut cut = |piece: &str| {
+        let (from, to) = (e.at("src/lib.rs", piece, 0), e.at("src/lib.rs", piece, piece.len()));
+        let a = e.actions("src/lib.rs", from, to, &[]);
+        let mut a = titled(&a, "Extract into function").clone();
+        a["data"]["newName"] = json!("made");
+        let r = e.answer("codeAction/resolve", a);
+        assert!(r["error"].is_null(), "{piece}: {}", r["error"]["message"]);
+        e.edited(&r["result"]["edit"], "src/lib.rs")
+    };
+    let new = cut("write!(out, \"{name}\");");
+    assert!(new.contains("    made(out, &name);") && new.contains("fn made(out: &mut String, name: &"), "{new}");
+    let new = cut("known.extend(items.map(|k| (k, ())));");
+    assert!(new.contains("fn made<") && new.contains("I: Iterator<Item = K>"), "{new}");
+    let new = cut("let (a, b) = (it.next(), it.next());");
+    assert!(new.contains("-> (Option<&'b str>, Option<&'b str>)") && !new.contains("'a"), "{new}");
+    let new = cut("let is = match all.len().cmp(&limit()) {\n        Less | Equal => false,\n        Greater => true,\n    };");
+    // It stands beside `limit`.
+    assert!(new.find("fn made(").unwrap() < new.find("fn limit(").unwrap() && new.contains("let is = made("), "{new}");
+}
+
+#[test]
+fn a_derive_that_names_variables_after_fields_hides_none() {
+    let derive = r#"use proc_macro::{TokenStream, TokenTree};
+#[proc_macro_derive(Parse)]
+pub fn parse(item: TokenStream) -> TokenStream {
+    let mut all = item.into_iter();
+    let name = all.by_ref().find(|t| t.to_string() == "Opts").unwrap();
+    let Some(TokenTree::Group(g)) = all.last() else { panic!() };
+    let field = g.stream().into_iter().find(|t| t.to_string() == "count").unwrap();
+    // The field's own span, as clap has it.
+    let one = |t: &TokenTree| TokenStream::from(t.clone());
+    let text = |t: &str| t.parse::<TokenStream>().unwrap();
+    let body = [text("let"), one(&field), text("= 1; Self"), group([one(&field)].into_iter().collect())].into_iter().collect();
+    [text("impl"), one(&name), group([text("pub fn parse() -> Self"), group(body)].into_iter().collect())].into_iter().collect()
+}
+fn group(t: TokenStream) -> TokenStream {
+    TokenTree::from(proc_macro::Group::new(proc_macro::Delimiter::Brace, t)).into()
+}
+"#;
+    let mut e = Engine::on(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nderive = { path = \"derive\" }\n",
+        ),
+        ("derive/Cargo.toml", "[package]\nname = \"derive\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n"),
+        ("derive/src/lib.rs", derive),
+        (
+            "src/main.rs",
+            "#[derive(derive::Parse)]\nstruct Opts {\n    count: u32,\n}\nfn main() {\n    let o = Opts::parse();\n    println!(\"{}\", o.count);\n}\n",
+        ),
+    ]);
+    assert_eq!(e.problems("src/main.rs"), Vec::<String>::new());
+    let mut p = e.place("src/main.rs", "count: u32", 0);
+    p["context"] = json!({"includeDeclaration": false});
+    let r = e.ask("textDocument/references", p);
+    assert_eq!(e.lines(&r), ["src/main.rs:7"]);
+    let mut p = e.place("src/main.rs", "count: u32", 0);
+    p["newName"] = json!("times");
+    let r = e.ask("textDocument/rename", p);
+    let new = e.edited(&r, "src/main.rs");
+    assert!(new.contains("    times: u32") && new.contains("o.times"), "{new}");
+}
+
+#[test]
+fn calls_through_a_trait_and_by_operators_are_listed() {
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"calls\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        (
+            "src/lib.rs",
+            "pub trait Run {\n    const ID: u8;\n    fn run(&self) -> u8;\n}\npub struct A(u8);\nimpl Run for A {\n    const ID: u8 = 1;\n    \
+             fn run(&self) -> u8 { self.0 }\n}\npub struct B;\nimpl Run for B {\n    const ID: u8 = 2;\n    fn run(&self) -> u8 { 2 }\n}\n\
+             pub fn through<T: Run>(t: T) -> u8 { t.run() + T::ID }\npub fn direct(a: &A) -> u8 { a.run() }\npub fn other(b: &B) -> u8 { b.run() }\n\
+             impl std::ops::Add for A {\n    type Output = A;\n    fn add(self, o: A) -> A { A(self.0 + o.0) }\n}\n\
+             impl PartialEq for A {\n    fn eq(&self, o: &A) -> bool { self.0 == o.0 }\n}\n\
+             pub fn sum(a: A, b: A, c: &A) -> bool { &(a + b) != c }\n",
+        ),
+    ]);
+    let refs = |e: &mut Engine, mark: &str, skip: usize| {
+        let mut p = e.place("src/lib.rs", mark, skip);
+        p["context"] = json!({"includeDeclaration": false});
+        let found = e.ask("textDocument/references", p);
+        e.lines(&found)
+    };
+    let a = refs(&mut e, "run(&self) -> u8 { self.0", 0);
+    assert_eq!(a, ["src/lib.rs:15", "src/lib.rs:16"], "not the call that can only mean the other type");
+    let a = refs(&mut e, "ID: u8 = 1", 0);
+    assert_eq!(a, ["src/lib.rs:15"]);
+    for mark in ["add(self", "eq(&self"] {
+        let a = refs(&mut e, mark, 0);
+        assert_eq!(a, ["src/lib.rs:25"], "{mark}");
+    }
+    let mut callers = |mark: &str| {
+        let p = e.place("src/lib.rs", mark, 0);
+        let item = e.ask("textDocument/prepareCallHierarchy", p)[0].take();
+        let found = e.ask("callHierarchy/incomingCalls", json!({"item": item}));
+        let mut names: Vec<String> = found.as_array().unwrap().iter().map(|c| c["from"]["name"].as_str().unwrap().to_owned()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(callers("run(&self) -> u8 { self.0"), ["direct", "through"]);
+    assert_eq!(callers("add(self"), ["sum"]);
+    let p = e.place("src/lib.rs", "a + b", 2);
+    let d = e.ask("textDocument/definition", p);
+    assert_eq!(e.lines(&d), ["src/lib.rs:20"]);
+}
+
+#[test]
+fn unreachable_code_and_tests_that_a_macro_writes_are_known() {
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"hidden\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        (
+            "src/lib.rs",
+            "mod inner {\n    pub struct Given;\n    impl Given {\n        pub fn api(&self) {}\n        fn own(&self) {}\n    }\n    pub struct Never;\n    \
+             impl Never {\n        pub fn none(&self) {}\n    }\n    pub struct Passed;\n    pub trait Fold<P> {\n        fn fold(self, p: P);\n    }\n    \
+             trait Part {\n        fn part(&self);\n    }\n    impl Part for char {\n        fn part(&self) {}\n    }\n    \
+             impl<P: Part> Fold<P> for &str {\n        fn fold(self, p: P) {\n            p.part()\n        }\n    }\n}\nmod all;\n\
+             pub use all::*;\npub use inner::Passed;\nconst LIMIT: u8 = 1;\npub fn make() -> inner::Given {\n    println!(\"{LIMIT}\");\n    \
+             inner::Fold::fold(\"\", 'a');\n    inner::Given\n}\n\
+             macro_rules! when {\n    ($i:item) => { #[cfg(windows)] #[cfg(unix)] $i };\n}\nwhen! {\n    fn elsewhere() {}\n}\n",
+        ),
+        (
+            "src/all.rs",
+            "pub fn given() -> u8 {\n    twice(1)\n}\nfn twice(n: u8) -> u8 {\n    n * 2\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    \
+             macro_rules! cases {\n        ($($name:ident: $n:expr)+) => { $(#[test] fn $name() { assert_eq!(twice($n), $n * 2); })+ };\n    }\n    \
+             cases! {\n        first: 1\n        second: 2\n        third: 3\n    }\n    #[test]\n    fn alone() {}\n}\n",
+        ),
+    ]);
+    let cwd = e.root.clone();
+    let mut run =
+        |task: &str, args: &[&str]| e.answer("semadex/task", json!({"task": task, "args": args, "cwd": cwd}))["result"]["data"].take();
+    let names = |v: &Value| v.as_array().into_iter().flatten().map(|x| x["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let a = run("unused", &[]);
+    assert_eq!(names(&a["unused"]), ["inner::Given::own", "inner::Never"], "{a}");
+    let a = run("affected-tests", &["src/all.rs:5"]);
+    assert_eq!(names(&a["groups"][0]["tests"]), ["tests::first", "tests::second", "tests::third"], "{a}");
+    assert_eq!(a["tests"], 4, "{a}");
+    let a = run("affected-tests", &["src/all.rs:15"]);
+    assert_eq!(names(&a["groups"][0]["tests"]), ["tests::second"], "{a}");
+}
+
+#[test]
+fn a_copy_of_a_project_gets_an_index_of_its_own() {
+    let cargo = ("Cargo.toml", "[package]\nname = \"copied\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+    let first = Engine::on(&[cargo, ("src/lib.rs", "pub fn one() {}\n")]);
+    let index = "target/ridx/ridx_manifest.json";
+    let of_first = first.text(index);
+    let mut e = Engine::on(&[cargo, ("src/lib.rs", "pub fn one() {}\npub fn two() {\n    one()\n}\n"), (index, &of_first)]);
+    let mut p = e.place("src/lib.rs", "one()", 0);
+    p["context"] = json!({"includeDeclaration": false});
+    let found = e.ask("textDocument/references", p);
+    assert_eq!(e.lines(&found).len(), 1, "{found}");
+    assert!(found[0]["uri"].as_str().unwrap().starts_with(&e.uri("")), "{found}");
+}
+
+#[test]
+fn a_crate_without_std_has_no_tests_and_std_adds_to_core() {
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"bare\", \"full\"]\nresolver = \"3\"\n"),
+        ("bare/Cargo.toml", "[package]\nname = \"bare\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        (
+            "bare/src/lib.rs",
+            "#![no_std]\n#[panic_handler]\nfn panic(_: &core::panic::PanicInfo) -> ! {\n    loop {}\n}\npub fn one() -> u8 {\n    1\n}\n",
+        ),
+        ("full/Cargo.toml", "[package]\nname = \"full\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("full/src/lib.rs", "use std::io;\npub fn fail() -> io::Error {\n    io::Error::other(\"x\")\n}\n"),
+    ]);
+    for file in ["bare/src/lib.rs", "bare/Cargo.toml", "Cargo.toml", "full/src/lib.rs"] {
+        assert_eq!(e.problems(file), [""; 0], "{file}");
+    }
+    let mut p = e.place("full/src/lib.rs", "Error::other", 7);
+    p["context"] = json!({"triggerKind": 1});
+    let found = e.ask("textDocument/completion", p);
+    let items = if found.is_array() { &found } else { &found["items"] };
+    let names: Vec<_> = items.as_array().into_iter().flatten().filter_map(|i| i["label"].as_str()).collect();
+    for name in ["new", "other", "last_os_error", "kind"] {
+        assert!(names.iter().any(|n| n.split('(').next() == Some(name)), "{name}: {names:?}");
+    }
+}
