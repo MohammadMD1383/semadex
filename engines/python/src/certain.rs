@@ -43,6 +43,10 @@ pub fn level(db: &ProjectDatabase, policy: &Policy, file: File, d: &Diagnostic) 
     {
         return level;
     }
+    // Functions with `@cache` and `@cached_property` are kept as what they are without.
+    if name.as_str() == "missing-attribute" && [".cache_clear", ".cache_info", ".cache_parameters", ".__wrapped__"].iter().any(|a| source_text(db, file).as_str()[range].ends_with(a)) {
+        return None;
+    }
     // Whoever wrote this knows what a type checker says here.
     if is_accepted(db, file, range, name.as_str()) {
         return None;
@@ -88,6 +92,10 @@ pub fn level(db: &ProjectDatabase, policy: &Policy, file: File, d: &Diagnostic) 
             | "missing-argument" | "unknown-argument" | "too-many-positional-arguments" | "parameter-already-assigned");
     // Of the functions that a name can stand for, one doesn't fit, and others do.
     let is_of_many = d.sub_diagnostics().iter().any(|s| s.concise_message().to_str().contains("Union variant"));
+    // `if fetch():` without the `await` is always true.
+    if name.starts_with("redundant-condition") && sure::forgotten_await(db, file, d).is_some() {
+        return Some(Warning);
+    }
     let is_doubtful = is_of_many || is_guessed && !policy.is_typed || (is_guessed || is_half_guessed) && !is_checked(db, policy, file, range)
         || name.as_str() == "missing-attribute" && is_in_mixin(db, file, range);
     Some(if is_doubtful { Severity::Info } else { d.severity().min(Warning) })

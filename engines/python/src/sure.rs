@@ -36,6 +36,11 @@ pub fn fails(db: &ProjectDatabase, file: File, range: TextRange, d: &Diagnostic)
     // It can also be about what is in it: `for (a, b), c in enumerate(all)`.
     let is_itself = |e: &Expr| is_exact(e) && v.is_called_so(e, &words) && !["__iter__", "__await__"].iter().any(|m| words.contains(m) && certainty::has_member(v.model, e, m));
     match d.id().as_str() {
+        // The forgotten `await`.
+        "missing-attribute" => above.iter().any(|n| match n {
+            AnyNodeRef::ExprAttribute(a) => a.range().contains_range(range) && v.is_later(&a.value) && v.is_called_so(&a.value, &words),
+            _ => false,
+        }),
         "not-callable" => above.iter().any(|n| matches!(n, AnyNodeRef::ExprCall(c) if (c.range() == range || c.func.range() == range) && is_exact(&c.func))),
         "not-subscriptable" => above.iter().any(|n| match n {
             AnyNodeRef::ExprSubscript(s) if s.range() == range || s.value.range() == range => is_exact(&s.value) && !v.is_class_of_a_library(&s.value),
@@ -43,6 +48,7 @@ pub fn fails(db: &ProjectDatabase, file: File, range: TextRange, d: &Diagnostic)
         }),
         "not-iterable" | "invalid-await" | "invalid-context-manager" if !words.contains("may not") && !words.contains("does not correctly") => above.iter().any(|n| match n {
             AnyNodeRef::StmtFor(f) => f.iter.range() == range && is_itself(&f.iter),
+            AnyNodeRef::StmtAssign(a) => a.value.range() == range && a.targets.iter().any(|t| t.is_tuple_expr() || t.is_list_expr()) && is_itself(&a.value),
             AnyNodeRef::Comprehension(c) => c.iter.range() == range && is_itself(&c.iter),
             AnyNodeRef::WithItem(w) => w.context_expr.range() == range && is_itself(&w.context_expr),
             AnyNodeRef::ExprAwait(a) => (a.value.range() == range || a.range() == range) && is_itself(&a.value),
@@ -67,6 +73,51 @@ pub fn fails(db: &ProjectDatabase, file: File, range: TextRange, d: &Diagnostic)
         "missing-argument" | "too-many-positional-arguments" => above.iter().any(|n| matches!(n, AnyNodeRef::ExprCall(c) if c.func.is_lambda_expr() && c.range().contains_range(range) && !has_star(c))),
         _ => false,
     }
+}
+
+/// The call with the forgotten `await` that a finding is about, and what to put in its place, where
+/// the function around it is an `async def`.
+pub fn forgotten_await(db: &ProjectDatabase, file: File, d: &Diagnostic) -> Option<(TextRange, Option<String>)> {
+    let says_so = |text: &str| text.contains("CoroutineType");
+    if !says_so(d.headline_message()) && !says_so(&d.concise_message().to_str()) && !d.sub_diagnostics().iter().any(|s| says_so(&s.concise_message().to_str())) && !d.primary_annotation().and_then(|a| a.get_message()).is_some_and(says_so) {
+        return None;
+    }
+    let range = d.range()?;
+    let program = db.program_file(file);
+    let parsed = parsed_module(db, program.python_file(db)).load(db);
+    let v = Value { db, model: &SemanticModel::new(db, program), module: parsed.syntax() };
+    let above = certain::ancestors(parsed.syntax().into(), range);
+    let is_it = |e: &Expr| v.class(e) == Some("CoroutineType") && v.is_later(e);
+    let call = above.iter().find_map(|n| match n {
+        AnyNodeRef::ExprAttribute(a) if is_it(&a.value) => Some(&*a.value),
+        AnyNodeRef::ExprSubscript(s) if is_it(&s.value) => Some(&*s.value),
+        AnyNodeRef::ExprBinOp(b) => [&*b.left, &*b.right].into_iter().find(|e| is_it(e)),
+        AnyNodeRef::ExprCompare(c) => c.operands.iter().find(|e| is_it(e)),
+        AnyNodeRef::StmtAugAssign(a) if is_it(&a.value) => Some(&*a.value),
+        AnyNodeRef::ExprUnaryOp(u) if is_it(&u.operand) => Some(&*u.operand),
+        AnyNodeRef::ExprCall(c) => c.arguments.args.iter().chain(c.arguments.keywords.iter().map(|k| &k.value)).chain([&*c.func]).find(|e| is_it(e) && (e.range().contains_range(range) || range.contains_range(e.range()))),
+        AnyNodeRef::StmtFor(f) if f.iter.range() == range && is_it(&f.iter) => Some(&*f.iter),
+        AnyNodeRef::Comprehension(c) if c.iter.range() == range && is_it(&c.iter) => Some(&c.iter),
+        AnyNodeRef::WithItem(w) if is_it(&w.context_expr) => Some(&w.context_expr),
+        AnyNodeRef::StmtAssign(a) if is_it(&a.value) => Some(&*a.value),
+        AnyNodeRef::StmtIf(i) if is_it(&i.test) => Some(&*i.test),
+        AnyNodeRef::ElifElseClause(c) => c.test.as_ref().filter(|t| is_it(t)),
+        AnyNodeRef::StmtWhile(w) if is_it(&w.test) => Some(&*w.test),
+        AnyNodeRef::ExprIf(i) if is_it(&i.test) => Some(&*i.test),
+        AnyNodeRef::ExprBoolOp(b) => b.values.iter().find(|e| is_it(e) && e.range().contains_range(range)),
+        _ => None,
+    })?;
+    let needs_parens = above.iter().any(|n| match n {
+        AnyNodeRef::ExprAttribute(a) => a.value.range() == call.range(),
+        AnyNodeRef::ExprSubscript(s) => s.value.range() == call.range(),
+        AnyNodeRef::ExprCall(c) => c.func.range() == call.range(),
+        _ => false,
+    });
+    let within = above.iter().find(|n| matches!(n, AnyNodeRef::StmtFunctionDef(_) | AnyNodeRef::ExprLambda(_) | AnyNodeRef::StmtClassDef(_)));
+    let can_wait = matches!(within, Some(AnyNodeRef::StmtFunctionDef(f)) if f.is_async && f.body.iter().any(|s| s.range().contains_range(range)));
+    let source = ruff_db::source::source_text(db, file);
+    let text = &source.as_str()[call.range()];
+    Some((call.range(), can_wait.then(|| if needs_parens { format!("(await {text})") } else { format!("await {text}") })))
 }
 
 /// Findings of Ruff about code that raises an exception each time it runs.
@@ -152,6 +203,11 @@ impl<'a> Value<'a> {
             Expr::Attribute(_) => certainty::is_named_thing(self.model, e),
             _ => false,
         }
+    }
+
+    /// Whether this is the coroutine or generator that a call has just made.
+    fn is_later(&self, e: &Expr) -> bool {
+        matches!(e, Expr::Call(c) if matches!(certainty::gives(self.model, c), Some(Gives::Later))) && self.is_exact(e, STEPS)
     }
 
     fn gives_exactly(&self, whole: &Expr, c: &ast::ExprCall, steps: usize) -> bool {
@@ -320,10 +376,10 @@ impl<'a> Value<'a> {
         }
         match &*c.func {
             Expr::Name(n) => matches!(n.id.as_str(), "iter" | "dict" | "sum" | "reversed" | "max" | "min" | "sorted" | "list" | "set" | "frozenset" | "tuple")
-                && self.is_exact(only, STEPS) && self.class(only).is_some_and(|c| matches!(c, "int" | "float" | "bool" | "NoneType")),
+                && self.is_exact(only, STEPS) && self.class(only).is_some_and(|c| matches!(c, "int" | "float" | "bool" | "NoneType" | "CoroutineType" | "AsyncGeneratorType")),
             Expr::Attribute(a) if a.attr.as_str() == "join" => match only {
                 Expr::List(ast::ExprList { elts, .. }) | Expr::Tuple(ast::ExprTuple { elts, .. }) => elts.iter().any(|e| self.is_exact(e, STEPS) && self.class(e).is_some_and(|c| is_plain(c) && c != "str" && c != "bytes")),
-                _ => self.is_exact(only, STEPS) && self.class(only).is_some_and(|c| matches!(c, "int" | "float" | "bool" | "NoneType")),
+                _ => self.is_exact(only, STEPS) && self.class(only).is_some_and(|c| matches!(c, "int" | "float" | "bool" | "NoneType" | "CoroutineType" | "AsyncGeneratorType")),
             },
             _ => false,
         }

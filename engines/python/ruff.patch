@@ -556,7 +556,7 @@ index c46e14c..cd3db3a 100644
      TypeHierarchyItem, prepare_type_hierarchy, type_hierarchy_subtypes, type_hierarchy_supertypes,
  };
 diff --git a/crates/ty_ide/src/references.rs b/crates/ty_ide/src/references.rs
-index 3b93c30..16da919 100644
+index 3b93c30..37de1d7 100644
 --- a/crates/ty_ide/src/references.rs
 +++ b/crates/ty_ide/src/references.rs
 @@ -10,7 +10,7 @@
@@ -667,6 +667,26 @@ index 3b93c30..16da919 100644
              })
              .flat_map_iter(|references| references)
              .collect::<Vec<_>>();
+@@ -1081,6 +1140,19 @@ impl<'a> LocalReferencesFinder<'a> {
+ 
+         let file = local_definition.file(db);
+         let module = ruff_db::parsed::parsed_module(db, local_definition.python_file(db)).load(db);
++        // Every method that sets `self.name` and nothing before defines it on its own path. Who
++        // asks for its uses wants to see who sets it, so only the first of them declares it.
++        if local_definition.place(db).is_member() {
++            return self
++                .search
++                .target_definitions
++                .iter()
++                .filter_map(ResolvedDefinition::definition)
++                .filter(|definition| definition.file(db) == file)
++                .min_by_key(|definition| definition.focus_range(db, &module).range().start())
++                .is_some_and(|definition| definition == local_definition);
++        }
++
+         let kind = local_definition.kind(db);
+         let category = kind.category(file.is_stub(db), &module);
+ 
 diff --git a/crates/ty_ide/src/rename.rs b/crates/ty_ide/src/rename.rs
 index 4fc5503..7b39705 100644
 --- a/crates/ty_ide/src/rename.rs
@@ -1105,7 +1125,7 @@ index 468d46c..74ddc68 100644
  }
  
 diff --git a/crates/ty_python_semantic/src/types.rs b/crates/ty_python_semantic/src/types.rs
-index 6435c9c..9db6186 100644
+index 6435c9c..233ebc8 100644
 --- a/crates/ty_python_semantic/src/types.rs
 +++ b/crates/ty_python_semantic/src/types.rs
 @@ -142,6 +142,8 @@ mod bool;
@@ -1117,7 +1137,15 @@ index 6435c9c..9db6186 100644
  mod class;
  mod class_base;
  mod constraints;
-@@ -9342,7 +9344,8 @@ impl<'db> Type<'db> {
+@@ -158,6 +160,7 @@ mod enums;
+ mod equality;
+ mod function;
+ mod generics;
++mod handed_on;
+ pub mod ide_support;
+ mod infer;
+ mod instance;
+@@ -9342,7 +9345,8 @@ impl<'db> Type<'db> {
                  let none = Type::none(db, env);
                  Some(GeneratorTypes {
                      yield_ty: Some(*yield_ty),
@@ -1127,7 +1155,7 @@ index 6435c9c..9db6186 100644
                      return_ty: Some(none),
                  })
              } else {
-@@ -10523,9 +10526,9 @@ impl<'db> Type<'db> {
+@@ -10523,9 +10527,9 @@ impl<'db> Type<'db> {
  
          let map = || self.map_type(db, type_mapping, tcx, visitor);
          // Inferred types can share entire unions across multiple alternatives.
@@ -1163,10 +1191,10 @@ index 3ff609e..b0e926c 100644
      /// If the pivot class is a dynamic type, its MRO can't be determined,
 diff --git a/crates/ty_python_semantic/src/types/certainty.rs b/crates/ty_python_semantic/src/types/certainty.rs
 new file mode 100644
-index 0000000..fb5f5bf
+index 0000000..2b582a3
 --- /dev/null
 +++ b/crates/ty_python_semantic/src/types/certainty.rs
-@@ -0,0 +1,912 @@
+@@ -0,0 +1,926 @@
 +//! How much is known about a type: whether its classes are all in sight.
 +
 +use ruff_db::files::File;
@@ -1994,8 +2022,22 @@ index 0000000..fb5f5bf
 +                "CoroutineType" | "GeneratorType" | "AsyncGeneratorType"
 +            )
 +    });
-+    if is_later && !function.has_explicit_return_annotation(db) {
-+        return Some(Gives::Later);
++    if is_later {
++        let scope = function.literal(db).last_definition.body_scope(db);
++        let module = parsed_module(db, scope.python_file(db)).load(db);
++        let node = scope.node(db).expect_function().node(&module);
++        // A decorator that is said to give the same function can still run it.
++        let is_plain = node.decorator_list.iter().all(|decorator| {
++            let name = match &decorator.expression {
++                ast::Expr::Name(name) => name.id.as_str(),
++                ast::Expr::Attribute(attribute) => attribute.attr.as_str(),
++                _ => "",
++            };
++            matches!(name, "staticmethod" | "classmethod" | "override" | "final" | "abstractmethod")
++        });
++        if is_plain && (node.is_async || node.returns.is_none()) {
++            return Some(Gives::Later);
++        }
 +    }
 +    Some(Gives::Returned(file, name))
 +}
@@ -2350,10 +2392,39 @@ index d973aa7..224f1f0 100644
  #[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
  fn pytest_global_plugin_files_from_config<'db>(
 diff --git a/crates/ty_python_semantic/src/types/definition_resolution.rs b/crates/ty_python_semantic/src/types/definition_resolution.rs
-index 68b465f..2654453 100644
+index 68b465f..98a6d10 100644
 --- a/crates/ty_python_semantic/src/types/definition_resolution.rs
 +++ b/crates/ty_python_semantic/src/types/definition_resolution.rs
-@@ -383,8 +383,14 @@ pub(crate) fn definitions_for_attribute<'db>(
+@@ -25,7 +25,10 @@ use ty_python_core::{
+ };
+ 
+ use crate::place::implicit_builtins_symbol_scope;
+-use crate::types::{ClassBase, ClassLiteral, ClassType, SubclassOfInner, Type, binding_type};
++use crate::types::{
++    ClassBase, ClassLiteral, ClassType, SubclassOfInner, Type, TypeVarBoundOrConstraints, UnionType,
++    binding_type,
++};
+ use crate::{Db, FxIndexSet, ProgramEnvironment, module_docstring};
+ 
+ /// Controls whether local import aliases should be resolved to their targets or returned as-is.
+@@ -347,6 +350,16 @@ pub(crate) fn definitions_for_attribute<'db>(
+         class.static_class_literal(db).map(ClassLiteral::Static)
+     };
+ 
++    // `T: (A, B)`: one of these.
++    let lhs_ty = match lhs_ty {
++        Type::TypeVar(var) => match var.typevar(db).bound_or_constraints(db, env) {
++            Some(TypeVarBoundOrConstraints::Constraints(all)) => {
++                UnionType::from_elements(db, env, all.elements(db).iter().copied())
++            }
++            _ => lhs_ty,
++        },
++        _ => lhs_ty,
++    };
+     let tys = match lhs_ty {
+         Type::Union(union) => union.elements(db),
+         _ => std::slice::from_ref(&lhs_ty),
+@@ -383,8 +396,14 @@ pub(crate) fn definitions_for_attribute<'db>(
              continue;
          }
  
@@ -2370,7 +2441,24 @@ index 68b465f..2654453 100644
              continue;
          }
  
-@@ -448,10 +454,19 @@ fn definitions_for_attribute_in_class_hierarchy<'db>(
+@@ -398,6 +417,8 @@ pub(crate) fn definitions_for_attribute<'db>(
+ 
+         let class_literal = match lookup_type {
+             Type::ClassLiteral(class_literal) => class_literal,
++            // What a final class with type parameters is called for its instances.
++            Type::GenericAlias(alias) => ClassLiteral::Static(alias.origin(db)),
+             Type::SubclassOf(subclass) => {
+                 let Some(class_literal) = subclass_origin(subclass.subclass_of()) else {
+                     continue;
+@@ -422,6 +443,7 @@ pub(crate) fn definitions_for_attribute<'db>(
+         if resolved.is_empty() && meta_type != lookup_type {
+             let class_literal = match meta_type {
+                 Type::ClassLiteral(class_literal) => class_literal,
++                Type::GenericAlias(alias) => ClassLiteral::Static(alias.origin(db)),
+                 Type::SubclassOf(subclass) => {
+                     let Some(class_literal) = subclass_origin(subclass.subclass_of()) else {
+                         continue;
+@@ -448,10 +470,19 @@ fn definitions_for_attribute_in_class_hierarchy<'db>(
      env: &ProgramEnvironment<'db>,
      class_literal: &ClassLiteral<'db>,
      attribute_name: &str,
@@ -2393,7 +2481,7 @@ index 68b465f..2654453 100644
          .filter_map(|cls: ClassType<'db>| cls.static_class_literal(db))
      {
 diff --git a/crates/ty_python_semantic/src/types/function.rs b/crates/ty_python_semantic/src/types/function.rs
-index cc4d4b2..54fec75 100644
+index cc4d4b2..b552982 100644
 --- a/crates/ty_python_semantic/src/types/function.rs
 +++ b/crates/ty_python_semantic/src/types/function.rs
 @@ -57,6 +57,8 @@ use ruff_db::PythonFile;
@@ -2405,7 +2493,15 @@ index cc4d4b2..54fec75 100644
  use ruff_python_ast::{self as ast, ParameterWithDefault};
  use ruff_text_size::Ranged;
  use salsa::plumbing::AsId;
-@@ -1922,6 +1924,26 @@ impl<'db> FunctionType<'db> {
+@@ -88,6 +90,7 @@ use crate::types::{
+     KnownClass, MemberLookupPolicy, RecursiveTypeNormalizer, SubclassOfInner, SubclassOfType, Type,
+     TypeContext, TypeMapping, UnionType, binding_type, definition_expression_type,
+ };
++use crate::types::handed_on;
+ use crate::{Db, FxOrderSet, ProgramEnvironment};
+ use ty_python_core::ast_ids::HasScopedUseId;
+ use ty_python_core::ast_node_ref::AstNodeRef;
+@@ -1922,6 +1925,26 @@ impl<'db> FunctionType<'db> {
              .any(|overload| overload.has_explicit_return_annotation(db))
      }
  
@@ -2432,6 +2528,144 @@ index cc4d4b2..54fec75 100644
      /// Returns all of the overload signatures and the implementation definition, if any, of this
      /// function. The overload signatures will be in source order.
      pub(crate) fn overloads_and_implementation(
+@@ -2091,6 +2114,10 @@ impl<'db> FunctionType<'db> {
+         let infer_from_body = |kind: FunctionKind| {
+             let inference = infer_complete_scope_types(db, scope);
+             let overridable = matches!(kind, FunctionKind::OverridableMethod);
++            // `@contextmanager` around a function that returns the generator of another one.
++            if !is_generator && handed_on::is_context_manager(function) {
++                return InferredReturnType::Plain(Type::unknown());
++            }
+             if !is_generator {
+                 let mut ty = inference.return_type();
+                 if overridable {
+@@ -2125,6 +2152,16 @@ impl<'db> FunctionType<'db> {
+                 }
+             });
+             let yield_ty = generalize_local_types(UnionType::from_elements(db, &env, yielded));
++            if handed_on::is_context_manager(function)
++                && let Some(manager) =
++                    handed_on::context_manager(db, &env, yield_ty, function.is_async)
++            {
++                return InferredReturnType::Plain(if overridable {
++                    UnionType::from_two_elements(db, &env, manager, Type::unknown())
++                } else {
++                    manager
++                });
++            }
+             if function.is_async {
+                 InferredReturnType::AsyncGenerator {
+                     yield_ty,
+diff --git a/crates/ty_python_semantic/src/types/handed_on.rs b/crates/ty_python_semantic/src/types/handed_on.rs
+new file mode 100644
+index 0000000..13d915c
+--- /dev/null
++++ b/crates/ty_python_semantic/src/types/handed_on.rs
+@@ -0,0 +1,104 @@
++//! Decorators of the standard library that hand on what the function returns: `@cached_property`,
++//! `@cache` and `@contextmanager`. Where nothing is annotated, calling them with the function gives
++//! `Unknown`, as its signature doesn't say what the body returns, and looking into the body of a
++//! function while its definition is inferred leads to cycles. So they are kept as something whose type
++//! is worked out where it is used.
++
++use ruff_python_ast as ast;
++use ty_module_resolver::{ModuleName, file_to_module, resolve_module_confident};
++use ty_python_core::ProgramFile;
++
++use crate::place::imported_symbol;
++use crate::types::{PropertyInstanceType, Type};
++use crate::{Db, ProgramEnvironment};
++
++fn last_name(expression: &ast::Expr) -> Option<&str> {
++    match expression {
++        ast::Expr::Name(name) => Some(name.id.as_str()),
++        ast::Expr::Attribute(attribute) => Some(attribute.attr.as_str()),
++        ast::Expr::Call(call) => last_name(&call.func),
++        _ => None,
++    }
++}
++
++/// What the decorator makes of a function without a return annotation.
++pub(super) fn applied<'db>(
++    db: &'db dyn Db,
++    decorator: &ast::Expr,
++    type_of: impl Fn(&ast::Expr) -> Option<Type<'db>>,
++    decorated: Type<'db>,
++) -> Option<Type<'db>> {
++    let Type::FunctionLiteral(_) = decorated else {
++        return None;
++    };
++    let name = last_name(decorator)?;
++    let is_of = |function: &ast::Expr, module: &str| {
++        let Some(Type::FunctionLiteral(function)) = type_of(function) else {
++            return false;
++        };
++        let file = ty_module_resolver::ResolverFile::new(
++            db,
++            function.file(db),
++            function.program_file(db).resolver_environment(db),
++        );
++        file_to_module(db, file).is_some_and(|m| m.name(db).as_str() == module)
++    };
++    match (name, decorator) {
++        // Also Django's, werkzeug's and others of this name.
++        ("cached_property", ast::Expr::Name(_) | ast::Expr::Attribute(_)) => {
++            matches!(type_of(decorator), Some(Type::ClassLiteral(_))).then(|| {
++                // It can be set and deleted, other than a property.
++                let any = Some(Type::any());
++                Type::PropertyInstance(PropertyInstanceType::new(db, Some(decorated), any, any))
++            })
++        }
++        ("contextmanager" | "asynccontextmanager", ast::Expr::Name(_) | ast::Expr::Attribute(_)) => {
++            is_of(decorator, "contextlib").then_some(decorated)
++        }
++        ("cache" | "lru_cache", ast::Expr::Call(call)) => {
++            is_of(&call.func, "functools").then_some(decorated)
++        }
++        ("cache" | "lru_cache", _) => is_of(decorator, "functools").then_some(decorated),
++        _ => None,
++    }
++}
++
++/// Whether a generator is one because `@contextmanager` asks for it.
++pub(super) fn is_context_manager(function: &ast::StmtFunctionDef) -> bool {
++    function.decorator_list.iter().any(|decorator| {
++        matches!(
++            last_name(&decorator.expression),
++            Some("contextmanager" | "asynccontextmanager")
++        )
++    })
++}
++
++/// What a function with `@contextmanager` gives that yields this.
++pub(super) fn context_manager<'db>(
++    db: &'db dyn Db,
++    env: &ProgramEnvironment<'db>,
++    yielded: Type<'db>,
++    is_async: bool,
++) -> Option<Type<'db>> {
++    let module = ModuleName::new_static("contextlib")?;
++    let module = resolve_module_confident(db, env.resolver_environment(db), &module)?;
++    let file = ProgramFile::new(db, module.file(db)?, env.program(db));
++    let (name, arguments) = if is_async {
++        ("_AsyncGeneratorContextManager", vec![yielded, Type::none(db, env)])
++    } else {
++        (
++            "_GeneratorContextManager",
++            vec![yielded, Type::none(db, env), Type::object()],
++        )
++    };
++    let class = imported_symbol(db, env, Some(file), name, None)
++        .place
++        .ignore_possibly_undefined()?
++        .as_class_literal()?
++        .as_static()?;
++    let context = class.generic_context(db)?;
++    (context.len(db) == arguments.len()).then(|| {
++        let class = class.apply_specialization(db, |_| context.specialize(db, arguments));
++        Type::instance(db, env, class)
++    })
++}
 diff --git a/crates/ty_python_semantic/src/types/ide_support.rs b/crates/ty_python_semantic/src/types/ide_support.rs
 index 87479ef..bd98329 100644
 --- a/crates/ty_python_semantic/src/types/ide_support.rs
@@ -2519,7 +2753,7 @@ index ff39d35..823eefe 100644
      }
  }
 diff --git a/crates/ty_python_semantic/src/types/infer/builder/function.rs b/crates/ty_python_semantic/src/types/infer/builder/function.rs
-index 3d78d1d..2b4628f 100644
+index 3d78d1d..cb568c9 100644
 --- a/crates/ty_python_semantic/src/types/infer/builder/function.rs
 +++ b/crates/ty_python_semantic/src/types/infer/builder/function.rs
 @@ -12,6 +12,7 @@ use crate::{
@@ -2530,7 +2764,27 @@ index 3d78d1d..2b4628f 100644
          diagnostic::{
              ABSTRACT_AND_FINAL_METHOD, ASSERT_TYPE_UNSPELLABLE_SUBTYPE, DISJOINT_CAST,
              FINAL_ON_NON_METHOD, INVALID_ARGUMENT_TYPE, INVALID_PARAMETER_DEFAULT,
-@@ -1215,7 +1216,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
+@@ -672,6 +673,19 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
+                     _ => {}
+                 }
+             }
++            if function.returns.is_none()
++                && !is_decorated_overload
++                && !is_decorated_overload_implementation
++                && let Some(ty) = crate::types::handed_on::applied(
++                    db,
++                    &decorator_node.expression,
++                    |e| decorator_inference.and_then(|inference| inference.expression_type(e)),
++                    inferred_ty,
++                )
++            {
++                inferred_ty = ty;
++                continue;
++            }
+             let decorated_ty = inferred_ty;
+             inferred_ty = self.apply_decorator(
+                 *decorator_ty,
+@@ -1215,7 +1229,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
              } else if let Some(ty) = self.special_first_method_parameter_type(parameter) {
                  ty
              } else {
@@ -3147,10 +3401,10 @@ index e082a66..dd75658 100644
  
 diff --git a/crates/ty_server/src/extension.rs b/crates/ty_server/src/extension.rs
 new file mode 100644
-index 0000000..8eedc85
+index 0000000..3d7ed6f
 --- /dev/null
 +++ b/crates/ty_server/src/extension.rs
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,160 @@
 +//! Lets the program around the server answer requests itself, with the server's own databases.
 +
 +use std::sync::OnceLock;
@@ -3176,6 +3430,9 @@ index 0000000..8eedc85
 +    pub capabilities: fn(&mut Value),
 +    /// The files that may call what is defined there, where not all are looked into, and what to say of it.
 +    pub may_call: fn(&ProjectDatabase, File, TextSize) -> (Option<FxHashSet<File>>, Option<String>),
++    /// The methods of base classes that the one defined there overrides, and what to say when they
++    /// have callers.
++    pub overridden: fn(&ProjectDatabase, File, TextSize) -> Vec<(File, TextSize, String)>,
 +    /// Where the field is declared that is named there without a dot, such as `replace(x, name=1)`.
 +    pub field_at: fn(&ProjectDatabase, File, TextSize) -> Option<(File, TextSize)>,
 +    /// Whether what ty found out takes too much memory. The projects then start anew before the next
@@ -3213,6 +3470,16 @@ index 0000000..8eedc85
 +    EXTENSION
 +        .get()
 +        .map_or((None, None), |e| (e.may_call)(db, file, offset))
++}
++
++pub(crate) fn overridden(
++    db: &ProjectDatabase,
++    file: File,
++    offset: TextSize,
++) -> Vec<(File, TextSize, String)> {
++    EXTENSION
++        .get()
++        .map_or_else(Vec::new, |e| (e.overridden)(db, file, offset))
 +}
 +
 +pub(crate) fn field_at(
@@ -3348,7 +3615,7 @@ index 4f90a2c..a7e278d 100644
      match LspRequestMethod::from(req.method.as_str()) {
          requests::ExecuteCommand::METHOD => sync_request_task::<requests::ExecuteCommand>(req),
 diff --git a/crates/ty_server/src/server/api/requests/call_hierarchy_incoming_calls.rs b/crates/ty_server/src/server/api/requests/call_hierarchy_incoming_calls.rs
-index efdef9b..7c981a2 100644
+index efdef9b..a43ea9c 100644
 --- a/crates/ty_server/src/server/api/requests/call_hierarchy_incoming_calls.rs
 +++ b/crates/ty_server/src/server/api/requests/call_hierarchy_incoming_calls.rs
 @@ -24,7 +24,7 @@ impl RequestHandler for CallHierarchyIncomingCallsRequestHandler {
@@ -3360,7 +3627,7 @@ index efdef9b..7c981a2 100644
          params: CallHierarchyIncomingCallsParams,
      ) -> crate::server::Result<Option<Vec<CallHierarchyIncomingCall>>> {
          let encoding = snapshot.position_encoding();
-@@ -41,7 +41,16 @@ impl BackgroundRequestHandler for CallHierarchyIncomingCallsRequestHandler {
+@@ -41,7 +41,27 @@ impl BackgroundRequestHandler for CallHierarchyIncomingCallsRequestHandler {
                  continue;
              };
  
@@ -3369,17 +3636,39 @@ index efdef9b..7c981a2 100644
 +            if let Some(note) = note {
 +                crate::extension::tell(client, &note);
 +            }
-+            for call in ty_ide::incoming_calls_among(
++            let own = ty_ide::incoming_calls_among(
 +                db,
 +                db.program_file(file),
 +                offset,
 +                among.as_ref(),
-+            ) {
++            );
++            // The code there may run as well where a method that it overrides is called.
++            let mut found: Vec<_> = own.into_iter().collect();
++            for (file, offset, note) in crate::extension::overridden(db, file, offset) {
++                let more = ty_ide::incoming_calls_among(db, db.program_file(file), offset, None);
++                let before = found.len();
++                found.extend(more);
++                if found.len() > before {
++                    crate::extension::tell(client, &note);
++                }
++            }
++            for call in found {
                  // `from_ranges` are byte offsets into `call.from.file` (the caller),
                  // NOT into `file` (the prepared/queried symbol). Capture the caller
                  // file before moving `call.from` into `convert_to_lsp_item`.
-@@ -58,6 +67,7 @@ impl BackgroundRequestHandler for CallHierarchyIncomingCallsRequestHandler {
-                 calls.push(CallHierarchyIncomingCall { from, from_ranges });
+@@ -55,9 +75,17 @@ impl BackgroundRequestHandler for CallHierarchyIncomingCallsRequestHandler {
+                     .filter_map(|range| range.to_lsp_range(db, caller_file, encoding))
+                     .map(|file_range| file_range.local_range())
+                     .collect();
+-                calls.push(CallHierarchyIncomingCall { from, from_ranges });
++                let is_same = |c: &&mut CallHierarchyIncomingCall| {
++                    c.from.uri == from.uri && c.from.selection_range == from.selection_range
++                };
++                if let Some(known) = calls.iter_mut().find(is_same) {
++                    known.from_ranges.extend(from_ranges);
++                } else {
++                    calls.push(CallHierarchyIncomingCall { from, from_ranges });
++                }
              }
          }
 +        crate::extension::forget_if_full(client);

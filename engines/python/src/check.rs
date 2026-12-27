@@ -107,11 +107,18 @@ fn of_ty(db: &ProjectDatabase, file: File, d: &Diagnostic, level: Severity) -> V
     if let Some((_, name)) = &meant {
         message += &format!("\nDid you mean `{name}`?");
     }
+    let forgotten = salsa::attach(db, || sure::forgotten_await(db, file, d));
+    if let Some((_, with)) = &forgotten {
+        message += if with.is_some() { "\nIs `await` missing?" } else { "\nIs `await` missing? It needs an `async def` around it." };
+    }
     let range = d.range().map_or_else(|| text::range(db, file, Default::default()), |r| text::range(db, file, r));
     let mut o = json!({"range": range, "severity": number(level), "code": d.id().to_string(), "source": TY, "message": message});
     add_fix(db, file, d, &mut o);
     if let Some((at, name)) = meant {
         o["data"]["meant"] = meant::fix(db, file, at, &name);
+    }
+    if let Some((at, Some(with))) = forgotten {
+        o["data"]["meant"] = json!({"title": "Add `await`", "edits": [{"range": text::range(db, file, at), "newText": with}]});
     }
     if !related.is_empty() {
         o["relatedInformation"] = json!(related);

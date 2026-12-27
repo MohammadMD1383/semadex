@@ -747,6 +747,8 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   and the operators, and counts the places where the type is unknown.
 - Fields are followed where no dot leads to them: `replace(self, size=1)`, `case Cart(size=1)`, and the keys of a `TypedDict`
   in `cart["size"]`, `cart.get("size")` and `{"size": 1}`. `refs`, `def` and `rename` know them all, and start from any.
+- `refs` and `callers` of a method also list where it is called through a class above, and say so. `refs` of an attribute lists who sets it.
+- What a function returns is known without annotations, also with `@cached_property`, `@cache` and `@contextmanager`.
 - Values that Python can't read are errors: `re.compile("(")`, `int("1.5")`, `{[1]: 2}`.
 - Mistakes in `pyproject.toml`, `ruff.toml` and `ty.toml` are found by `check` too: what can't be read, and rules, options and versions
   that don't exist.

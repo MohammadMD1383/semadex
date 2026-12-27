@@ -345,7 +345,9 @@ impl Rename<'_> {
             return;
         }
         let all: Vec<&Place> = self.classes.iter().chain(&self.heirs).collect();
+        let classes: Vec<_> = all.iter().map(|c| (c.file, c.name)).collect();
         self.found.extend(looked_up(self.db, &self.old, self.keys, &all));
+        self.handed_on(&classes);
         for c in &self.classes {
             let s = Source::new(self.db, c.file);
             for a in members::class_at(&s, c.name).into_iter().flat_map(|c| &c.body).filter_map(|b| b.as_assign_stmt()) {
@@ -399,29 +401,28 @@ impl Rename<'_> {
                 }
             }
         }
-        self.partials(&functions);
+        self.handed_on(&functions);
         Ok(())
     }
 
-    /// `partial(function, name=1)`.
-    fn partials(&mut self, functions: &[(File, TextRange)]) {
+    /// `partial(function, name=1)`, `pool.submit(function, name=1)`, `builds(Class, name=1)`.
+    fn handed_on(&mut self, functions: &[(File, TextRange)]) {
         if functions.is_empty() {
             return;
         }
         let old = self.old.as_str();
-        let files = self.db.project_files().filter(|f| {
-            let text = source_text(self.db, *f);
-            text.as_str().contains("partial") && text.as_str().contains(old)
-        });
+        let files = self.db.project_files().filter(|f| source_text(self.db, *f).as_str().contains(old));
         let found = in_each(self.db, files.collect(), |db, file| {
             let s = Source::new(db, file);
             let mut p = Partials(old, vec![]);
             s.body().iter().for_each(|b| p.visit_stmt(b));
-            let is_one = |of: TextRange| {
-                let targets = salsa::attach(db, || ty_ide::goto_definition(db, db.program_file(file), of.end() - text::size(1)));
-                targets.into_iter().flat_map(|t| t.value.into_iter()).any(|t| functions.contains(&(t.file(), t.focus_range())))
+            let targets = |at: TextRange| {
+                let targets = salsa::attach(db, || ty_ide::goto_definition(db, db.program_file(file), at.end() - text::size(1)));
+                targets.into_iter().flat_map(|t| t.value.into_iter()).map(|t| (t.file(), t.focus_range())).collect::<Vec<_>>()
             };
-            p.1.into_iter().filter(|(of, _)| is_one(*of)).map(|(_, r)| (file, r)).collect::<Vec<_>>()
+            // The function that is called may have a parameter of this name itself.
+            let is_one = |p: &Partial| (p.is_partial || targets(p.name).is_empty()) && p.given.iter().any(|of| targets(*of).iter().any(|t| functions.contains(t)));
+            p.1.into_iter().filter(is_one).map(|p| (file, p.name)).collect::<Vec<_>>()
         });
         self.found.extend(found.into_iter().flatten());
     }
@@ -762,7 +763,7 @@ fn relatives(db: &ProjectDatabase, mut work: Vec<Place>, has: impl Fn(&Place) ->
 }
 
 /// The class that a place gives the member to.
-fn owner(s: &Source, old: &str, at: TextRange) -> Option<Place> {
+pub fn owner(s: &Source, old: &str, at: TextRange) -> Option<Place> {
     let around = scopes_around(s, at);
     let class = |c: &ast::StmtClassDef| Some(Place { file: s.file, name: c.name.range() });
     match kind_at(s, at) {
@@ -931,17 +932,22 @@ impl<'n> SourceOrderVisitor<'n> for Lookups<'_, 'n> {
     }
 }
 
-/// The function of each `partial` that gives the parameter, and where it names it.
-struct Partials<'a>(&'a str, Vec<(TextRange, TextRange)>);
+/// A call that names the parameter and hands on functions.
+struct Partial {
+    given: Vec<TextRange>,
+    name: TextRange,
+    is_partial: bool,
+}
+
+struct Partials<'a>(&'a str, Vec<Partial>);
 
 impl<'n> SourceOrderVisitor<'n> for Partials<'_> {
     fn enter_node(&mut self, node: AnyNodeRef<'n>) -> TraversalSignal {
-        if let AnyNodeRef::ExprCall(c) = node
-            && matches!(&*c.func, Expr::Name(ast::ExprName { id, .. }) | Expr::Attribute(ast::ExprAttribute { attr: ast::Identifier { id, .. }, .. }) if id.starts_with("partial"))
-            && let Some(of) = c.arguments.args.first()
-        {
+        if let AnyNodeRef::ExprCall(c) = node {
+            let given: Vec<TextRange> = c.arguments.args.iter().filter(|a| matches!(a, Expr::Name(_) | Expr::Attribute(_))).map(|a| a.range()).collect();
+            let is_partial = matches!(&*c.func, Expr::Name(ast::ExprName { id, .. }) | Expr::Attribute(ast::ExprAttribute { attr: ast::Identifier { id, .. }, .. }) if id.starts_with("partial"));
             let named = c.arguments.keywords.iter().filter_map(|k| k.arg.as_ref()).filter(|a| a.as_str() == self.0);
-            self.1.extend(named.map(|a| (of.range(), a.range())));
+            self.1.extend(named.filter(|_| !given.is_empty()).map(|a| Partial { given: given.clone(), name: a.range(), is_partial }));
         }
         TraversalSignal::Traverse
     }
@@ -997,6 +1003,10 @@ impl Mentions<'_, '_, '_> {
     fn means(&self, path: &str) -> bool {
         if path == self.old {
             return self.is_home && (!self.is_member || self.classes.last().is_some_and(|c| self.full.iter().any(|f| f.ends_with(&format!(".{c}.{}", self.old)))));
+        }
+        let is_own = |c: &String| self.full.iter().any(|f| f.ends_with(&format!(".{c}.{}", self.old)));
+        if self.is_member && path.strip_prefix("self.") == Some(self.old) {
+            return self.is_home && self.classes.last().is_some_and(is_own);
         }
         self.full.iter().any(|f| f == path || path.contains('.') && f.strip_suffix(path).is_some_and(|b| b.ends_with('.')) && (self.is_member || self.full.len() == 1))
     }
@@ -1065,7 +1075,7 @@ impl<'n> SourceOrderVisitor<'n> for Mentions<'_, '_, '_> {
 }
 
 /// Where the class itself gives its objects this member.
-fn given_at(db: &ProjectDatabase, class: &Place, name: &str) -> Vec<TextRange> {
+pub fn given_at(db: &ProjectDatabase, class: &Place, name: &str) -> Vec<TextRange> {
     if !source_text(db, class.file).as_str().contains(name) {
         return vec![];
     }

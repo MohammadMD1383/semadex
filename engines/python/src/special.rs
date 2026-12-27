@@ -2,7 +2,7 @@
 //! `len(cart)`.
 
 use crate::imports::{ProjectFiles, Source, in_each};
-use crate::members::below;
+use crate::members::{above, below, is_ours};
 use crate::signature::{Place, function_at};
 use crate::{large, rename, text};
 use ruff_db::files::File;
@@ -11,6 +11,7 @@ use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal
 use ruff_python_ast::{self as ast, AnyNodeRef, CmpOp, Expr, ExprContext, Operator, Stmt, UnaryOp};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::FxHashSet;
+use std::collections::VecDeque;
 use ty_project::{ProjectDatabase, SemanticDb as _};
 use ty_python_semantic::types::certainty;
 
@@ -19,8 +20,8 @@ pub fn references(db: &ProjectDatabase, file: File, at: TextSize, with_declarati
     let program = db.program_file(file);
     let mut all: Vec<(File, TextRange)> = salsa::attach(db, || ty_ide::find_references(db, program, at, with_declaration)).into_iter().flatten().map(|r| (r.file(), r.range())).collect();
     let Some(method) = method_at(db, file, at) else {
-        fields(db, file, at, with_declaration, &mut all);
-        return (all, None);
+        let note = members(db, file, at, with_declaration, &mut all);
+        return (all, note);
     };
     let near = named(db, &method);
     let is_large = near.is_some();
@@ -53,22 +54,66 @@ pub fn references(db: &ProjectDatabase, file: File, at: TextSize, with_declarati
     (all, note)
 }
 
-/// Adds where a field is named without a dot: `replace(x, name=1)`, `t["name"]`, `{"name": 1}`.
-fn fields(db: &ProjectDatabase, file: File, at: TextSize, with_declaration: bool, all: &mut Vec<(File, TextRange)>) {
+/// Adds where a member is named without a dot, as in `replace(x, name=1)`, `t["name"]` and `{"name": 1}`,
+/// and where it is reached through a class above.
+fn members(db: &ProjectDatabase, file: File, at: TextSize, with_declaration: bool, all: &mut Vec<(File, TextRange)>) -> Option<String> {
     let place = rename::field_at(db, file, at);
     let (file, at) = place.unwrap_or((file, at));
-    let program = db.program_file(file);
+    let references = |file: File, at: TextSize, with: bool| salsa::attach(db, || ty_ide::find_references(db, db.program_file(file), at, with)).into_iter().flatten().map(|r| (r.file(), r.range())).collect::<Vec<_>>();
     if place.is_some() {
-        let found = salsa::attach(db, || ty_ide::find_references(db, program, at, with_declaration));
-        *all = found.into_iter().flatten().map(|r| (r.file(), r.range())).collect();
+        *all = references(file, at, with_declaration);
     }
-    let declared = salsa::attach(db, || ty_ide::goto_declaration(db, program, at)).into_iter().flat_map(|t| t.value.into_iter());
+    let declared = salsa::attach(db, || ty_ide::goto_declaration(db, db.program_file(file), at)).into_iter().flat_map(|t| t.value.into_iter());
     let declared: Vec<_> = declared.map(|t| (t.file(), t.focus_range())).filter(|(_, r)| !r.is_empty()).collect();
-    let Some((file, own)) = declared.first() else { return };
-    let name = source_text(db, *file).as_str()[*own].to_string();
+    let (file, own) = *declared.first()?;
+    let name = source_text(db, file).as_str()[own].to_string();
     all.extend(rename::fields_looked_up(db, &name, &declared));
     let mut seen = FxHashSet::default();
     all.retain(|p| seen.insert(*p));
+    // What sets a property is another function of the same name.
+    let source = Source::new(db, file);
+    if let Some(class) = function_at(source.body(), own).and_then(|f| f.class) {
+        let parts = rename::given_at(db, &Place { file, name: class.name.range() }, &name);
+        for r in parts.iter().filter(|r| **r != own) {
+            all.extend(references(file, r.start(), false).into_iter().filter(|p| !(p.0 == file && parts.contains(&p.1)) && seen.insert(*p)));
+        }
+    }
+    let mut note = None;
+    for (file, at, text) in overridden(db, file, own.start()) {
+        let before = all.len();
+        all.extend(references(file, at, false).into_iter().filter(|p| seen.insert(*p)));
+        if all.len() > before {
+            note.get_or_insert(text);
+        }
+    }
+    note
+}
+
+/// The same member in the classes of the project above the one that defines it here, the nearest first.
+pub fn overridden(db: &ProjectDatabase, file: File, at: TextSize) -> Vec<(File, TextSize, String)> {
+    let (s, range) = (Source::new(db, file), TextRange::empty(at));
+    let name = source_text(db, file).as_str()[at.to_usize()..].split(|c: char| c != '_' && !c.is_alphanumeric()).next().unwrap_or("").to_string();
+    // Python looks for a private name in the same class only.
+    if name.starts_with("__") {
+        return vec![];
+    }
+    let Some(class) = rename::owner(&s, &name, TextRange::at(range.start(), text::size(name.len()))) else { return vec![] };
+    let title = |c: &Place| format!("{}.{name}", &source_text(db, c.file).as_str()[c.name]);
+    let mut found = Vec::new();
+    let mut seen = FxHashSet::from_iter([(class.file, class.name)]);
+    let mut next = VecDeque::from([class.clone()]);
+    while let Some(c) = next.pop_front() {
+        for (_, up) in above(db, &c) {
+            if !is_ours(db, up.file) || !seen.insert((up.file, up.name)) {
+                continue;
+            }
+            if let Some(r) = rename::given_at(db, &up, &name).first() {
+                found.push((up.file, r.start(), format!("some of these go through `{}`, which `{}` overrides", title(&up), title(&class))));
+            }
+            next.push_back(up);
+        }
+    }
+    found
 }
 
 /// The files that name the class or one made from it, where the project is large. Types take more memory
