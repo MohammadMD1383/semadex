@@ -850,6 +850,17 @@ impl Call<'_> {
         locations.iter().filter_map(line).collect()
     }
 
+    /// The lines that the edits of a workspace edit touch, for `missed`.
+    fn lines_changed(&self, edits: &Value) -> HashSet<missed::Line> {
+        let line = |(uri, edits): (Value, &Value)| {
+            let path = uri.as_str().and_then(text::path_of).map(|p| self.ws.real(p));
+            // One edit may change several lines.
+            let lines = |e: &Value| line_of(&e["range"]["start"])..=line_of(&e["range"]["end"]);
+            edits.as_array().into_iter().flatten().flat_map(lines).filter_map(|l| Some((path.clone()?, l))).collect::<Vec<_>>()
+        };
+        text_edits(edits).flat_map(line).collect()
+    }
+
     /// The usages of the symbol asked about that the engine left out of `known`, and a note on those that no engine
     /// is sure of. `done` is what didn't happen to them.
     fn missed(&self, known: HashSet<missed::Line>, done: &str) -> Vec<Value> {
@@ -1531,6 +1542,10 @@ impl Call<'_> {
         if plan.is_empty() && self.params["name"].is_null() && a["data"].get("newName").is_some() {
             return Err(Error::usage(format!("without a new name this changes nothing; say in `name` what you want ({})", a["title"].as_str().unwrap_or(""))));
         }
+        // Calls that no engine knows for sure keep the old arguments. Known ones may be right as they are.
+        if start == end && a["title"].as_str().is_some_and(|t| t.starts_with("Change the parameters") || t.starts_with("Change") && t.contains("signature")) {
+            self.missed(self.lines_changed(&a["edit"]), "changed");
+        }
         // What it makes may get a name that is taken.
         if let Some(name) = self.str("name").filter(|n| n.chars().all(|c| c.is_alphanumeric() || c == '_')) {
             taken::refuse(self.ws, &s, &a["edit"], name, false)?;
@@ -1964,13 +1979,7 @@ impl Call<'_> {
             self.unsure.borrow_mut().extend(o.above.iter().map(|m| format!("with its new name it overrides {m}")));
         }
         let leaves = |edits: &Value| {
-            let line = |(uri, edits): (Value, &Value)| {
-                let path = uri.as_str().and_then(text::path_of).map(|p| self.ws.real(p));
-                // One edit may change several lines.
-                let lines = |e: &Value| line_of(&e["range"]["start"])..=line_of(&e["range"]["end"]);
-                edits.as_array().into_iter().flatten().flat_map(lines).filter_map(|l| Some((path.clone()?, l))).collect::<Vec<_>>()
-            };
-            let used = self.missed(text_edits(edits).flat_map(line).collect(), "changed");
+            let used = self.missed(self.lines_changed(edits), "changed");
             self.note_left_out(&used, "it is also used here, which the engine did not change");
         };
         let others: Vec<View> = views.collect();
