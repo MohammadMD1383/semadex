@@ -3465,3 +3465,40 @@ fn strings_that_name_a_key_of_a_value() {
     let t = e.applied("a.ts", &edit);
     assert!(t.contains("{ tiny: 1") && t.contains("Box(\"tiny\", \"small\")") && t.contains("{ size: \"tiny\" }") && t.contains("return \"tiny\"") && t.contains("all = \"tiny\""), "{t}");
 }
+
+#[test]
+fn callees_of_dynamic_imports_and_reassigned_functions() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "module": "esnext", "moduleResolution": "bundler", "types": []}}"#),
+        ("load.ts", "export function load() { return 1; }\n"),
+        ("a.ts", "export async function run() {\n  const { load } = await import('./load');\n  let local = () => 1;\n  local = () => 2;\n  return load() + local();\n}\n"),
+    ]);
+    let item = e.at("textDocument/prepareCallHierarchy", "a.ts", "run", json!({}))[0].clone();
+    let calls = e.ask("callHierarchy/outgoingCalls", json!({"item": item}));
+    let all = calls.as_array().unwrap();
+    assert!(all.iter().any(|c| c["to"]["name"] == "load" && c["to"]["uri"] == e.uri("load.ts")
+        && c["fromRanges"].as_array().unwrap().iter().any(|r| r["start"]["line"] == 4)), "{calls}");
+    assert!(all.iter().any(|c| c["to"]["name"] == "local" && c["to"]["uri"] == e.uri("a.ts")
+        && c["fromRanges"].as_array().unwrap().iter().any(|r| r["start"]["line"] == 4)), "{calls}");
+}
+
+#[test]
+fn implementations_of_interface_accessors_are_concrete() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true}}"#),
+        ("a.ts", "export interface P { get value(): number }\nexport interface Q extends P { get value(): number }\nexport class A implements Q { get value() { return 1; } }\nexport const p: P = new A();\np.value;\n"),
+    ]);
+    let r = e.at("textDocument/implementation", "a.ts", "value", json!({}));
+    assert_eq!(e.places(&r), ["a.ts:3"], "{r}");
+}
+
+#[test]
+fn references_from_an_import_exclude_the_original_declaration() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"module": "esnext", "moduleResolution": "bundler"}}"#),
+        ("a.ts", "export function look() {}\nlook();\n"),
+        ("b.ts", "import { look } from './a';\nlook();\n"),
+    ]);
+    let found = references(&mut e, "b.ts", "look();");
+    assert_eq!(found, ["a.ts:2", "b.ts:2"]);
+}
