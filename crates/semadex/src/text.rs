@@ -100,8 +100,8 @@ pub fn find_word(line: &str, name: &str) -> Option<usize> {
     Some(line[..i].chars().count() + 1)
 }
 
-/// The parts of a line in quotes or in `/* */`, in any language. A quote that nothing closes is none, such as the one
-/// of a lifetime.
+/// The parts of a line in quotes, in `/* */`, or after `//`, in any language. A quote that nothing closes is none,
+/// such as the one of a lifetime.
 fn quoted(line: &str) -> Vec<std::ops::Range<usize>> {
     let mut out: Vec<std::ops::Range<usize>> = Vec::new();
     let mut before = ' ';
@@ -109,16 +109,35 @@ fn quoted(line: &str) -> Vec<std::ops::Range<usize>> {
     while let Some((i, c)) = rest.next() {
         let after = i + c.len_utf8();
         let end = match c {
-            '"' | '\'' if c == '"' || !before.is_alphanumeric() => {
+            '"' => {
                 let mut escaped = false;
                 let close = line[after..].char_indices().find(|&(_, k)| {
-                    let closes = k == c && !escaped;
+                    let closes = k == '"' && !escaped;
                     escaped = k == '\\' && !escaped;
                     closes
                 });
                 close.map(|(n, _)| after + n + 1)
             }
+            '\'' if !before.is_alphanumeric() => {
+                let is_lifetime = matches!(before, '<' | '&')
+                    && line[after..].starts_with(|k: char| k.is_alphabetic() || k == '_')
+                    && !line[after..].trim_start_matches(|k: char| k.is_alphanumeric() || k == '_').starts_with('\'');
+                if is_lifetime {
+                    None
+                } else {
+                    let mut escaped = false;
+                    let close = line[after..].char_indices().find(|&(_, k)| {
+                        let closes = k == '\'' && !escaped;
+                        escaped = k == '\\' && !escaped;
+                        closes
+                    });
+                    close
+                        .map(|(n, _)| after + n + 1)
+                        .filter(|&end| !line[end..].starts_with(|k: char| k.is_alphanumeric() || k == '_'))
+                }
+            }
             '/' if line[after..].starts_with('*') => line[after + 1..].find("*/").map(|n| after + 1 + n + 2),
+            '/' if line[after..].starts_with('/') => Some(line.len()),
             _ => None,
         };
         before = c;
@@ -389,10 +408,14 @@ mod tests {
         assert_eq!(find_word(r#"log("a \" name", name)"#, "name"), Some(18));
         assert_eq!(find_word("@get:JvmName(\"name\") val name = 0", "name"), Some(26));
         assert_eq!(find_word("log('é', 'name', /* name */ name)", "name"), Some(29));
-        assert_eq!(find_word("fn f<'a>(name: &'a str) { name }", "name"), Some(27));
+        assert_eq!(find_word("fn f<'a>(name: &'a str) { name }", "name"), Some(10));
+        assert_eq!(find_word("fn f<'a, 'b>(name: &'a str, other: &'b str) { name }", "name"), Some(14));
+        assert_eq!(find_word("fn f<'a>(s: &'a str, name: char) { let c = ' '; }", "name"), Some(22));
         assert_eq!(find_word("don't(name, 'x', name)", "name"), Some(7));
         assert_eq!(find_word("import name from \"name\"", "name"), Some(8));
         assert_eq!(find_word("log(\"name\")", "name"), Some(6));
+        assert_eq!(find_word("log(\"name\") // name", "name"), Some(6));
+        assert_eq!(find_word("x = \"https://name\" + name", "name"), Some(22));
     }
 
     #[test]
