@@ -1,7 +1,7 @@
 //! A project folder: which engines apply to it, and how names and positions are resolved.
 
 use crate::error::{Error, Kind, Result};
-use crate::memory::Use;
+use crate::memory::{self, Use};
 use crate::plugin::{EngineSpec, Plugin, TaskSpec};
 use crate::session::{self, Session};
 use crate::text;
@@ -101,25 +101,29 @@ impl Workspace {
         }
     }
 
-    /// Stops engines while all of them together use more than `limit` MB.
-    pub fn save_memory(&self, limit: u64) {
+    /// Stops engines while all of them together use more than `limit` MB, or those of all projects do. `note` is where
+    /// this process tells the others what its engines use.
+    pub fn save_memory(&self, limit: u64, note: &Path) {
         let mut all = self.sessions.lock().unwrap();
+        let others = memory::other_notes(note);
         loop {
             let used: Vec<Use> = all
                 .iter()
                 .map(|s| {
                     // More than one owner means a query is running on it.
                     let busy = Arc::strong_count(s) > 1 || s.client.loading().is_some();
-                    let mb = crate::memory::of_tree(s.client.pid());
+                    let mb = memory::of_tree(s.client.pid());
                     if !busy {
                         let _ = s.loaded_mb.compare_exchange(0, mb, Relaxed, Relaxed);
                     }
                     Use { mb, loaded_mb: s.loaded_mb.load(Relaxed), idle_secs: s.used.lock().unwrap().elapsed().as_secs(), busy }
                 })
                 .collect();
-            let Some(i) = crate::memory::to_stop(&used, limit) else { return };
+            let (own, shared) = (memory::to_stop(&used, limit), memory::to_yield(&used, &others, limit));
+            let Some(i) = own.or(shared) else { return memory::write_note(note, &used) };
             let s = all.remove(i);
-            eprintln!("stopped the engine `{}`, which used {} MB: the limit for all is {limit} MB", s.spec.id, used[i].mb);
+            let of = if own.is_some() { "for all" } else { "for the engines of all projects" };
+            eprintln!("stopped the engine `{}`, which used {} MB: the limit {of} is {limit} MB", s.spec.id, used[i].mb);
         }
     }
 

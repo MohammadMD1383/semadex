@@ -1,5 +1,7 @@
 //! What engines need of the machine's memory, and what to do when it is too much.
 
+use std::path::{Path, PathBuf};
+
 /// Memory of a process and everything it started, in MB.
 pub fn of_tree(pid: u32) -> u64 {
     let parents = system::parents();
@@ -118,7 +120,7 @@ mod system {
     }
 }
 
-/// What the engines of one project may use together, in MB: `SEMADEX_MEMORY_MB`, else half of the
+/// What all engines may use together, in MB: `SEMADEX_MEMORY_MB`, else half of the
 /// machine's or the container's memory.
 pub fn limit() -> u64 {
     if let Some(mb) = std::env::var("SEMADEX_MEMORY_MB").ok().and_then(|v| v.parse().ok()) {
@@ -152,9 +154,72 @@ pub fn to_stop(engines: &[Use], limit: u64) -> Option<usize> {
     grown.or_else(unused).map(|(i, _)| i)
 }
 
+/// An engine that nobody asked for this long makes room for those of other projects.
+const RESTED: u64 = 60;
+
+/// Which of a project's own engines to stop because those of all projects together use more than the limit: the one
+/// unused for longest, if it is one of these. The other background processes see to theirs in the same way.
+pub fn to_yield(own: &[Use], others: &[Use], limit: u64) -> Option<usize> {
+    if others.is_empty() || own.iter().chain(others).map(|e| e.mb).sum::<u64>() <= limit {
+        return None;
+    }
+    let longest = |all: &[Use]| all.iter().enumerate().filter(|(_, e)| !e.busy).max_by_key(|(_, e)| e.idle_secs).map(|(i, e)| (i, e.idle_secs));
+    let (i, idle) = longest(own)?;
+    (idle >= RESTED && longest(others).is_none_or(|(_, theirs)| theirs <= idle)).then_some(i)
+}
+
+/// A background process writes down what its engines use, beside its socket.
+pub fn write_note(at: &Path, engines: &[Use]) {
+    let lines: String = engines.iter().map(|e| format!("{} {} {}\n", e.mb, e.idle_secs, u8::from(e.busy))).collect();
+    let _ = std::fs::write(at, lines);
+}
+
+/// What the other background processes wrote in the last minute. An older note is of one that was killed.
+pub fn other_notes(own: &Path) -> Vec<Use> {
+    let Some(files) = own.parent().and_then(|d| std::fs::read_dir(d).ok()) else { return Vec::new() };
+    let notes = files.flatten().map(|f| f.path()).filter(|p| p.extension() == own.extension() && p != own);
+    let read = |p: PathBuf| {
+        let age = p.metadata().ok()?.modified().ok()?.elapsed().unwrap_or_default().as_secs();
+        if age > 60 {
+            let _ = std::fs::remove_file(&p);
+            return None;
+        }
+        Some((age, std::fs::read_to_string(p).ok()?))
+    };
+    let parse = |line: &str, age: u64| {
+        let n: Vec<u64> = line.split(' ').filter_map(|n| n.parse().ok()).collect();
+        let [mb, idle, busy] = n[..] else { return None };
+        Some(Use { mb, loaded_mb: 0, idle_secs: idle + age, busy: busy == 1 })
+    };
+    notes.filter_map(read).flat_map(|(age, t)| t.lines().filter_map(|l| parse(l, age)).collect::<Vec<_>>()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projects_make_room_for_each_other() {
+        let e = |mb, idle_secs, busy| Use { mb, loaded_mb: mb, idle_secs, busy };
+        assert_eq!(to_yield(&[e(900, 500, false)], &[e(100, 1, false)], 1000), None);
+        assert_eq!(to_yield(&[e(900, 500, false)], &[], 500), None);
+        assert_eq!(to_yield(&[e(200, 70, false), e(900, 500, false)], &[e(100, 1, false)], 1000), Some(1));
+        // The other one has rested longer, this one is needed, this one is at work.
+        assert_eq!(to_yield(&[e(900, 500, false)], &[e(200, 501, false)], 1000), None);
+        assert_eq!(to_yield(&[e(900, 20, false)], &[e(200, 1, false)], 1000), None);
+        assert_eq!(to_yield(&[e(900, 500, true)], &[e(200, 1, false)], 1000), None);
+    }
+
+    #[test]
+    fn notes_are_read_by_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.use"), dir.path().join("b.use"));
+        write_note(&a, &[Use { mb: 300, loaded_mb: 0, idle_secs: 7, busy: false }, Use { mb: 5, loaded_mb: 0, idle_secs: 0, busy: true }]);
+        std::fs::write(dir.path().join("b.log"), "1 1 1\n").unwrap();
+        assert!(other_notes(&a).is_empty());
+        let seen: Vec<_> = other_notes(&b).iter().map(|e| (e.mb, e.busy)).collect();
+        assert_eq!(seen, [(300, false), (5, true)]);
+    }
 
     #[test]
     fn a_process_counts_with_what_it_started() {

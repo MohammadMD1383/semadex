@@ -223,7 +223,7 @@ pub fn serve(root: PathBuf, sock: &Path) -> Result<()> {
             loop {
                 std::thread::sleep((engine / 4).clamp(Duration::from_millis(200), Duration::from_secs(15)));
                 ws.stop_idle(engine);
-                ws.save_memory(limit);
+                ws.save_memory(limit, &sock.with_extension("use"));
                 let outdated = || socket(&root).is_ok_and(|now| now != name);
                 if busy.load(Ordering::SeqCst) == 0 && (last.lock().unwrap().elapsed() > daemon || outdated()) {
                     leave(&ws, &sock);
@@ -308,6 +308,7 @@ fn wait_for_the_end() {
 
 fn leave(ws: &Workspace, sock: &Path) -> ! {
     let _ = std::fs::remove_file(sock);
+    let _ = std::fs::remove_file(sock.with_extension("use"));
     ws.stop_all();
     std::process::exit(0)
 }
@@ -324,6 +325,7 @@ fn answer(ws: &Workspace, sock: &Path, stream: &UnixStream, waiting: &Waiting) {
         // Held to the end, so nothing is answered twice.
         let _all = waiting.stop();
         let _ = std::fs::remove_file(sock);
+        let _ = std::fs::remove_file(sock.with_extension("use"));
         ws.stop_all();
         let mut out = stream;
         let _ = out.write_all(json!({"ok": true, "result": {"stopped": true}}).to_string().as_bytes());
