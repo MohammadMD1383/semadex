@@ -410,7 +410,8 @@ def scalar(v, k):
     return text.rsplit("::", 1)[-1] if v.GetType().GetTypeClass() == lldb.eTypeClassEnumeration else text
 
 
-def render(v, deep=DEEP):
+def render(v, deep=None):
+    deep = DEEP if deep is None else deep
     if not v.IsValid():
         return "?"
     e = v.GetError()
@@ -690,9 +691,14 @@ def why_not(e):
 
 
 def semadex_eval(debugger, command, context, result, _):
-    """The expression comes as a JSON string."""
+    """The expression comes as a JSON string, or with the number of entries to show in a list."""
+    global DEEP, MANY, LONG
     frame, code = frame_of(debugger, command)
     code = json.loads(code)
+    before = DEEP, MANY, LONG
+    if isinstance(code, list):
+        code, MANY = code
+        DEEP, LONG = 3 * DEEP, 1000000
     try:
         v = follow(frame, code)
         if v is not None:
@@ -709,6 +715,8 @@ def semadex_eval(debugger, command, context, result, _):
                 answer = said(v)
     except Exception as e:
         answer = {"error": str(e)}
+    finally:
+        DEEP, MANY, LONG = before
     result.AppendMessage(json.dumps(answer))
 
 

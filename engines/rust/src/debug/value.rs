@@ -11,7 +11,7 @@ const LONG: usize = 1000;
 pub type Parts<'a> = dyn Fn(u64, usize) -> Vec<Value> + 'a;
 
 /// `Vec` for `alloc::vec::Vec<shop::Item, alloc::alloc::Global>`; for a variant, its own name.
-fn bare(kind: &str) -> &str {
+pub fn bare(kind: &str) -> &str {
     let mut depth = 0;
     let mut from = 0;
     let mut end = kind.len();
@@ -52,7 +52,7 @@ pub fn without_generics(name: &str) -> String {
 }
 
 pub fn render(v: &Value, parts: &Parts) -> String {
-    let mut s = at(v, parts, DEEP);
+    let mut s = at(v, parts, DEEP, MANY);
     if let Some((i, _)) = s.char_indices().nth(LONG) {
         s.truncate(i);
         s.push('…');
@@ -60,7 +60,12 @@ pub fn render(v: &Value, parts: &Parts) -> String {
     s
 }
 
-fn at(v: &Value, parts: &Parts, deep: usize) -> String {
+/// The same with up to so many entries of everything.
+pub fn render_all(v: &Value, parts: &Parts, many: usize) -> String {
+    at(v, parts, 3 * DEEP, many)
+}
+
+fn at(v: &Value, parts: &Parts, deep: usize, many: usize) -> String {
     // Results of `evaluate` have a result instead of a value.
     let text = v["value"].as_str().or(v["result"].as_str()).unwrap_or("");
     let kind = v["type"].as_str().unwrap_or("");
@@ -70,6 +75,8 @@ fn at(v: &Value, parts: &Parts, deep: usize) -> String {
         return match kind {
             // GDB: 233 '\xe9'
             "char" => text.split(' ').next().and_then(|n| char::from_u32(n.parse().ok()?)).map_or(text.to_owned(), |c| format!("{c:?}")),
+            // GDB: 3
+            "f32" | "f64" if text.parse::<i64>().is_ok() => format!("{text}.0"),
             _ if text.is_empty() => {
                 if name.is_empty() {
                     "()".into()
@@ -88,7 +95,7 @@ fn at(v: &Value, parts: &Parts, deep: usize) -> String {
     if kind.starts_with(['*', '&']) && !(slice && text.contains("size=")) {
         let all = parts(reference, 2);
         return match &all[..] {
-            [one] if !matches!(one["type"].as_str(), None | Some("()")) => format!("&{}", at(one, parts, deep)),
+            [one] if !matches!(one["type"].as_str(), None | Some("()")) => format!("&{}", at(one, parts, deep, many)),
             _ => text.to_owned(),
         };
     }
@@ -127,13 +134,13 @@ fn at(v: &Value, parts: &Parts, deep: usize) -> String {
     }
     let list = kind.starts_with('[') || size.is_some();
     let name = if name.starts_with("{closure_env") { "closure" } else { name };
-    let all = parts(reference, if map { 2 * MANY } else { MANY } + 1);
+    let all = parts(reference, if map { 2 * many } else { many } + 1);
     if list {
         let more = |shown: usize| {
             let total = size.or_else(|| kind.rsplit_once("; ")?.1.trim_end_matches(']').parse().ok()).unwrap_or(shown);
             if total > shown {
                 format!(", … {} more", total - shown)
-            } else if all.len() > MANY && !map {
+            } else if all.len() > many && !map {
                 ", …".into()
             } else {
                 String::new()
@@ -142,12 +149,12 @@ fn at(v: &Value, parts: &Parts, deep: usize) -> String {
         if map {
             let pairs: Vec<String> = all
                 .chunks(2)
-                .take(MANY)
-                .map(|p| format!("{}: {}", at(&p[0], parts, deep - 1), p.get(1).map_or("?".into(), |v| at(v, parts, deep - 1))))
+                .take(many)
+                .map(|p| format!("{}: {}", at(&p[0], parts, deep - 1, many), p.get(1).map_or("?".into(), |v| at(v, parts, deep - 1, many))))
                 .collect();
             return format!("{{{}{}}}", pairs.join(", "), more(pairs.len()));
         }
-        let items: Vec<String> = all.iter().take(MANY).map(|p| at(p, parts, deep - 1)).collect();
+        let items: Vec<String> = all.iter().take(many).map(|p| at(p, parts, deep - 1, many)).collect();
         let (open, close) = if set { ('{', '}') } else { ('[', ']') };
         let by = if slice && kind.starts_with('&') { "&" } else { "" };
         return format!("{by}{open}{}{}{close}", items.join(", "), more(items.len()));
@@ -164,7 +171,7 @@ fn at(v: &Value, parts: &Parts, deep: usize) -> String {
         _ => None,
     };
     if let Some(i) = inner {
-        let value = at(i, parts, deep);
+        let value = at(i, parts, deep, many);
         return if matches!(
             name,
             "Atomic" | "UnsafeCell" | "MaybeDangling" | "NonNull" | "Unique" | "PathBuf" | "Path" | "OsString" | "OsStr"
@@ -179,14 +186,14 @@ fn at(v: &Value, parts: &Parts, deep: usize) -> String {
         && let (Some(n), Some(t)) = (one["name"].as_str(), one["type"].as_str())
         && t.strip_prefix(kind).is_some_and(|r| r.strip_prefix("::") == Some(n))
     {
-        return at(one, parts, deep);
+        return at(one, parts, deep, many);
     }
-    let fields: Vec<&Value> = all.iter().take(MANY).filter(|p| !p["type"].as_str().is_some_and(|t| t.contains("PhantomData"))).collect();
-    let cut = if all.len() > MANY { ", …" } else { "" };
+    let fields: Vec<&Value> = all.iter().take(many).filter(|p| !p["type"].as_str().is_some_and(|t| t.contains("PhantomData"))).collect();
+    let cut = if all.len() > many { ", …" } else { "" };
     if !fields.is_empty()
         && fields.iter().all(|p| p["name"].as_str().is_some_and(|n| n.strip_prefix("__").unwrap_or(n).parse::<u32>().is_ok()))
     {
-        let items: Vec<String> = fields.iter().map(|p| at(p, parts, deep - 1)).collect();
+        let items: Vec<String> = fields.iter().map(|p| at(p, parts, deep - 1, many)).collect();
         return format!("{}({}{cut})", if kind.starts_with('(') { "" } else { name }, items.join(", "));
     }
     if fields.is_empty() {
@@ -194,7 +201,7 @@ fn at(v: &Value, parts: &Parts, deep: usize) -> String {
     }
     // What a closure holds by reference is called `_ref__name`.
     let called = |p: &Value| p["name"].as_str().unwrap_or("").trim_start_matches("_ref__").to_owned();
-    let items: Vec<String> = fields.iter().map(|p| format!("{}: {}", called(p), at(p, parts, deep - 1))).collect();
+    let items: Vec<String> = fields.iter().map(|p| format!("{}: {}", called(p), at(p, parts, deep - 1, many))).collect();
     format!("{name} {{ {}{cut} }}", items.join(", "))
 }
 
@@ -283,7 +290,7 @@ fn walk(start: Value, steps: &[Step], parts: &Parts) -> Option<Value> {
             if let Step::Ask(what) = s
                 && let Some(wanted) = ["some", "none", "ok", "err"].into_iter().find(|w| what.strip_prefix("is_") == Some(w))
             {
-                let shown = at(&v, parts, 0).to_lowercase();
+                let shown = at(&v, parts, 0, MANY).to_lowercase();
                 if matches!(bare(&kind), "Option" | "Result") {
                     let is = shown.split(|c: char| !c.is_alphanumeric()).next() == Some(wanted);
                     break json!({"value": is.to_string(), "type": "bool", "variablesReference": 0});

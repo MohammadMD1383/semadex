@@ -531,7 +531,6 @@ fn values_look_like_rust(lldb: bool) {
     ] {
         assert_eq!(a.eval(thread, code), value, "{code}");
     }
-    let eight = if lldb { "8.0" } else { "8" };
     for (code, value) in [
         ("items[0].cost(some)", "Some(5)"),
         ("items[0].cost(none).unwrap() + 1", "3"),
@@ -540,13 +539,47 @@ fn values_look_like_rust(lldb: bool) {
         ("items[0].tag().len()", "3"),
         ("items[0].title() == \"item 2\"", "true"),
         ("items[0].half()", "Some(0.5)"),
-        ("shape.area()", eight),
+        ("shape.area()", "8.0"),
         ("shape.times(2) == 16.0", "true"),
         ("count.area() > 4.5", "false"),
         ("items.sum_all()", "2"),
         ("quoted.sum_all()", "239"),
     ] {
         assert_eq!(a.eval(thread, code), value, "{code}");
+    }
+    // What no debugger knows, and what is not in the program because nothing calls it.
+    for (code, value) in [
+        ("items.iter().map(|i| i.pair().1 + 1).collect::<Vec<_>>()", "[3]"),
+        ("items.iter().filter(|i| matches!(i.kind, Kind::Plain) && i.price > 1).count()", "1"),
+        ("kinds.iter().any(|k| matches!(k, Kind::Named { tag } if tag == \"t\"))", "true"),
+        ("kinds[2] == Kind::Pair(1, 'z')", "true"),
+        ("levels[1] == Level::Low", "false"),
+        ("match &kinds[2] { Kind::Pair(n, 'a'..='z') => *n as u32 + 1, _ => 0 }", "2"),
+        ("if let Some(n) = some { n * 2 } else { 0 }", "6"),
+        ("some.map(|n| n + 1).unwrap_or_default()", "4"),
+        ("some == Some(3) && none.is_none()", "true"),
+        ("map[\"k\"] + map.get(\"x\").copied().unwrap_or(5)", "6"),
+        ("set.contains(&9)", "true"),
+        ("tree.values().filter(|s| s.len() == 2).count()", "20"),
+        ("tree.iter().map(|(n, _)| n).sum::<u32>()", "435"),
+        ("ring.iter().rev().take(2).collect::<Vec<_>>()", "[10, 9]"),
+        ("quoted.chars().filter(|c| c.is_alphabetic()).collect::<String>()", "\"ab\""),
+        ("shared.lock().unwrap().len()", "1"),
+        ("nested.iter().flatten().map(|n| *n as i32 - 3).min()", "Some(-2)"),
+        ("letter.is_uppercase() || !yes", "false"),
+        ("minus as u8", "253"),
+        ("small + 100", "`200 + 100` is 300, which is outside of `u8`: the program would panic or wrap around"),
+        ("format!(\"{}: {:?}\", small, three.1)", "\"200: 'x'\""),
+        ("path.extension().is_none()", "true"),
+        ("items[0].next.as_ref().unwrap().next.unwrap()", "this is `None`, so `unwrap` would panic"),
+        ("items[small as usize].price", "index 200 is outside: there is 1 entry"),
+        ("items[1]", "index 1 is outside: there is 1 entry"),
+        ("(some, half * 2.0)", "(Some(3), 3.0)"),
+    ] {
+        let f = a.ask("stackTrace", json!({"threadId": thread}))["stackFrames"][0]["id"].clone();
+        let seq = a.send("evaluate", json!({"expression": code, "frameId": f}));
+        let m = a.answer(seq);
+        assert_eq!(m["body"]["result"].as_str().or(m["message"].as_str()), Some(value), "{code}");
     }
     for (code, why) in [
         ("items[0].into_kind()", "would use it up"),
