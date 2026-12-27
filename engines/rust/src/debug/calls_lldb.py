@@ -61,6 +61,10 @@ class SemadexLldb:
     def is_x86(self):
         return self.target().GetTriple().startswith("x86_64")
 
+    def is_apple_arm64(self):
+        triple = self.target().GetTriple()
+        return triple.startswith(("arm64-", "aarch64-")) and "-apple-" in triple
+
     def word(self, address):
         e = lldb.SBError()
         n = self.frame.GetThread().GetProcess().ReadUnsignedFromMemory(address, 8, e)

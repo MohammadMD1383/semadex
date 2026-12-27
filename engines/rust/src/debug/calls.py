@@ -150,6 +150,14 @@ def semadex_placed(scalars, taken):
     bytes (`w` and what follows) are never torn apart. `taken` is how many registers are in use for the result."""
     if not any(k == "w" for k, _, _ in scalars):
         return scalars
+    if getattr(semadex_side, "is_apple_arm64", lambda: False)():
+        # Darwin ARM64 uses x8 for an indirect result, not an argument register,
+        # and permits a 16-byte integer to begin in an odd-numbered x register.
+        # Keep the halves together in the register-only case. Do not guess at
+        # Darwin's differently packed stack arguments for wide values.
+        if sum(k != "f" for k, _, _ in scalars) > 8 or sum(k == "f" for k, _, _ in scalars) > 8:
+            raise SemadexRefused("a value of 16 bytes can't be passed on the stack on this processor")
+        return scalars
     out, stack, ints, floats, i = [], [], taken, 0, 0
     x86 = semadex_side.is_x86()
     while i < len(scalars):
