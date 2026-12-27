@@ -30,6 +30,7 @@ mod shape;
 mod signature;
 mod testing;
 mod text;
+mod through;
 mod trial;
 
 use analyzer::Analyzer;
@@ -52,6 +53,8 @@ const LOADING: &str = "rust-engine/load";
 const MOST_IMPORTS: usize = 40;
 /// So many places are asked whether they use an item of a library.
 const MOST_USES: usize = 300;
+/// An index that nothing works on for so long isn't coming.
+const IDLE: Duration = Duration::from_secs(60);
 /// The core gives up after 60 seconds.
 const LIMIT: Duration = Duration::from_secs(50);
 
@@ -199,6 +202,25 @@ fn tell(core: &Mutex<std::io::Stdout>, mut m: Value) {
     let _ = write(&mut *core.lock().unwrap_or_else(|e| e.into_inner()), &m);
 }
 
+/// An index belongs to the folder it was made in. In a copy of a project ridx would take it for its own, and either wait
+/// for one of the copy or answer with places in the original.
+pub fn drop_copied_indexes(workspace: &Path) {
+    let target = workspace.join("target");
+    let made = |d: &Path| -> Option<PathBuf> {
+        let m: Value = serde_json::from_str(&std::fs::read_to_string(d.join("ridx_manifest.json")).ok()?).ok()?;
+        Some(PathBuf::from(m["base_out_dir"].as_str()?))
+    };
+    let of_ridx = |d: &PathBuf| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("ridx"));
+    let all: Vec<PathBuf> = std::fs::read_dir(&target).into_iter().flatten().flatten().map(|e| e.path()).filter(of_ridx).collect();
+    let copied = |d: &PathBuf| made(d).is_some_and(|m| d.canonicalize().is_ok_and(|own| own != m.canonicalize().unwrap_or(m)));
+    if all.iter().any(copied) {
+        // What the compiler left for them names the other folder too.
+        for d in all {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
 impl Engine {
     fn say(&self, m: &Value) {
         tell(&self.core, m.clone());
@@ -263,6 +285,7 @@ impl Engine {
             };
             tell(&core, json!({"jsonrpc": "2.0", "method": method, "params": params}));
         };
+        drop_copied_indexes(&root);
         let server = self.start_ridx(&root, "ridx", hear)?;
         params["initializationOptions"] = json!({"checkOnSave": false, "lowMemory": cargo::available_memory() < 2500});
         let _ = self.params.set(params.clone());
@@ -345,6 +368,7 @@ impl Engine {
     fn wait_indexed(&self, ridx: &Server, root: &Path, limit: Duration) -> Result<(), String> {
         let end = Instant::now() + limit;
         let mut pause = 50;
+        let mut idle: Option<Instant> = None;
         loop {
             let s = ridx.request("ridx/status", json!({}), LIMIT).map_err(|e| e["message"].as_str().unwrap_or("").to_owned())?;
             if let Some(r) = s["roots"].as_array().into_iter().flatten().find(|r| r["root"].as_str().is_some_and(|p| Path::new(p) == root))
@@ -359,6 +383,16 @@ impl Engine {
                     let old = if r["indexed"] == json!(true) { "; answers come from an older index" } else { "" };
                     return Err(format!("{} could not be indexed{old}: {e}", root.display()));
                 }
+            }
+            let works = |r: &Value| r["building"] == json!(true) || r["pendingChanges"] == json!(true);
+            if s["roots"].as_array().into_iter().flatten().any(works) {
+                idle = None;
+            } else if idle.get_or_insert_with(Instant::now).elapsed() > IDLE {
+                return Err(format!(
+                    "{} has no index, and none is being made; delete {} and run `semadex restart`",
+                    root.display(),
+                    root.join("target/ridx").display()
+                ));
             }
             if Instant::now() > end {
                 return Err(format!("{} is still being indexed; ask again in a moment", root.display()));
@@ -539,6 +573,7 @@ impl Engine {
                 "context": {"includeDeclaration": false}});
             a = self.holders(ridx, self.root(), &self.asked("textDocument/references", ask)?, true);
         }
+        self.add_through_trait(ridx, method, &p, &mut a);
         self.note_uncompiled(method, &p, &a);
         if matches!(method, "textDocument/definition" | "textDocument/hover")
             && (a.is_null() || a.as_array().is_some_and(Vec::is_empty))
@@ -560,14 +595,8 @@ impl Engine {
         if method.starts_with("typeHierarchy/") {
             self.mend_hierarchy(&mut a);
         }
-        if method == "textDocument/hover"
-            && let Some(Value::String(t)) = a.pointer_mut("/contents/value")
-        {
-            // How many usages there are is `refs`' business.
-            *t = t.lines().filter(|l| !l.starts_with("**Blast Radius:**")).collect::<Vec<_>>().join("\n");
-            for (from, to) in ["core", "alloc", "std", "test", "proc_macro"].map(|c| (format!("{c}::rust::library::{c}::src"), c)) {
-                *t = t.replace(&from, to);
-            }
+        if method == "textDocument/hover" {
+            self.tidy_hover(&p, &mut a);
         }
         if method == "textDocument/completion" {
             // `p.arc` for `Arc::new(p)` is for people who type; among the members it only misleads.
@@ -646,6 +675,26 @@ impl Engine {
             }
         }
         Ok(a)
+    }
+
+    pub fn tidy_hover(&self, p: &Value, a: &mut Value) {
+        let Some(Value::String(t)) = a.pointer_mut("/contents/value") else { return };
+        // How many usages there are is `refs`' business.
+        *t = t.lines().filter(|l| !l.starts_with("**Blast Radius:**")).collect::<Vec<_>>().join("\n");
+        for (from, to) in ["core", "alloc", "std", "test", "proc_macro"].map(|c| (format!("{c}::rust::library::{c}::src"), c)) {
+            *t = t.replace(&from, to);
+        }
+        let Some(content) = Self::file_of(p).ok().and_then(|f| self.content(&f).ok()) else { return };
+        let name = text::word_at(&content, text::offset(&content, &p["position"]));
+        // Of what a macro call declares, ridx shows the rest of the call.
+        if !name.is_empty()
+            && t.contains(&format!("::{name}` · crate"))
+            && let Some(start) = t.find(&format!("```rust\n{name}")).map(|n| n + 8)
+            && let Some(end) = t[start..].find("\n```").map(|n| start + n)
+            && !t[start + name.len()..].starts_with(text::is_name_char)
+        {
+            t.replace_range(start..end, &format!("{name}  // declared by this macro call"));
+        }
     }
 
     /// A place of the project that uses what is declared at a place of a library, as the same question.
@@ -1264,6 +1313,34 @@ impl Engine {
         mend::kind_in(h["contents"]["value"].as_str()?, text::word_at(content, at))
     }
 
+    /// A call in `println!(..)` is not inlined with the others, and keeps the function where it is.
+    fn tell_calls_left(self: &Arc<Self>, asked: &Value, a: &Value) -> Result<(), Value> {
+        let ask =
+            json!({"textDocument": asked["textDocument"], "position": asked["range"]["start"], "context": {"includeDeclaration": false}});
+        let uses = self.asked("textDocument/references", ask)?;
+        let mut changed: Vec<(PathBuf, u64, u64)> = Vec::new();
+        for (uri, edit) in trial::edits(&a["edit"]) {
+            let line = |k: &str| edit["range"][k]["line"].as_u64().unwrap_or(0);
+            changed.extend(text::path_of(&uri).map(|f| (f, line("start"), line("end"))));
+        }
+        let left = uses.as_array().into_iter().flatten().filter_map(|l| {
+            let (f, line) = (text::path_of(nested::uri_of(l).as_str()?)?, nested::start_of(l)["line"].as_u64()?);
+            let is_changed = changed.iter().any(|(of, from, to)| *of == f && (*from..=*to).contains(&line));
+            (!is_changed).then(|| format!("{}:{}", f.strip_prefix(self.root()).unwrap_or(&f).display(), line + 1))
+        });
+        let left: Vec<String> = left.collect();
+        let places = left.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
+        let how = "a call inside of a macro such as `println!` is not inlined with the others; \"Inline\" at the call itself does it";
+        match (left.is_empty(), changed.is_empty()) {
+            (true, _) => Ok(()),
+            (_, true) => Err(failure(format!("nothing was changed: {how}: {places}"))),
+            (_, false) => {
+                self.left_out(&format!("some calls stay, and so does the function: {how}: {places}"));
+                Ok(())
+            }
+        }
+    }
+
     fn resolve_only(self: &Arc<Self>, action: Value) -> Answer {
         if action["data"]["signature"].is_object() {
             return self.change_signature(action);
@@ -1286,7 +1363,11 @@ impl Engine {
             let ask = json!({"textDocument": asked["textDocument"], "position": asked["range"]["start"]});
             action["data"]["library"] = json!(!self.is_ours_at(self.ridx()?, ask));
         }
-        self.analyzer.lock().unwrap_or_else(|e| e.into_inner()).resolve(&w.root, || w.settings(), &file, &content, &action)
+        let a = self.analyzer.lock().unwrap_or_else(|e| e.into_inner()).resolve(&w.root, || w.settings(), &file, &content, &action)?;
+        if action["data"]["id"] == json!("inline_into_callers") {
+            self.tell_calls_left(&action["data"]["analyzer"]["data"]["codeActionParams"], &a)?;
+        }
+        Ok(a)
     }
 
     fn expand(&self, p: &Value) -> Answer {

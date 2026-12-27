@@ -142,8 +142,11 @@ pub fn inlined(code: &str, at: usize, types: &Types) -> Option<String> {
 /// Why an expression can't be put into a variable before the statement it is in. Without a range it is the smallest one.
 pub fn taken_out(code: &str, cut: Range<usize>) -> Option<String> {
     let file = syn::parse_file(code).ok()?;
-    let mut finder = Taken { cut, around: None, value: None };
+    let mut finder = Taken { cut, around: None, value: None, pattern: false };
     finder.visit_file(&file);
+    if finder.pattern {
+        return Some("it is a part of a pattern, where the name of a variable matches everything".to_owned());
+    }
     let value = finder.value?;
     let whole = range(value);
     let mut o = Order { at: whole.start, whole: Some(whole.clone()), found: false, before: false, depends: false };
@@ -177,6 +180,8 @@ struct Taken<'a> {
     cut: Range<usize>,
     around: Option<Around<'a>>,
     value: Option<&'a syn::Expr>,
+    /// Whether it stands in a pattern.
+    pattern: bool,
 }
 
 impl Taken<'_> {
@@ -186,6 +191,12 @@ impl Taken<'_> {
 }
 
 impl<'a> Visit<'a> for Taken<'a> {
+    fn visit_pat(&mut self, p: &'a syn::Pat) {
+        // `a if a == 1`
+        self.pattern |= self.has(range(p)) && !matches!(p, syn::Pat::Guard(_));
+        visit::visit_pat(self, p);
+    }
+
     fn visit_stmt(&mut self, s: &'a syn::Stmt) {
         if self.has(range(s)) {
             self.around = Some(Around::Statement(s));
@@ -619,6 +630,9 @@ mod tests {
             ("x && tick(1) > 2", "tick(1)", "sometimes"),
             ("!v.is_empty() && v[0] == 1", "v[0]", "sometimes"),
             ("while i < 3 { i += 1; }", "i < 3", "each round"),
+            ("match x { 71 => y, _ => 2 }", "71", "part of a pattern"),
+            ("if let Some(71) = x { y }", "71", "part of a pattern"),
+            ("match x { a if a == 71 => y, _ => 2 }", "a == 71", ""),
             ("if x { 1 } else if tick(1) { 2 } else { 3 }", "tick(1)", "sometimes"),
         ] {
             let code = format!("fn f() {{\n{body}\n}}\n");

@@ -77,6 +77,15 @@ fn applied(old: &str, edits: &[Value]) -> String {
     out + old.get(done..).unwrap_or("")
 }
 
+/// The single edits of a change, each with the file it is in.
+pub fn edits(edit: &Value) -> Vec<(String, Value)> {
+    let of = |uri: &str, all: &Value| all.as_array().into_iter().flatten().map(|e| (uri.to_owned(), e.clone())).collect::<Vec<_>>();
+    let documents = edit["documentChanges"].as_array().into_iter().flatten();
+    let mut out: Vec<_> = documents.flat_map(|c| of(c["textDocument"]["uri"].as_str().unwrap_or(""), &c["edits"])).collect();
+    out.extend(edit["changes"].as_object().into_iter().flatten().flat_map(|(uri, all)| of(uri, all)));
+    out
+}
+
 /// `edit`, but leading to these texts.
 pub fn leading_to(edit: &Value, texts: &Texts, content: impl Fn(&Path) -> Option<String>) -> Value {
     let made = edit["documentChanges"].as_array().into_iter().flatten().filter(|c| c["kind"] == json!("create"));

@@ -1313,3 +1313,93 @@ fn group(t: TokenStream) -> TokenStream {
     let new = e.edited(&r, "src/main.rs");
     assert!(new.contains("    times: u32") && new.contains("o.times"), "{new}");
 }
+
+#[test]
+fn calls_through_a_trait_and_by_operators_are_listed() {
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"calls\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        (
+            "src/lib.rs",
+            "pub trait Run {\n    const ID: u8;\n    fn run(&self) -> u8;\n}\npub struct A(u8);\nimpl Run for A {\n    const ID: u8 = 1;\n    \
+             fn run(&self) -> u8 { self.0 }\n}\npub struct B;\nimpl Run for B {\n    const ID: u8 = 2;\n    fn run(&self) -> u8 { 2 }\n}\n\
+             pub fn through<T: Run>(t: T) -> u8 { t.run() + T::ID }\npub fn direct(a: &A) -> u8 { a.run() }\npub fn other(b: &B) -> u8 { b.run() }\n\
+             impl std::ops::Add for A {\n    type Output = A;\n    fn add(self, o: A) -> A { A(self.0 + o.0) }\n}\n\
+             impl PartialEq for A {\n    fn eq(&self, o: &A) -> bool { self.0 == o.0 }\n}\n\
+             pub fn sum(a: A, b: A, c: &A) -> bool { &(a + b) != c }\n",
+        ),
+    ]);
+    let refs = |e: &mut Engine, mark: &str, skip: usize| {
+        let mut p = e.place("src/lib.rs", mark, skip);
+        p["context"] = json!({"includeDeclaration": false});
+        let found = e.ask("textDocument/references", p);
+        e.lines(&found)
+    };
+    let a = refs(&mut e, "run(&self) -> u8 { self.0", 0);
+    assert_eq!(a, ["src/lib.rs:15", "src/lib.rs:16"], "not the call that can only mean the other type");
+    let a = refs(&mut e, "ID: u8 = 1", 0);
+    assert_eq!(a, ["src/lib.rs:15"]);
+    for mark in ["add(self", "eq(&self"] {
+        let a = refs(&mut e, mark, 0);
+        assert_eq!(a, ["src/lib.rs:25"], "{mark}");
+    }
+    let mut callers = |mark: &str| {
+        let p = e.place("src/lib.rs", mark, 0);
+        let item = e.ask("textDocument/prepareCallHierarchy", p)[0].take();
+        let found = e.ask("callHierarchy/incomingCalls", json!({"item": item}));
+        let mut names: Vec<String> = found.as_array().unwrap().iter().map(|c| c["from"]["name"].as_str().unwrap().to_owned()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(callers("run(&self) -> u8 { self.0"), ["direct", "through"]);
+    assert_eq!(callers("add(self"), ["sum"]);
+    let p = e.place("src/lib.rs", "a + b", 2);
+    let d = e.ask("textDocument/definition", p);
+    assert_eq!(e.lines(&d), ["src/lib.rs:20"]);
+}
+
+#[test]
+fn unreachable_code_and_tests_that_a_macro_writes_are_known() {
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"hidden\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        (
+            "src/lib.rs",
+            "mod inner {\n    pub struct Given;\n    impl Given {\n        pub fn api(&self) {}\n        fn own(&self) {}\n    }\n    pub struct Never;\n    \
+             impl Never {\n        pub fn none(&self) {}\n    }\n    pub struct Passed;\n    pub trait Fold<P> {\n        fn fold(self, p: P);\n    }\n    \
+             trait Part {\n        fn part(&self);\n    }\n    impl Part for char {\n        fn part(&self) {}\n    }\n    \
+             impl<P: Part> Fold<P> for &str {\n        fn fold(self, p: P) {\n            p.part()\n        }\n    }\n}\nmod all;\n\
+             pub use all::*;\npub use inner::Passed;\nconst LIMIT: u8 = 1;\npub fn make() -> inner::Given {\n    println!(\"{LIMIT}\");\n    \
+             inner::Fold::fold(\"\", 'a');\n    inner::Given\n}\n",
+        ),
+        (
+            "src/all.rs",
+            "pub fn given() -> u8 {\n    twice(1)\n}\nfn twice(n: u8) -> u8 {\n    n * 2\n}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    \
+             macro_rules! cases {\n        ($($name:ident: $n:expr)+) => { $(#[test] fn $name() { assert_eq!(twice($n), $n * 2); })+ };\n    }\n    \
+             cases! {\n        first: 1\n        second: 2\n        third: 3\n    }\n    #[test]\n    fn alone() {}\n}\n",
+        ),
+    ]);
+    let cwd = e.root.clone();
+    let mut run =
+        |task: &str, args: &[&str]| e.answer("semadex/task", json!({"task": task, "args": args, "cwd": cwd}))["result"]["data"].take();
+    let names = |v: &Value| v.as_array().into_iter().flatten().map(|x| x["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let a = run("unused", &[]);
+    assert_eq!(names(&a["unused"]), ["inner::Given::own", "inner::Never"], "{a}");
+    let a = run("affected-tests", &["src/all.rs:5"]);
+    assert_eq!(names(&a["groups"][0]["tests"]), ["tests::first", "tests::second", "tests::third"], "{a}");
+    assert_eq!(a["tests"], 4, "{a}");
+    let a = run("affected-tests", &["src/all.rs:15"]);
+    assert_eq!(names(&a["groups"][0]["tests"]), ["tests::second"], "{a}");
+}
+
+#[test]
+fn a_copy_of_a_project_gets_an_index_of_its_own() {
+    let cargo = ("Cargo.toml", "[package]\nname = \"copied\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+    let first = Engine::on(&[cargo, ("src/lib.rs", "pub fn one() {}\n")]);
+    let index = "target/ridx/ridx_manifest.json";
+    let of_first = first.text(index);
+    let mut e = Engine::on(&[cargo, ("src/lib.rs", "pub fn one() {}\npub fn two() {\n    one()\n}\n"), (index, &of_first)]);
+    let mut p = e.place("src/lib.rs", "one()", 0);
+    p["context"] = json!({"includeDeclaration": false});
+    let found = e.ask("textDocument/references", p);
+    assert_eq!(e.lines(&found).len(), 1, "{found}");
+    assert!(found[0]["uri"].as_str().unwrap().starts_with(&e.uri("")), "{found}");
+}
