@@ -14,7 +14,7 @@ use crate::workspace::{self, Workspace};
 use crate::{session, text};
 
 /// A name that stands behind a dot in more places than this is too common to look at each.
-const MOST_PLACES: usize = 60;
+const MOST_PLACES: usize = 600;
 /// More of the text of a project is not read for it.
 const MOST_FILES: usize = 8000;
 const LONGEST: Duration = Duration::from_millis(1500);
