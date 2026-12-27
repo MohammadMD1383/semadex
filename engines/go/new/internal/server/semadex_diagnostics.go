@@ -5,12 +5,16 @@ package server
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"go/ast"
 	"go/build"
+	"go/token"
 	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -27,6 +31,7 @@ import (
 	"golang.org/x/tools/gopls/internal/mod"
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/work"
+	"golang.org/x/tools/internal/imports"
 	"golang.org/x/tools/internal/jsonrpc2"
 	"golang.org/x/tools/internal/moremaps"
 )
@@ -145,7 +150,7 @@ func (s *server) fileDiagnosticsOf(ctx context.Context, snapshot *cache.Snapshot
 	if cache.SemadexCFailed(mps[0]) {
 		types[uri] = withoutC(types[uri])
 	}
-	types[uri] = missingFolder(ctx, snapshot, withoutGuesses(snapshot, mps[0], types[uri]))
+	types[uri] = missingFolder(ctx, snapshot, withoutGuesses(ctx, snapshot, mps[0], types[uri]))
 	templates, err := golang.SemadexTemplatesOf(ctx, snapshot)
 	if err != nil {
 		return nil, err
@@ -304,7 +309,7 @@ func moduleDiagnostics(ctx context.Context, snapshot *cache.Snapshot) (diagMap, 
 func (s *server) reportLoadError(ctx context.Context, snapshot *cache.Snapshot) {
 	e := snapshot.InitializationError()
 	msg := ""
-	if e != nil {
+	if e != nil && !errors.Is(e.MainError, cache.ErrKeptOut) {
 		msg = strings.TrimSpace(e.MainError.Error())
 	}
 	s.loadErrorMu.Lock()
@@ -449,7 +454,7 @@ func diagnoseUnloaded(ctx context.Context, snapshot *cache.Snapshot, all diagMap
 	if err != nil || len(mps) > 0 || failed == nil || len(mods) == 0 {
 		return false, err
 	}
-	if !slices.ContainsFunc(mods, func(uri protocol.DocumentURI) bool {
+	if !errors.Is(failed.MainError, cache.ErrKeptOut) && !slices.ContainsFunc(mods, func(uri protocol.DocumentURI) bool {
 		return slices.ContainsFunc(all[uri], func(d *cache.Diagnostic) bool { return d.Severity == protocol.SeverityError })
 	}) {
 		all[mods[0]] = append(all[mods[0]], &cache.Diagnostic{
@@ -663,7 +668,7 @@ func (s *server) diagnoseWorkspace(ctx context.Context, snapshot *cache.Snapshot
 			oneFolder(ctx, snapshot, types)
 			files := mp.CompiledGoFiles
 			for _, uri := range files {
-				types[uri] = missingFolder(ctx, snapshot, withoutGuesses(snapshot, mp, types[uri]))
+				types[uri] = missingFolder(ctx, snapshot, withoutGuesses(ctx, snapshot, mp, types[uri]))
 			}
 			if cache.SemadexCFailed(mp) {
 				files = slices.Clone(files)
@@ -717,7 +722,14 @@ func syntaxErrors(mp *metadata.Package, types diagMap) bool {
 
 // withoutGuesses leaves out what the type checker concludes from constants that it doesn't know, as
 // the C compiler failed on the package that has them: that all of them are the same.
-func withoutGuesses(snapshot *cache.Snapshot, mp *metadata.Package, ds []*cache.Diagnostic) []*cache.Diagnostic {
+func withoutGuesses(ctx context.Context, snapshot *cache.Snapshot, mp *metadata.Package, ds []*cache.Diagnostic) []*cache.Diagnostic {
+	if cache.SemadexCFailed(mp) {
+		if of := cTypes(ctx, snapshot, mp); of != nil {
+			ds = slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool {
+				return d.Source == cache.TypeError && of.MatchString(d.Message)
+			})
+		}
+	}
 	var unknown []string // packages with types that the C compiler was to tell
 	guess := func(d *cache.Diagnostic) bool {
 		switch d.Code {
@@ -760,6 +772,57 @@ func withoutGuesses(snapshot *cache.Snapshot, mp *metadata.Package, ds []*cache.
 		out = append(out, &first)
 	}
 	return out
+}
+
+// cTypes matches the names of the types of a package that are made of C ones: `type header C.header`.
+func cTypes(ctx context.Context, snapshot *cache.Snapshot, mp *metadata.Package) *regexp.Regexp {
+	made := map[string]map[string]bool{"C": nil} // by name, what the type mentions
+	for _, uri := range mp.GoFiles {
+		fh, err := snapshot.ReadFile(ctx, uri)
+		if err != nil {
+			continue
+		}
+		pgf, err := snapshot.ParseGo(ctx, fh, parsego.Full)
+		if err != nil {
+			continue
+		}
+		for _, d := range pgf.File.Decls {
+			d, ok := d.(*ast.GenDecl)
+			if !ok || d.Tok != token.TYPE {
+				continue
+			}
+			for _, spec := range d.Specs {
+				spec := spec.(*ast.TypeSpec)
+				names := make(map[string]bool)
+				ast.Inspect(spec.Type, func(n ast.Node) bool {
+					switch n := n.(type) {
+					case *ast.StructType, *ast.InterfaceType, *ast.FuncType:
+						return false // known, whatever the parts are
+					case *ast.Ident:
+						names[n.Name] = true
+					}
+					return true
+				})
+				made[spec.Name.Name] = names
+			}
+		}
+	}
+	ofC := map[string]bool{"C": true}
+	for again := true; again; {
+		again = false
+		for name, names := range made {
+			for of := range names {
+				if ofC[of] && !ofC[name] {
+					ofC[name], again = true, true
+				}
+			}
+		}
+	}
+	delete(ofC, "C")
+	if len(ofC) == 0 {
+		return nil
+	}
+	return regexp.MustCompile(`\b(?:` + strings.Join(slices.Sorted(maps.Keys(ofC)), "|") + `)\b`)
 }
 
 // badImport leaves only the error itself where an import is no path at all, such as an empty one: the go
@@ -853,9 +916,36 @@ func packageClause(ctx context.Context, snapshot *cache.Snapshot, uri protocol.D
 	return name, rng
 }
 
+var brokenImport = regexp.MustCompile(`^could not import (\S+)`)
+
+// withoutUnnamed leaves out that a name is undefined where it is the name of a missing package. The type
+// checker takes the last part of the path for the name, such as v2 of example.com/jwt/v2.
+func withoutUnnamed(ds []*cache.Diagnostic) []*cache.Diagnostic {
+	names := make(map[string]bool)
+	for _, d := range ds {
+		if m := brokenImport.FindStringSubmatch(d.Message); m != nil && d.Code == "BrokenImport" {
+			names[imports.ImportPathToAssumedName(m[1])] = true
+		}
+	}
+	if len(names) == 0 {
+		return ds
+	}
+	return slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool {
+		name, ok := strings.CutPrefix(d.Message, "undefined: ")
+		return ok && d.Code == "UndeclaredName" && names[name]
+	})
+}
+
 // missingFolder explains an import that fails because go.mod replaces its module with a folder that
 // is not there, such as a submodule that was not fetched; `go get` would not help.
 func missingFolder(ctx context.Context, snapshot *cache.Snapshot, ds []*cache.Diagnostic) []*cache.Diagnostic {
+	ds = withoutUnnamed(ds)
+	if snapshot.View().Type() == cache.AdHocView {
+		// The comment of `package a // import "example.com/a"` can't hold without a go.mod.
+		return slices.DeleteFunc(slices.Clone(ds), func(d *cache.Diagnostic) bool {
+			return d.Source == cache.ListError && strings.HasPrefix(d.Message, "code in directory ")
+		})
+	}
 	if !slices.ContainsFunc(ds, func(d *cache.Diagnostic) bool { return d.Code == "BrokenImport" }) {
 		return ds
 	}

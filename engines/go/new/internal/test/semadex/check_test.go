@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/tools/gopls/internal/protocol"
 	. "golang.org/x/tools/gopls/internal/test/integration"
+	"golang.org/x/tools/internal/testenv"
 )
 
 // checkAll returns the errors in all files, each as "path:line message".
@@ -453,6 +454,84 @@ b/b.go:3 expected ')', found newline
 b/b.go:4 expected ';', found 'EOF'
 go.mod:1 go.work requires go >= 1.99
 `)
+	})
+}
+
+// An empty go.mod only keeps a folder out of the module around it.
+func TestCheckEmptyModule(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- a/a.go --
+package a
+-- web/go.mod --
+// Keeps this folder out.
+-- web/tool.c --
+int main() {}
+-- draft/go.mod --
+-- draft/a.go --
+package draft
+
+var A = (1
+`
+	Run(t, files, func(t *testing.T, env *Env) {
+		compare(t, checkAll(t, env), `
+`)
+		env.OpenFile("draft/a.go")
+		compare(t, checkAll(t, env), `
+draft/a.go:3 expected ')', found newline
+draft/a.go:4 expected ';', found 'EOF'
+`)
+	})
+}
+
+// Types made of C ones are not known without the C code, but the rest of the file is.
+func TestCheckMissingHeader(t *testing.T) {
+	testenv.NeedsTool(t, "cgo")
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- a/a.go --
+package a
+
+// #include "nowhere.h"
+import "C"
+
+type header C.struct_header
+type handle *C.struct_file
+type both [2]header
+
+func size(h *header) int { return int(h.size) }
+
+func open(h handle) bool { return h != nil }
+
+func first(b both) int { return int(b[0].size) }
+
+var x int = ""
+`
+	Run(t, files, func(t *testing.T, env *Env) {
+		got := checkAll(t, env)
+		if len(got) != 2 || !strings.HasPrefix(got[0], "a/a.go:16 cannot use") || !strings.HasPrefix(got[1], "a/a.go:3 ") {
+			t.Errorf("got %q", got)
+		}
+	})
+}
+
+func TestCheckNoModule(t *testing.T) {
+	const files = `
+-- a.go --
+package a // import "example.com/a"
+
+import "example.com/b/v2"
+
+var A = b.B
+`
+	Run(t, files, func(t *testing.T, env *Env) {
+		compare(t, checkAll(t, env), "\na.go:3 could not import example.com/b/v2 (without a go.mod, which `go mod init` makes, Go finds only the packages in GOROOT)\n")
 	})
 }
 
