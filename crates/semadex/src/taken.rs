@@ -96,6 +96,10 @@ pub fn refuse(ws: &Workspace, s: &Session, edit: &Value, to: &str, renames: bool
     }
     for (uri, edits) in text_edits(edit) {
         let Some(path) = uri.as_str().and_then(text::path_of) else { return Ok(()) };
+        // Words of a document are no names.
+        if s.spec.language_of(&path).is_none() {
+            continue;
+        }
         let Ok(content) = session::read(&path) else { return Ok(()) };
         if files.contains_key(&path) || files.len() == MOST_FILES {
             return Ok(());
