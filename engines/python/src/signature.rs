@@ -10,7 +10,7 @@ use ruff_python_ast::find_node::covering_node;
 use ruff_python_ast::token::parenthesized_range;
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
 use ruff_python_ast::{self as ast, AnyNodeRef, AnyParameterRef, Expr, ExprRef, Stmt};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_project::{ProjectDatabase, SemanticDb as _};
 use ty_python_semantic::HasType;
@@ -559,11 +559,16 @@ pub fn done(db: &ProjectDatabase, file: File, range: TextRange, wanted: &str) ->
         change.add(db, to.file, edits);
     }
     let unsure = if is_easy || f.class.is_none() || name == "__init__" { vec![] } else { unknown_receivers(db, &name, &uses.iter().map(|(f, r, ..)| (*f, *r)).collect()) };
-    let note = (!unsure.is_empty()).then(|| {
-        let more = if unsure.len() > 8 { format!(" and {} more", unsure.len() - 8) } else { String::new() };
-        format!("not changed, because the type before `.{name}(` is unknown there: {}{more}", unsure[..unsure.len().min(8)].join(", "))
-    });
-    Ok((change, note))
+    let listed = |all: &[String]| format!("{}{}", all[..all.len().min(8)].join(", "), if all.len() > 8 { format!(" and {} more", all.len() - 8) } else { String::new() });
+    let mut notes = Vec::new();
+    if !unsure.is_empty() {
+        notes.push(format!("not changed, because the type before `.{name}(` is unknown there: {}", listed(&unsure)));
+    }
+    let together = if is_easy { vec![] } else { put_together(db, &name) };
+    if !together.is_empty() {
+        notes.push(format!("`{name}` may also be called through a name that is put together there: {}", listed(&together)));
+    }
+    Ok((change, (!notes.is_empty()).then(|| notes.join("\n"))))
 }
 
 fn plan_of(s: &Source, f: &Found, wish: &mut Wish, like: Option<&Plan>) -> Result<Plan, String> {
@@ -804,6 +809,8 @@ fn rewrite_call(s: &Source, c: &Call, plan: &Plan, edits: &mut Edits) -> Result<
     }
 
     let mut first: Vec<String> = Vec::new();
+    // For each of `first`: its name, where it stood and what working it out can do.
+    let mut stood: Vec<(&New, Option<&Argument>)> = Vec::new();
     let mut second: Vec<(usize, String)> = Vec::new();
     let is_all_named = c.positional.is_empty() && !c.named.is_empty();
     let mut has_gap = is_all_named && !plan.new.iter().any(|n| n.now.kind == Kind::PositionOnly);
@@ -843,6 +850,7 @@ fn rewrite_call(s: &Source, c: &Call, plan: &Plan, edits: &mut Edits) -> Result<
         let wants_place = !is_named || n.now.kind == Kind::PositionOnly || needs_places;
         if can_stand && wants_place {
             first.push(value);
+            stood.push((n, given));
         } else if n.now.kind == Kind::PositionOnly || needs_places && n.now.is_positional() {
             return Err(format!("{}: `{}` has to be given by its place there, and an argument before it is missing", place(), n.now.name));
         } else {
@@ -850,6 +858,25 @@ fn rewrite_call(s: &Source, c: &Call, plan: &Plan, edits: &mut Edits) -> Result<
             // Named ones keep their order; new ones come where their parameter is.
             let order = given.map_or(usize::MAX / 2 + at, |a| a.range.start().to_usize());
             second.push((order, format!("{}={value}", n.now.name)));
+        }
+    }
+    // Python works arguments out as they are written: `f(a(), b())` must not become `f(b(), a())`.
+    let named: Vec<&Argument> = by_old.iter().filter(|(i, _)| plan.new.iter().any(|n| n.was == Some(**i))).map(|(_, a)| *a).chain(others.iter().copied()).filter(|a| !stood.iter().any(|(_, g)| g.is_some_and(|g| g.range == a.range))).collect();
+    let is_in_order = |kept: usize| {
+        (0..kept).filter_map(|i| stood[i].1.map(|a| (i, a))).all(|(i, a)| {
+            let later = stood[i + 1..].iter().filter_map(|(_, g)| *g).chain(more.iter().copied()).chain(named.iter().copied());
+            later.filter(|b| b.range.start() < a.range.start()).all(|b| effect(&all[a.range]) + effect(&all[b.range]) < 3)
+        })
+    };
+    let kept = (0..=stood.len()).rev().find(|k| is_in_order(*k)).unwrap_or(0);
+    if kept < stood.len() {
+        if !more.is_empty() || starred.is_some() || stood[kept..].iter().any(|(n, _)| n.now.kind == Kind::PositionOnly) {
+            return Err(format!("{}: the arguments would be worked out in another order, and what they call may matter", place()));
+        }
+        let mut last = 0;
+        for ((n, given), value) in stood.drain(kept..).zip(first.drain(kept..)) {
+            last = given.map_or(last, |a| a.range.start().to_usize());
+            second.push((last, format!("{}={value}", n.now.name)));
         }
     }
     first.extend(more.iter().map(|a| of(a, edits)));
@@ -877,6 +904,28 @@ fn rewrite_call(s: &Source, c: &Call, plan: &Plan, edits: &mut Edits) -> Result<
     let ranges: Vec<TextRange> = c.positional.iter().chain(&c.named).map(|a| a.full).collect();
     edits.push((c.arguments, listed(s, c.arguments, &ranges, &first)));
     Ok(away)
+}
+
+/// What working out an argument can do: 0 nothing, 1 it reads what others may change, 2 it may change something.
+fn effect(text: &str) -> u8 {
+    struct Look(u8);
+    impl<'a> SourceOrderVisitor<'a> for Look {
+        fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
+            self.0 = self.0.max(match node {
+                AnyNodeRef::ExprLambda(_) => return TraversalSignal::Skip,
+                AnyNodeRef::ExprCall(_) | AnyNodeRef::ExprAwait(_) | AnyNodeRef::ExprYield(_) | AnyNodeRef::ExprYieldFrom(_) | AnyNodeRef::ExprNamed(_) => 2,
+                AnyNodeRef::ExprAttribute(_) | AnyNodeRef::ExprSubscript(_) => 1,
+                _ => 0,
+            });
+            TraversalSignal::Traverse
+        }
+    }
+    let mut look = Look(0);
+    match ruff_python_parser::parse_expression(&format!("({text}\n)")) {
+        Ok(p) => look.visit_expr(p.expr()),
+        Err(_) => return 2,
+    }
+    look.0
 }
 
 pub fn is_constant(text: &str) -> bool {
@@ -956,6 +1005,34 @@ pub fn is_fixture(f: &ast::StmtFunctionDef) -> bool {
         let e = if let Expr::Call(c) = &d.expression { &c.func } else { &d.expression };
         matches!(e, Expr::Name(n) if n.id.ends_with("fixture")) || matches!(e, Expr::Attribute(a) if a.attr.ends_with("fixture"))
     })
+}
+
+/// Where a name like this is put together: `getattr(self, f"visit_{kind}")` for `visit_Block`.
+pub fn put_together(db: &ProjectDatabase, name: &str) -> Vec<String> {
+    let starts: Vec<&str> = name.match_indices('_').map(|(i, _)| &name[..=i]).filter(|p| p.len() > 2 && p.len() < name.len() && *p != "test_" && p.trim_matches('_').len() > 1).collect();
+    if starts.is_empty() {
+        return vec![];
+    }
+    let is_there = |line: &str, start: &str| {
+        line.match_indices(start).any(|(at, _)| {
+            let after = &line[at + start.len()..];
+            line[..at].ends_with(['"', '\'']) && (after.starts_with(['{', '%']) && !after.starts_with("{{") || after.starts_with(['"', '\'']) && after[1..].trim_start().starts_with('+'))
+        })
+    };
+    let files: Vec<File> = db.project_files().filter(|f| starts.iter().any(|p| source_text(db, *f).as_str().contains(p))).collect();
+    let found = crate::imports::in_each(db, files, |db, file| {
+        let text = source_text(db, file);
+        let mut at = 0;
+        let mut out = Vec::new();
+        for line in text.as_str().split_inclusive('\n') {
+            if starts.iter().any(|p| is_there(line, p)) {
+                out.push(Source::new(db, file).place(TextSize::try_from(at).unwrap_or_default()));
+            }
+            at += line.len();
+        }
+        out
+    });
+    found.into_iter().flatten().collect()
 }
 
 /// `x.name` where nothing tells what `x` is, or where it has no such member.

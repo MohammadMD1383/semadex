@@ -561,6 +561,10 @@ impl Rename<'_> {
         if !made_of.is_empty() {
             notes.push(format!("not changed, functions named after it: {}", listed(&made_of)));
         }
+        let together = if is_local || self.places().iter().any(|(f, r)| matches!(kind_at(&Source::new(self.db, *f), *r), Kind::Parameter(_) | Kind::Keyword)) { vec![] } else { crate::signature::put_together(self.db, &self.old) };
+        if !together.is_empty() {
+            notes.push(format!("`{}` may also be looked for by a name that is put together there: {}", self.old, listed(&together)));
+        }
         if let Some(place) = self.only_for_types() {
             notes.push(format!("{place} is only there for type checkers: what runs in its place may need the new name too"));
         }

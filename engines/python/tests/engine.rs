@@ -1066,6 +1066,11 @@ fn signed(name: &str, code: &str, to: &str) -> Result<String, String> {
 fn a_signature_changes_with_its_calls() {
     let now = signed("s1", "def |f(a, b=2, *, c=3): return a, b, c\n\nf(1)\nf(1, 5)\nf(f(1, 2), b=f(3))\nf(b=1, a=2, c=4)\nf(\n    1,\n    2,\n    c=(yield),\n)\n", "b, a, new: int = 7, *, c=3");
     assert_eq!(now.unwrap(), "def f(b, a, new: int = 7, *, c=3): return a, b, c\n\nf(2, 1)\nf(5, 1)\nf(f(2, 3), f(2, 1))\nf(b=1, a=2, c=4)\nf(\n    2,\n    1,\n    c=(yield),\n)\n".replace("f(f(2, 3), f(2, 1))", "f(a=f(2, 1), b=f(2, 3))"));
+    // Python works arguments out from left to right.
+    let now = signed("s8", "def |f(a, b, c=0): return a\n\ndef x(): return 1\n\nf(x(), x())\nf(x(), 2)\nf(x, x())\nf(x.a, x(), 3)\nf(1, x(), x())\n", "b, a, c=0");
+    assert!(now.unwrap().ends_with("\n\nf(a=x(), b=x())\nf(2, x())\nf(x(), x)\nf(a=x.a, b=x(), c=3)\nf(x(), 1, x())\n"));
+    let now = signed("s9", "def |f(a, b, *c): return a\n\ndef x(): return 1\n\nf(x(), x(), 1)\n", "b, a, *c");
+    assert!(now.unwrap_err().contains("another order"));
     let now = signed("s2", "def |f(a, b): return b\n\nf(1, 2)\nf(*[1], b=2)\n", "n=0, b");
     assert!(now.unwrap_err().contains("a.py:4: `*[1]` gives several"));
     let now = signed("s3", "def |f(a, b, *more, k, **kw): return b, more, kw\n\nf(1, 2, 3, k=1, z=2)\nf(1, 2, *[4], k=1, **{})\n", "n=0, b, *more, k, **kw -> int");
@@ -1327,6 +1332,14 @@ fn environments_of_a_repository_share_a_library() {
         let defined = e.at("textDocument/definition", &path, &app.replace("class Mine(Tool, Model)", "class Mine(Tool, |Model)"));
         assert!(defined.to_string().contains(&format!("libs/{from}/.venv/")), "{name}: {defined}");
     }
+}
+
+#[test]
+fn what_a_stub_leaves_out_is_found_in_its_module() {
+    let files = [("a.py", "def _go(x): return x\n\ndef pub(x): return _go(x)\n"), ("a.pyi", "def pub(x: int) -> int: ...\n"), ("b.py", "import a\nfrom a import _go\n\n_go(1)\na._go(2)\n")];
+    let now = renamed("left_out", &[files[1], files[2], ("a.py", &files[0].1.replace("def _go", "def |_go"))], "_run").unwrap();
+    assert_eq!(now["b.py"], files[2].1.replace("_go", "_run"));
+    assert_eq!(now["a.py"], files[0].1.replace("_go", "_run"));
 }
 
 #[test]
