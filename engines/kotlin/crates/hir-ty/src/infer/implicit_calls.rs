@@ -69,11 +69,21 @@ impl Inferrer<'_> {
 
     /// Takes what was called last as the function that `at` calls.
     pub(super) fn record_implicit_call(&mut self, at: TextRange, name: Name, is_found: bool) {
+        let functions = std::mem::take(&mut self.called);
+        self.set_implicit_call(at, name, if is_found { functions } else { Vec::new() });
+    }
+
+    /// Records `functions` as what `at` calls implicitly (or clears an earlier entry).
+    pub(super) fn set_implicit_call(
+        &mut self,
+        at: TextRange,
+        name: Name,
+        mut functions: Vec<ItemLocation>,
+    ) {
         let key = (at.start, at.end, name);
-        let mut functions = std::mem::take(&mut self.called);
         functions.retain(|function| matches!(function.container, ItemContainer::File(_)));
         // A lambda inferred again overwrites what was said before.
-        if functions.is_empty() || !is_found {
+        if functions.is_empty() {
             self.result.implicit_calls.remove(&key);
         } else {
             self.result

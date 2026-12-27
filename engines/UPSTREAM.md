@@ -182,6 +182,8 @@ List every change to engine code here, so upstream fixes can still be merged.
 - `kotlin/crates/syntax/src/lib.rs`: a statement may start with `(name) infix`.
 - `kotlin/crates/hir-ty/src/infer/{call,declarations,type_mismatches,type_operations}.rs`: the class a generic
   call gives is judged, and a call is an error when every overload surely rejects an argument.
+- `kotlin/crates/hir-ty/src/infer/{call,implicit_calls}.rs`: calls of a companion's or object's `operator fun invoke`
+  through a class or object name record an implicit `invoke` call at `(` or `{` for references, callers and rename.
 - `kotlin/crates/ide/src/assists/`: refactorings, quick fixes and conversions, with
   `lib.rs` (`assists`, `resolve_assist`, `movable`, `relocated`), `references.rs` and
   `file_rename.rs` (a change can create files), `diagnostics/imports.rs` (`path as alias`) and
