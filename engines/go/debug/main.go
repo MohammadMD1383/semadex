@@ -5,9 +5,14 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/format"
+	"go/parser"
+	"go/token"
 	"net"
 	"os"
 	"regexp"
@@ -46,7 +51,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	p := &proxy{out: out, delve: near, dir: dir, asked: make(map[int]*dap.EvaluateRequest), pauses: make(map[int]bool),
+	p := &proxy{out: out, delve: near, dir: dir, asked: make(map[int]*askedEval), frames: make(map[int]string), pauses: make(map[int]bool),
 		questions: make(map[int]chan []byte), setting: make(map[int][]string), conditions: make(map[int]*condition)}
 	done := make(chan struct{})
 	go func() {
@@ -60,12 +65,18 @@ func main() {
 	os.RemoveAll(dir)
 }
 
+type askedEval struct {
+	req       *dap.EvaluateRequest
+	qualified bool // whether unqualified types were already prefixed with the frame's package
+}
+
 // A proxy sits between the client and Delve.
 type proxy struct {
-	mu        sync.Mutex // for out, asked and pauses
-	asked     map[int]*dap.EvaluateRequest
-	optimized bool         // whether the function looked at last is
-	pauses    map[int]bool // not answered yet
+	mu        sync.Mutex // for out, asked, frames and pauses
+	asked     map[int]*askedEval
+	frames    map[int]string // frame id -> package name from stackTrace
+	optimized bool           // whether the function looked at last is
+	pauses    map[int]bool   // not answered yet
 	out       *os.File
 	writes    sync.Mutex // for delve
 	delve     net.Conn
@@ -152,7 +163,7 @@ func (p *proxy) requests(in *os.File) {
 			}
 			m, _ = json.Marshal(question)
 			p.mu.Lock()
-			p.asked[question.Seq] = &question
+			p.asked[question.Seq] = &askedEval{req: &question}
 			p.mu.Unlock()
 		}
 		if p.pass(m) != nil {
@@ -297,22 +308,40 @@ func (p *proxy) response(head dap.Response, m []byte) []byte {
 			return m
 		}
 		// Delve runs functions only when told so.
-		if question != nil && !strings.HasPrefix(question.Arguments.Expression, "call ") && strings.Contains(failed.Body.Error.Format, "without using 'call'") {
-			question.Arguments.Expression = "call " + question.Arguments.Expression
-			if again, err := json.Marshal(question); err == nil {
+		if question != nil && !strings.HasPrefix(question.req.Arguments.Expression, "call ") && strings.Contains(failed.Body.Error.Format, "without using 'call'") {
+			question.req.Arguments.Expression = "call " + question.req.Arguments.Expression
+			if again, err := json.Marshal(question.req); err == nil {
 				p.mu.Lock()
-				p.asked[question.Seq] = question
+				p.asked[question.req.Seq] = question
 				p.mu.Unlock()
 				go p.pass(again)
 				return nil
 			}
 		}
+		// Delve wants types prefixed with their package (`main.Sq`), whereas the code writes `Sq`.
+		if question != nil && !question.qualified && strings.Contains(failed.Body.Error.Format, "no type entry found") {
+			p.mu.Lock()
+			pkg := p.frames[question.req.Arguments.FrameId]
+			p.mu.Unlock()
+			if expr, ok := qualifyTypes(question.req.Arguments.Expression, pkg); ok {
+				question.req.Arguments.Expression = expr
+				question.qualified = true
+				if again, err := json.Marshal(question.req); err == nil {
+					p.mu.Lock()
+					p.asked[question.req.Seq] = question
+					p.mu.Unlock()
+					go p.pass(again)
+					return nil
+				}
+			}
+		}
 		_, detail, _ := strings.Cut(failed.Body.Error.Format, ": ")
 		if detail != "" {
+			detail = strings.TrimSuffix(detail, ", use 'types' for a list of valid types")
 			failed.Message += ": " + detail
 			if question != nil {
 				p.mu.Lock()
-				failed.Message += hint(detail, question.Arguments.Expression, p.optimized)
+				failed.Message += hint(detail, question.req.Arguments.Expression, p.optimized)
 				p.mu.Unlock()
 			}
 			m, _ = json.Marshal(failed)
@@ -384,6 +413,13 @@ func (p *proxy) response(head dap.Response, m []byte) []byte {
 				stack.Body.TotalFrames = max(stack.Body.TotalFrames-n, 0)
 				m, _ = json.Marshal(stack)
 			}
+			p.mu.Lock()
+			for _, f := range stack.Body.StackFrames {
+				if pkg, _, ok := strings.Cut(f.Name, "."); ok && token.IsIdentifier(pkg) {
+					p.frames[f.Id] = pkg
+				}
+			}
+			p.mu.Unlock()
 		}
 	}
 	return m
@@ -399,6 +435,168 @@ var gone = regexp.MustCompile(`\(unreadable (?:could not find loclist entry at \
 
 var called = regexp.MustCompile(`^(?:call )?\s*[\w.]+\(`)
 
+var predeclaredTypes = map[string]bool{
+	"any": true, "bool": true, "byte": true, "comparable": true,
+	"complex64": true, "complex128": true, "error": true,
+	"float32": true, "float64": true,
+	"int": true, "int8": true, "int16": true, "int32": true, "int64": true,
+	"rune": true, "string": true,
+	"uint": true, "uint8": true, "uint16": true, "uint32": true, "uint64": true, "uintptr": true,
+}
+
+// qualifyTypes prefixes unqualified non-predeclared types in type positions of expression with pkg.
+func qualifyTypes(expression, pkg string) (string, bool) {
+	if pkg == "" {
+		return expression, false
+	}
+	raw, hasCall := strings.CutPrefix(expression, "call ")
+	node, err := parser.ParseExpr(raw)
+	if err != nil {
+		return expression, false
+	}
+	changed := false
+	ast.Inspect(node, func(n ast.Node) bool {
+		switch e := n.(type) {
+		case *ast.TypeAssertExpr:
+			if e.Type != nil {
+				// Delve accepts `.(data)` as a special assertion to unwrap an interface.
+				if id, ok := e.Type.(*ast.Ident); !ok || id.Name != "data" {
+					e.Type = qualifyType(e.Type, pkg, &changed)
+				}
+			}
+		case *ast.CompositeLit:
+			if e.Type != nil {
+				e.Type = qualifyType(e.Type, pkg, &changed)
+			}
+		case *ast.CallExpr:
+			if isExplicitType(e.Fun) {
+				e.Fun = qualifyType(e.Fun, pkg, &changed)
+			}
+		}
+		return true
+	})
+	if !changed {
+		return expression, false
+	}
+	var out bytes.Buffer
+	if format.Node(&out, token.NewFileSet(), node) != nil {
+		return expression, false
+	}
+	if hasCall {
+		return "call " + out.String(), true
+	}
+	return out.String(), true
+}
+
+func isExplicitType(e ast.Expr) bool {
+	for {
+		switch t := e.(type) {
+		case *ast.ParenExpr:
+			e = t.X
+		case *ast.StarExpr, *ast.ArrayType, *ast.MapType, *ast.ChanType, *ast.FuncType, *ast.StructType, *ast.InterfaceType:
+			return true
+		default:
+			return false
+		}
+	}
+}
+
+func qualifyType(t ast.Expr, pkg string, changed *bool) ast.Expr {
+	switch e := t.(type) {
+	case *ast.Ident:
+		if !predeclaredTypes[e.Name] {
+			*changed = true
+			return &ast.SelectorExpr{X: ast.NewIdent(pkg), Sel: e}
+		}
+	case *ast.StarExpr:
+		e.X = qualifyType(e.X, pkg, changed)
+	case *ast.ParenExpr:
+		e.X = qualifyType(e.X, pkg, changed)
+	case *ast.ArrayType:
+		e.Elt = qualifyType(e.Elt, pkg, changed)
+	case *ast.MapType:
+		e.Key = qualifyType(e.Key, pkg, changed)
+		e.Value = qualifyType(e.Value, pkg, changed)
+	case *ast.ChanType:
+		e.Value = qualifyType(e.Value, pkg, changed)
+	case *ast.IndexExpr:
+		e.X = qualifyType(e.X, pkg, changed)
+		e.Index = qualifyType(e.Index, pkg, changed)
+	case *ast.IndexListExpr:
+		e.X = qualifyType(e.X, pkg, changed)
+		for i := range e.Indices {
+			e.Indices[i] = qualifyType(e.Indices[i], pkg, changed)
+		}
+	case *ast.FuncType:
+		qualifyFields(e.Params, pkg, changed)
+		qualifyFields(e.Results, pkg, changed)
+	}
+	return t
+}
+
+func qualifyFields(list *ast.FieldList, pkg string, changed *bool) {
+	if list == nil {
+		return
+	}
+	for _, f := range list.List {
+		f.Type = qualifyType(f.Type, pkg, changed)
+	}
+}
+
+// missingFunction reports whether detail complains about a function or method called by expression.
+func missingFunction(detail, expression string) bool {
+	raw := strings.TrimPrefix(expression, "call ")
+	node, err := parser.ParseExpr(raw)
+	if strings.Contains(detail, "could not find symbol") || strings.Contains(detail, "has no function") {
+		if err != nil {
+			return called.MatchString(expression)
+		}
+		found := false
+		ast.Inspect(node, func(n ast.Node) bool {
+			if _, ok := n.(*ast.CallExpr); ok {
+				found = true
+			}
+			return !found
+		})
+		return found
+	}
+	_, rest, ok := strings.Cut(detail, " has no member ")
+	if !ok || err != nil {
+		return false
+	}
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return false
+	}
+	member := fields[0]
+	found := false
+	ast.Inspect(node, func(n ast.Node) bool {
+		c, ok := n.(*ast.CallExpr)
+		if !ok {
+			return !found
+		}
+		fun := c.Fun
+		for {
+			switch f := fun.(type) {
+			case *ast.ParenExpr:
+				fun = f.X
+			case *ast.IndexExpr:
+				fun = f.X
+			case *ast.IndexListExpr:
+				fun = f.X
+			case *ast.SelectorExpr:
+				if f.Sel.Name == member {
+					found = true
+				}
+				return !found
+			default:
+				return !found
+			}
+		}
+	})
+	return found
+}
+
 // hint says why Delve could not evaluate an expression, and what can be done.
 func hint(detail, expression string, optimized bool) string {
 	switch {
@@ -406,7 +604,7 @@ func hint(detail, expression string, optimized bool) string {
 		return "; the function may keep that pointer, which only values on the heap allow, such as one that the program made with & or new and passed on"
 	case optimized && (strings.Contains(detail, "is not a function") || strings.Contains(detail, "optimized function") || strings.Contains(detail, "could not find symbol")):
 		return "; the program is optimized, so it may only be missing here: build it with " + allValues
-	case called.MatchString(expression) && (strings.Contains(detail, "could not find symbol") || strings.Contains(detail, "has no function")):
+	case missingFunction(detail, expression):
 		return "; a function that the program never calls is not in it, even if the source has it"
 	}
 	return ""
@@ -516,6 +714,9 @@ func (p *proxy) answers() {
 			if p.stopped(m) {
 				continue
 			}
+			p.mu.Lock()
+			clear(p.frames)
+			p.mu.Unlock()
 		}
 		var head dap.Response
 		if json.Unmarshal(m, &head) == nil && head.Type == "response" {
