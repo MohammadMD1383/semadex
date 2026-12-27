@@ -618,8 +618,8 @@ impl Session {
                             // So may the stop at a panic, before the message of it.
                             let until = Instant::now() + PANIC_WORDS;
                             while is(&m, "stopped")
-                                && me.waits_for_message(&m["body"])
-                                && let Ok(next) = heard.recv_timeout(until.saturating_duration_since(Instant::now()))
+                                && let Some(most) = me.waits_for_message(&m["body"])
+                                && let Ok(next) = heard.recv_timeout(until.saturating_duration_since(Instant::now()).min(most))
                             {
                                 if is(&next, "output") { me.heard(next) } else { later.push_back(next) }
                             }
@@ -975,13 +975,15 @@ impl Session {
         m
     }
 
-    /// Whether a stop is at a panic whose message has not arrived yet.
-    fn waits_for_message(&self, stop: &Value) -> bool {
+    /// How long to wait for more of the message, if a stop is at a panic. It can come in several pieces.
+    fn waits_for_message(&self, stop: &Value) -> Option<Duration> {
         let s = lock(&self.state);
         let hit = |h: &Value| h.as_u64().is_some_and(|h| s.panics.contains(&h));
-        stop["hitBreakpointIds"].as_array().is_some_and(|h| h.iter().any(hit))
-            && !self.attached.load(Ordering::SeqCst)
-            && message(&s.said).is_none()
+        let at_panic = stop["hitBreakpointIds"].as_array().is_some_and(|h| h.iter().any(hit)) && !self.attached.load(Ordering::SeqCst);
+        if !at_panic || s.said.rsplit_once("panicked at ").is_some_and(|(_, m)| m.contains("\nnote: ")) {
+            return None;
+        }
+        Some(if message(&s.said).is_none() { PANIC_WORDS } else { Duration::from_millis(80) })
     }
 }
 
