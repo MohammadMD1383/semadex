@@ -513,7 +513,9 @@ impl Workspace {
     /// Whether there is anything here that a task's engine could look at.
     fn can_do(&self, t: &TaskSpec) -> bool {
         let Some(engine) = &t.engine else { return true };
-        let handled = |f: &Path| self.specs().any(|e| e.id == *engine && (self.handles(e, f) || e.roots.iter().any(|r| f.ends_with(r))));
+        // What semadex does itself works with every engine of the plugin.
+        let ours = |e: &EngineSpec| e.id == *engine || t.core.is_some() && self.plugins.iter().any(|p| p.id == t.plugin && p.engines.iter().any(|o| o.id == e.id));
+        let handled = |f: &Path| self.specs().any(|e| ours(e) && (self.handles(e, f) || e.roots.iter().any(|r| f.ends_with(r))));
         t.anywhere || self.is_here(t) || !session::walk(&self.root, handled).is_empty()
     }
 
