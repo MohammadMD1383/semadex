@@ -22,11 +22,11 @@ id = "java"
 command = ["{plugin}/bin/java-analyzer"]
 languages = { java = "java" }
 packages = true
-roots = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts", "pom.xml"]
-whole = ["settings.gradle", "settings.gradle.kts", "pom.xml: <modules>"]
-watch = ["*.gradle", "*.gradle.kts", "libs.versions.toml", "gradle.properties"]
+roots = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts", "pom.xml", "MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE", "project.yaml", "module.yaml", "build.xml"]
+whole = ["settings.gradle", "settings.gradle.kts", "pom.xml: <modules>", "MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE", "project.yaml", "build.xml: <subant", "build.xml: <ant "]
+watch = ["*.gradle", "*.gradle.kts", "libs.versions.toml", "gradle.properties", "BUILD", "BUILD.bazel", "*.bzl", "maven_install.json", ".bazelrc", "build.xml", "ivy.xml", "build.properties", "project.yaml", "module.yaml", "*.module-template.yaml"]
 generated = ["build/generated", "target/generated-sources", "target/generated-test-sources"]
-exclude = ['/src/[^/]+/resources/']
+exclude = ['/src/[^/]+/resources/', '/bazel-(?:bin|out|testlogs)/']
 # Without this, projects of more than 3,000 files are left out of whole-project checks.
 initialization-options = { diagnostics = { workspace = true }, kotlinStubs = "{stubs}" }
 # Java sees the project's Kotlin classes through what the Kotlin engine writes down for it.
@@ -37,11 +37,11 @@ id = "kotlin"
 command = ["{plugin}/bin/kotlin-analyzer"]
 languages = { kt = "kotlin", kts = "kotlin" }
 packages = true
-roots = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts", "pom.xml"]
-whole = ["settings.gradle", "settings.gradle.kts", "pom.xml: <modules>"]
-watch = ["*.java", "*.gradle", "libs.versions.toml", "gradle.properties"]
+roots = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts", "pom.xml", "MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE", "project.yaml", "module.yaml", "build.xml"]
+whole = ["settings.gradle", "settings.gradle.kts", "pom.xml: <modules>", "MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE", "project.yaml", "build.xml: <subant", "build.xml: <ant "]
+watch = ["*.java", "*.gradle", "libs.versions.toml", "gradle.properties", "BUILD", "BUILD.bazel", "*.bzl", "maven_install.json", ".bazelrc", "build.xml", "ivy.xml", "build.properties", "project.yaml", "module.yaml", "*.module-template.yaml"]
 generated = ["build/generated", "target/generated-sources", "target/generated-test-sources"]
-exclude = ['/src/[^/]+/resources/']
+exclude = ['/src/[^/]+/resources/', '/bazel-(?:bin|out|testlogs)/']
 # Says "ready" once and stays open; it is not work in progress.
 ignore-progress = ["kotlin-analyzer/ready"]
 
@@ -145,6 +145,78 @@ name = "verify"
 when = "pom.xml"
 command = ["mvn", "-B", "-q", "test-compile"]
 problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>/[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$', '^\[(?P<severity>ERROR|WARNING)\] file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$']
+
+[[task]]
+name = "build"
+when = ["MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE"]
+command = ["bazel", "build", "//..."]
+problems = ['^(?P<file>[^\s:]+\.(?:java|kt)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>error|warning): (?P<message>.+)$', '^(?:ERROR: )?(?P<file>[^\s:]+\.(?:bazel|bzl)|/[^\s:]*/BUILD):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^ERROR: (?P<message>.+)$']
+
+[[task]]
+name = "test"
+when = ["MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE"]
+command = ["bazel", "test", "--test_output=errors", "//..."]
+problems = ['^(?P<file>[^\s:]+\.(?:java|kt)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>error|warning): (?P<message>.+)$', '^(?:ERROR: )?(?P<file>[^\s:]+\.(?:bazel|bzl)|/[^\s:]*/BUILD):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^ERROR: (?P<message>.+)$']
+
+[[task]]
+name = "verify"
+when = ["MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE"]
+command = ["bazel", "build", "//..."]
+problems = ['^(?P<file>[^\s:]+\.(?:java|kt)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>error|warning): (?P<message>.+)$', '^(?:ERROR: )?(?P<file>[^\s:]+\.(?:bazel|bzl)|/[^\s:]*/BUILD):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^ERROR: (?P<message>.+)$']
+
+[[task]]
+name = "build"
+when = "amper"
+command = ["./amper", "build"]
+problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+
+[[task]]
+name = "test"
+when = "amper"
+command = ["./amper", "test"]
+problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+
+[[task]]
+name = "verify"
+when = "amper"
+command = ["./amper", "build"]
+problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+
+[[task]]
+name = "build"
+when = ["project.yaml", "module.yaml"]
+command = ["amper", "build"]
+problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+
+[[task]]
+name = "test"
+when = ["project.yaml", "module.yaml"]
+command = ["amper", "test"]
+problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+
+[[task]]
+name = "verify"
+when = ["project.yaml", "module.yaml"]
+command = ["amper", "build"]
+problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+
+[[task]]
+name = "build"
+when = "build.xml"
+command = ["ant"]
+problems = ['^\s*\[javac\] (?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$', '^\s*\[kotlinc\] (?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$']
+
+[[task]]
+name = "test"
+when = "build.xml"
+command = ["ant", "test"]
+problems = ['^\s*\[javac\] (?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$', '^\s*\[kotlinc\] (?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$']
+
+[[task]]
+name = "verify"
+when = "build.xml"
+command = ["ant", "compile"]
+problems = ['^\s*\[javac\] (?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$', '^\s*\[kotlinc\] (?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$']
 
 # Questions about libraries. All take --jar JAR to ask about jars outside of the project,
 # and --limit N.

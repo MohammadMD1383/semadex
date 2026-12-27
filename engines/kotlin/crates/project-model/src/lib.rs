@@ -6,6 +6,9 @@
 //! `editors/gradle` writes; from the POMs of a Maven build; guessed from
 //! directory conventions otherwise. See `docs/spec/project-model.md`.
 
+pub mod amper;
+pub mod ant;
+pub mod bazel;
 mod builds;
 mod convention;
 mod generators;
@@ -38,6 +41,12 @@ pub enum ModelOrigin {
     /// Read from a Maven build's POMs: module dependencies are the build's
     /// own, libraries are unknown.
     MavenPoms,
+    /// semadex: Read from Bazel's MODULE.bazel / WORKSPACE / BUILD files.
+    Bazel,
+    /// semadex: Read from Apache Ant's build.xml / ivy.xml files.
+    Ant,
+    /// semadex: Read from JetBrains Amper's project.yaml / module.yaml files.
+    Amper,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -497,8 +506,8 @@ impl ProjectModel {
     }
 
     /// The Gradle export when there is one (or `project_json` overrides
-    /// where it is read from), else the POMs of a Maven build, else
-    /// directory conventions.
+    /// where it is read from), else the POMs of a Maven build, else a
+    /// Bazel, Amper, or Ant build, else directory conventions.
     pub fn load(root: &Path, project_json: Option<&Path>) -> Result<ProjectModel, LoadError> {
         let exported = project_json
             .map(Path::to_path_buf)
@@ -509,6 +518,15 @@ impl ProjectModel {
         }
         if maven::is_build(root) {
             return Ok(maven::read(root));
+        }
+        if bazel::is_build(root) {
+            return Ok(bazel::read(root));
+        }
+        if amper::is_build(root) {
+            return Ok(amper::read(root));
+        }
+        if ant::is_build(root) {
+            return Ok(ant::read(root));
         }
         Ok(convention::discover(root))
     }

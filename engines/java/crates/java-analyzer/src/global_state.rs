@@ -197,7 +197,21 @@ fn is_build_file(path: &Path) -> bool {
             | "gradle.properties"
             | "libs.versions.toml"
             | "java-analyzer.toml"
-    ) || name == "maven.config" && path.parent().and_then(Path::file_name) == Some(".mvn".as_ref())
+            | "MODULE.bazel"
+            | "WORKSPACE"
+            | "WORKSPACE.bazel"
+            | "BUILD"
+            | "BUILD.bazel"
+            | "maven_install.json"
+            | ".bazelrc"
+            | "build.xml"
+            | "ivy.xml"
+            | "build.properties"
+            | "project.yaml"
+            | "module.yaml"
+    ) || name.ends_with(".bzl")
+        || name.ends_with(".module-template.yaml")
+        || name == "maven.config" && path.parent().and_then(Path::file_name) == Some(".mvn".as_ref())
 }
 
 /// semadex: whether a build of Gradle or Maven writes such a file.

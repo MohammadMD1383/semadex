@@ -15,7 +15,10 @@ use crate::{
 /// (unless a model lists one explicitly, as Gradle does for generated code
 /// under `build/`).
 pub fn is_excluded_directory(name: &str) -> bool {
-    let build_output = matches!(name, "build" | "out" | "target");
+    let build_output = matches!(
+        name,
+        "build" | "out" | "target" | "bazel-bin" | "bazel-out" | "bazel-testlogs"
+    );
     build_output || never_holds_sources(name)
 }
 

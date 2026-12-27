@@ -2770,6 +2770,12 @@ fn a_pom_reloads_and_exports_maven_settings_and_gradle_files_export_the_model_fi
     assert_eq!(change("/shop/api/pom.xml", false), both);
     assert_eq!(change("/shop/.mvn/maven.config", false), export_only);
     assert_eq!(change("/app/build.gradle.kts", false), export_only);
+    assert_eq!(change("/ws/MODULE.bazel", false), reload_only);
+    assert_eq!(change("/ws/core/BUILD.bazel", false), reload_only);
+    assert_eq!(change("/ws/build.xml", false), reload_only);
+    assert_eq!(change("/ws/ivy.xml", false), reload_only);
+    assert_eq!(change("/ws/project.yaml", false), reload_only);
+    assert_eq!(change("/ws/app/module.yaml", false), reload_only);
     assert_eq!(
         change("/app/.kotlin-analyzer/project.json", true),
         reload_only

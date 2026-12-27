@@ -20,8 +20,22 @@ pub fn builds_in(folder: &Path) -> Vec<PathBuf> {
     gradle.add_settings_builds(&folder, &directories);
     gradle.add_build_files_alone(&directories);
     let mut builds = gradle.builds;
-    let maven_builds = maven_builds(&folder, &directories, &gradle.owned);
+    let mut owned = gradle.owned;
+    let maven_builds = maven_builds(&folder, &directories, &owned);
+    for m in &maven_builds {
+        owned.extend(crate::maven::module_directories(m));
+    }
     builds.extend(maven_builds);
+    let bazel_builds = bazel_builds(&folder, &directories, &owned);
+    owned.extend(bazel_builds.iter().cloned());
+    builds.extend(bazel_builds);
+    let amper_builds = amper_builds(&folder, &directories, &owned);
+    for a in &amper_builds {
+        owned.extend(crate::amper::module_directories(a));
+    }
+    builds.extend(amper_builds);
+    let ant_builds = ant_builds(&folder, &directories, &owned);
+    builds.extend(ant_builds);
     if builds.is_empty() {
         builds.push(folder);
     }
@@ -112,6 +126,44 @@ fn maven_builds(folder: &Path, directories: &[PathBuf], gradle_owned: &[PathBuf]
         }
         modules.extend(crate::maven::module_directories(directory));
         builds.push(directory.to_path_buf());
+    }
+    builds
+}
+
+fn bazel_builds(folder: &Path, directories: &[PathBuf], owned: &[PathBuf]) -> Vec<PathBuf> {
+    let mut builds: Vec<PathBuf> = Vec::new();
+    for directory in std::iter::once(folder).chain(directories.iter().map(PathBuf::as_path)) {
+        let already_owned = owned.iter().any(|owner| directory.starts_with(owner))
+            || builds.iter().any(|owner| directory.starts_with(owner));
+        if !already_owned && crate::bazel::is_build(directory) {
+            builds.push(directory.to_path_buf());
+        }
+    }
+    builds
+}
+
+fn amper_builds(folder: &Path, directories: &[PathBuf], owned: &[PathBuf]) -> Vec<PathBuf> {
+    let mut builds: Vec<PathBuf> = Vec::new();
+    let mut modules: Vec<PathBuf> = Vec::new();
+    for directory in std::iter::once(folder).chain(directories.iter().map(PathBuf::as_path)) {
+        let already_owned = owned.iter().any(|owner| directory.starts_with(owner))
+            || modules.iter().any(|m| m == directory);
+        if !already_owned && crate::amper::is_build(directory) {
+            modules.extend(crate::amper::module_directories(directory));
+            builds.push(directory.to_path_buf());
+        }
+    }
+    builds
+}
+
+fn ant_builds(folder: &Path, directories: &[PathBuf], owned: &[PathBuf]) -> Vec<PathBuf> {
+    let mut builds: Vec<PathBuf> = Vec::new();
+    for directory in std::iter::once(folder).chain(directories.iter().map(PathBuf::as_path)) {
+        let already_owned = owned.iter().any(|owner| directory.starts_with(owner))
+            || builds.iter().any(|owner| directory.starts_with(owner));
+        if !already_owned && crate::ant::is_build(directory) {
+            builds.push(directory.to_path_buf());
+        }
     }
     builds
 }
@@ -227,6 +279,58 @@ mod tests {
             builds_in(&folder.join("shop")),
             [folder.join("shop"), folder.join("shop/samples/demo")],
             "a folder that is a Maven build comes first, its modules in it"
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn bazel_amper_and_ant_builds_are_discovered_and_loaded() {
+        let folder = scratch("bazel-amper-ant");
+        let write = |relative: &str, text: &str| write_in(&folder, relative, text);
+        // Bazel workspace (with nested BUILD that must not be reported separately)
+        write("bazel-app/MODULE.bazel", "");
+        write("bazel-app/core/BUILD.bazel", "kt_jvm_library(name = 'core', srcs = ['Core.kt'])\n");
+        write("bazel-app/core/Core.kt", "package core\nclass Core\n");
+        // Amper workspace (modules listed in project.yaml must not be reported separately)
+        write("amper-app/project.yaml", "modules:\n  - core\n  - app\n");
+        write("amper-app/core/module.yaml", "product: jvm/lib\n");
+        write("amper-app/core/src/Core.kt", "package core\nclass Core\n");
+        write("amper-app/app/module.yaml", "product: jvm/app\ndependencies:\n  - ../core\n");
+        write("amper-app/app/src/App.kt", "package app\nfun main() {}\n");
+        // Ant project
+        write(
+            "ant-app/build.xml",
+            "<project name=\"ant\"><target name=\"compile\"><kotlinc src=\"src\"/></target></project>",
+        );
+        write("ant-app/src/Main.kt", "fun main() {}\n");
+        // Bazel output directory must be excluded
+        write("bazel-app/bazel-bin/build.xml", "<project/>");
+
+        assert_eq!(
+            builds_in(&folder),
+            [
+                folder.join("bazel-app"),
+                folder.join("amper-app"),
+                folder.join("ant-app"),
+            ]
+        );
+        assert_eq!(
+            crate::ProjectModel::load(&folder.join("bazel-app"), None)
+                .unwrap()
+                .origin,
+            crate::ModelOrigin::Bazel
+        );
+        assert_eq!(
+            crate::ProjectModel::load(&folder.join("amper-app"), None)
+                .unwrap()
+                .origin,
+            crate::ModelOrigin::Amper
+        );
+        assert_eq!(
+            crate::ProjectModel::load(&folder.join("ant-app"), None)
+                .unwrap()
+                .origin,
+            crate::ModelOrigin::Ant
         );
         let _ = std::fs::remove_dir_all(&folder);
     }

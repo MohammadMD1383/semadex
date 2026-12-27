@@ -458,6 +458,14 @@ List every change to engine code here, so upstream fixes can still be merged.
   (`class_seen_from`, `sees_library_class`) tells the classes of common code apart from the ones of the platform.
 - `kotlin/crates/syntax/src/lib.rs` (`without_supertype_annotations`): `class A : I, @Suppress("x") J`.
 - `kotlin/crates/ide/src/assists/mod.rs` (`means_the_same`): nothing moves to a file where a name that it uses is something else.
+- Bazel, Ant and Amper projects (issue 114): new `bazel.rs`, `ant.rs`, `amper.rs` (and `local_repo.rs` in Java) in both
+  `java/crates/project-model/src/` and `kotlin/crates/project-model/src/`, wired into `lib.rs` (`ProjectKind`, `ModelOrigin`),
+  `kotlin/crates/project-model/src/{builds,convention,local_repository}.rs`, `java/crates/java-analyzer/src/global_state.rs`,
+  and `kotlin/crates/kotlin-analyzer/src/server/mod.rs`. Reads Bazel (`MODULE.bazel`, `WORKSPACE`, `BUILD(.bazel)`,
+  `maven_install.json`, `bazel-bin`, `java_import`/`kt_jvm_import`), Ant/Ivy (`build.xml`, `build.properties`, `ivy.xml`),
+  and Amper (`project.yaml`, `module.yaml`, `*.module-template.yaml`, `gradle/libs.versions.toml`, including multiplatform
+  source sets), resolving dependencies from local Maven, Gradle, Ivy, Amper and Coursier caches and recording missing
+  artifacts as unresolved so no false errors are reported.
 
 ## Not a fork: `js/`
 
