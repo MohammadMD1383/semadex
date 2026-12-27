@@ -1,6 +1,6 @@
 //! semadex: the statements of a method in the place of its calls.
 
-use hir::{class_data, Definition, Ty};
+use hir::{class_data, Definition};
 use ide_db::{
     search::{find_references, references_in_file},
     TextEdit,
@@ -11,10 +11,7 @@ use syntax::{
     SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize,
 };
 
-use super::refactor::{
-    is_atomic, is_pure_argument, local_names_around, may_change_state, needs_cast,
-    reads_mutable_state, statement_removal_range, write_target,
-};
+use super::refactor::{local_names_around, statement_removal_range};
 use super::AssistCtx;
 use crate::hierarchy_refactor::line_indent;
 
@@ -31,19 +28,15 @@ struct Inlined<'a> {
     locals: Vec<(String, Vec<TextRange>)>,
     /// Fields named without what they are of, and what can stand before them.
     fields: Vec<(TextRange, String, Option<String>)>,
-    /// The type of the result, the one the method says, and how that is written.
-    returns: Option<(Ty, Ty, String)>,
+    /// The declared result type, written in the caller's scope.
+    returns: Option<String>,
 }
 
 struct Parameter {
     name: String,
     uses: Vec<TextRange>,
-    ty: Ty,
     /// `List<String>[]`; none where only the method knows the type.
     written: Option<String>,
-    /// It is changed, or a lambda or class of the body keeps it.
-    needs_variable: bool,
-    is_argument: bool,
 }
 
 /// The changes that put the statements of `method` where it is called and remove it, or why not.
@@ -92,6 +85,17 @@ pub(super) fn inline_statements(
         }
         done.push(whole);
         let member = member_around(call.syntax()).ok_or_else(|| at("isn't in a method"))?;
+        // Method type parameters and local type declarations can change the
+        // meaning of the types written in the callee when copied here.
+        if member
+            .children()
+            .any(|n| ast::TypeParamList::can_cast(n.kind()))
+            || member.descendants().any(|n| is_type_declaration(n.kind()))
+        {
+            return Err(at(
+                "has local type names that may shadow the method's types",
+            ));
+        }
         let around = member.text_range();
         if !brought.iter().any(|(range, _)| *range == around) {
             brought.push((around, FxHashSet::default()));
@@ -115,6 +119,16 @@ fn member_around(node: &SyntaxNode) -> Option<SyntaxNode> {
     })
 }
 
+fn is_type_declaration(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::CLASS_DECL
+            | SyntaxKind::INTERFACE_DECL
+            | SyntaxKind::ENUM_DECL
+            | SyntaxKind::RECORD_DECL
+    )
+}
+
 fn is_in_nested_code(node: &SyntaxNode, outer: &SyntaxNode) -> bool {
     node.ancestors()
         .take_while(|n| n != outer)
@@ -132,6 +146,12 @@ fn read<'a>(
     if flags.is_some_and(|flags| flags.contains(hir::Modifiers::SYNCHRONIZED)) {
         return Err("it is `synchronized`".to_owned());
     }
+    if body.syntax().text().to_string().contains("\"\"\"") {
+        return Err("its text block may change when reindented".to_owned());
+    }
+    if decl.throws_clause().is_some() {
+        return Err("it declares exceptions that a caller may catch".to_owned());
+    }
     let mut statements: Vec<ast::Stmt> = body.statements().collect();
     let mut result = None;
     if let Some(ast::Stmt::ReturnStmt(last)) = statements.last() {
@@ -144,14 +164,26 @@ fn read<'a>(
     if !is_void && result.is_none() {
         return Err("it doesn't end with a `return`".to_owned());
     }
-    let never_ends = |last: &ast::Stmt| {
-        matches!(
-            last,
-            ast::Stmt::ThrowStmt(_) | ast::Stmt::WhileStmt(_) | ast::Stmt::ForStmt(_)
-        ) && !matches!(last, ast::Stmt::WhileStmt(it) if it.condition().is_some_and(|c| c.syntax().text() != "true"))
-            && !matches!(last, ast::Stmt::ForStmt(it) if it.condition().is_some())
-    };
-    if is_void && statements.last().is_some_and(never_ends) {
+    // A void invocation can syntactically complete normally even if its body
+    // cannot. When removing it, avoid making the caller's following code
+    // unreachable. An explicit trailing return establishes reachability.
+    let has_trailing_return = body
+        .statements()
+        .last()
+        .is_some_and(|stmt| matches!(stmt, ast::Stmt::ReturnStmt(_)));
+    if is_void
+        && !has_trailing_return
+        && statements.last().is_some_and(|last| {
+            !matches!(
+                last,
+                ast::Stmt::ExprStmt(_)
+                    | ast::Stmt::LocalVarDecl(_)
+                    | ast::Stmt::EmptyStmt(_)
+                    | ast::Stmt::AssertStmt(_)
+                    | ast::Stmt::ForeachStmt(_)
+            )
+        })
+    {
         return Err("code after its end may never run".to_owned());
     }
     let type_parameters: Vec<String> = decl
@@ -187,7 +219,7 @@ fn read<'a>(
         if kind == SyntaxKind::LABELED_STMT {
             return Err("it has a label".to_owned());
         }
-        if ast::ClassDecl::can_cast(kind) && !nested() {
+        if is_type_declaration(kind) && !nested() {
             return Err("it declares a class".to_owned());
         }
         if kind == SyntaxKind::CLASS_TYPE && names_own_type(&node) {
@@ -195,14 +227,9 @@ fn read<'a>(
         }
     }
 
-    let written = |ty: &ast::Type, dims: usize| -> (Ty, Option<String>) {
-        let mut resolved = ctx.sema.resolve_type(ctx.file, ty);
-        for _ in 0..dims {
-            resolved = Ty::array(resolved);
-        }
-        let text = (!names_own_type(ty.syntax()))
-            .then(|| format!("{}{}", ty.syntax().text(), "[]".repeat(dims)));
-        (resolved, text)
+    let written = |ty: &ast::Type, dims: usize| {
+        (!names_own_type(ty.syntax()))
+            .then(|| format!("{}{}", ty.syntax().text(), "[]".repeat(dims)))
     };
     let mut parameters = Vec::new();
     let listed = decl.param_list().into_iter().flat_map(|list| list.params());
@@ -217,32 +244,10 @@ fn read<'a>(
         let ty = parameter.ty().ok_or("a parameter has no type")?;
         let references =
             references_in_file(ctx.db, ctx.file, &Definition::Local(local), &name.text());
-        let nodes: Vec<SyntaxNode> = references
-            .iter()
-            .filter_map(|it| match ctx.root.covering_element(it.range) {
-                syntax::SyntaxElement::Node(node) => Some(node),
-                syntax::SyntaxElement::Token(token) => token.parent(),
-            })
-            .collect();
-        let is_kept = nodes.iter().any(|it| is_in_nested_code(it, body.syntax()));
-        let is_argument = nodes.iter().any(|node| {
-            node.ancestors()
-                .find(|n| {
-                    !matches!(
-                        n.kind(),
-                        SyntaxKind::NAME_REF | SyntaxKind::NAME_EXPR | SyntaxKind::PAREN_EXPR
-                    )
-                })
-                .is_some_and(|n| n.kind() == SyntaxKind::ARG_LIST)
-        });
-        let (ty, written) = written(&ty, parameter.extra_dims());
         parameters.push(Parameter {
             name: name.text().to_string(),
-            needs_variable: is_kept || references.iter().any(|it| it.kind.is_write()),
             uses: references.iter().map(|it| it.range).collect(),
-            ty,
-            written,
-            is_argument,
+            written: written(&ty, parameter.extra_dims()),
         });
     }
 
@@ -292,14 +297,9 @@ fn read<'a>(
         ));
     }
 
-    let returns = match (&result, decl.return_type()) {
-        (Some(result), Some(ty)) => {
-            let own = ctx.sema.type_of_expr(ctx.file, result);
-            let (ty, text) = written(&ty, decl.extra_dims());
-            Some((own.unwrap_or(Ty::Unknown), ty, text.unwrap_or_default()))
-        }
-        _ => None,
-    };
+    let returns = decl
+        .return_type()
+        .and_then(|ty| written(&ty, decl.extra_dims()));
     Ok(Inlined {
         decl,
         statements,
@@ -316,8 +316,6 @@ struct Place {
     statement: SyntaxNode,
     /// The call is all of it: `call();`.
     is_statement: bool,
-    /// Something of the statement comes before the call.
-    has_before: bool,
     /// It is all that an `if` or a loop runs, without `{}`.
     needs_block: bool,
 }
@@ -325,13 +323,13 @@ struct Place {
 impl Place {
     fn of(ctx: &AssistCtx<'_>, call: &ast::MethodCall) -> Result<Place, String> {
         let mut node = call.syntax().clone();
-        let mut has_before = false;
         let statement = loop {
             let parent = node.parent().ok_or("isn't in a statement")?;
             let kind = parent.kind();
             let comes_first = || parent.children().next().as_ref() == Some(&node);
             let is_later = match kind {
                 SyntaxKind::LAMBDA_EXPR => return Err("is in a lambda without `{}`".to_owned()),
+                SyntaxKind::NEW_EXPR => return Err("is in a constructor argument".to_owned()),
                 SyntaxKind::SWITCH_EXPR | SyntaxKind::SWITCH_CASE | SyntaxKind::CLASS_BODY => {
                     return Err("isn't in a statement of its own".to_owned())
                 }
@@ -363,12 +361,17 @@ impl Place {
                 if assigns || !ast::Expr::can_cast(before.kind()) {
                     continue;
                 }
-                has_before = true;
-                if before.descendants().any(|n| {
-                    may_change_state(ctx, &n)
-                        || reads_mutable_state(ctx, &n)
-                        || write_target(&n).is_some()
-                }) {
+                // Do not move the call ahead of a potentially throwing read,
+                // unboxing conversion, class initialization, or other evaluation.
+                let safe = match ast::Expr::cast(before.clone()) {
+                    Some(ast::Expr::Literal(_) | ast::Expr::ThisExpr(_)) => true,
+                    Some(ast::Expr::NameExpr(name)) => name
+                        .name_ref()
+                        .and_then(|r| ctx.sema.classify_name_ref(ctx.file, &r))
+                        .is_some_and(|def| matches!(def, Definition::Class(_))),
+                    _ => false,
+                };
+                if !safe {
                     return Err("comes after other code of its statement".to_owned());
                 }
             }
@@ -411,7 +414,6 @@ impl Place {
         Ok(Place {
             statement,
             is_statement,
-            has_before,
             needs_block,
         })
     }
@@ -435,14 +437,6 @@ impl Inlined<'_> {
             .unwrap_or_default();
         if arguments.len() != self.parameters.len() {
             return Err("has other arguments".to_owned());
-        }
-        let changes_local = |it: &ast::Expr| {
-            it.syntax()
-                .descendants()
-                .any(|n| write_target(&n).is_some())
-        };
-        if place.has_before && arguments.iter().any(changes_local) {
-            return Err("changes a variable that its statement reads before".to_owned());
         }
         let is_name = |token: &SyntaxToken| token.kind() == SyntaxKind::IDENT;
         let mut taken: FxHashSet<String> = member
@@ -476,29 +470,11 @@ impl Inlined<'_> {
 
         let mut edits: Edits = Vec::new();
         let mut lines: Vec<String> = Vec::new();
+        // A parameter is a snapshot of its argument, even when another
+        // argument subsequently changes that local. The declared type preserves
+        // conversions, overload selection and evaluation of unused arguments.
         for (parameter, argument) in self.parameters.iter().zip(&arguments) {
-            let given = ctx.sema.type_of_expr(ctx.file, argument);
-            let is_plain = match argument {
-                ast::Expr::Literal(_) => true,
-                ast::Expr::NameExpr(name) => name
-                    .name_ref()
-                    .and_then(|it| ctx.sema.classify_name_ref(ctx.file, &it))
-                    .is_some_and(|it| matches!(it, Definition::Local(_))),
-                _ => false,
-            };
-            let is_same = !needs_cast(
-                &given.unwrap_or(Ty::Unknown),
-                &parameter.ty,
-                parameter.is_argument,
-            );
             let text = argument.syntax().text().to_string();
-            if is_plain && is_same && !parameter.needs_variable {
-                edits.extend(parameter.uses.iter().map(|it| (*it, text.clone())));
-                continue;
-            }
-            if parameter.uses.is_empty() && is_pure_argument(argument) {
-                continue;
-            }
             let ty = parameter.written.as_ref().ok_or_else(|| {
                 format!(
                     "needs a variable for `{}`, whose type is the method's own",
@@ -574,19 +550,21 @@ impl Inlined<'_> {
         let mut out = Vec::new();
         let mut value = None;
         if let Some(result) = &self.result {
+            // Evaluate the result and its return conversion even if the caller
+            // discards it. A typed temporary also preserves the call's static type.
             let text = rewritten(ctx.text, result.syntax().text_range(), &edits);
+            let ty = self
+                .returns
+                .as_ref()
+                .ok_or("needs a type that can't be written there")?;
+            let name = free(if place.is_statement {
+                "ignoredResult"
+            } else {
+                "result"
+            });
+            lines.push(format!("{ty} {name} = {text};"));
             if !place.is_statement {
-                value = Some(self.value(call, place, result, text)?);
-            } else if matches!(
-                result,
-                ast::Expr::MethodCall(_)
-                    | ast::Expr::NewExpr(_)
-                    | ast::Expr::AssignExpr(_)
-                    | ast::Expr::PostfixExpr(_)
-            ) {
-                lines.push(format!("{text};"));
-            } else if !is_pure_argument(result) {
-                return Err("drops a value that does something".to_owned());
+                value = Some(name);
             }
         }
         let whole = place.statement.text_range();
@@ -631,54 +609,6 @@ impl Inlined<'_> {
             }
         }
         Ok(out)
-    }
-
-    /// The result in the place of the call.
-    fn value(
-        &self,
-        call: &ast::MethodCall,
-        place: &Place,
-        result: &ast::Expr,
-        text: String,
-    ) -> Result<String, String> {
-        let parent = call.syntax().parent().map(|it| it.kind());
-        let is_free = matches!(
-            parent,
-            Some(
-                SyntaxKind::ARG_LIST
-                    | SyntaxKind::VARIABLE_DECLARATOR
-                    | SyntaxKind::RETURN_STMT
-                    | SyntaxKind::PAREN_EXPR
-            )
-        );
-        let is_inferred = parent == Some(SyntaxKind::VARIABLE_DECLARATOR)
-            && ast::LocalVarDecl::cast(place.statement.clone())
-                .and_then(|it| it.ty())
-                .is_some_and(|ty| ty.syntax().text() == "var");
-        let counts = parent != Some(SyntaxKind::VARIABLE_DECLARATOR) || is_inferred;
-        if let Some((own, declared, written)) = &self.returns {
-            let is_chosen_by = parent == Some(SyntaxKind::ARG_LIST) || is_inferred;
-            if counts && needs_cast(own, declared, is_chosen_by) {
-                let is_generic = written.contains('<')
-                    && matches!(result, ast::Expr::NewExpr(_) | ast::Expr::MethodCall(_));
-                if written.is_empty() || is_generic {
-                    return Err("needs a type that can't be written there".to_owned());
-                }
-                let operand = match is_atomic(result) {
-                    true => text,
-                    false => format!("({text})"),
-                };
-                let cast = format!("({written}) {operand}");
-                return Ok(match is_free {
-                    true => cast,
-                    false => format!("({cast})"),
-                });
-            }
-        }
-        Ok(match is_free || is_atomic(result) {
-            true => text,
-            false => format!("({text})"),
-        })
     }
 
     /// Lines of the body as far in as the place of the call is.

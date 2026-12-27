@@ -161,6 +161,8 @@ List every change to engine code here, so upstream fixes can still be merged.
   change, generic constructors and methods, and enums whose constants implement a method. What is extracted can
   get another name (`newName` in the data of the action; `assist_with_name` in `lib.rs`, `handlers.rs`).
   `ide-diagnostics/src/typeck.rs` tells which methods a class has to implement.
+- `java/crates/ide/src/assists/inline_statements.rs`: inline multi-statement Java methods, using typed temporaries
+  for arguments and results to preserve evaluation order and conversions. Unsupported call sites get a reason.
 - `kotlin/crates/hir-ty/src/members/overrides.rs`: `Int` and the like are told by name, so overriding works
   across the modules of a multiplatform project.
 - `kotlin/crates/hir-ty/src/infer/{expressions,flow,property_paths}.rs`: `this.x = value` smart-casts `x`.

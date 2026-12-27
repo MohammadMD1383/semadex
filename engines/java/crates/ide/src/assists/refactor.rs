@@ -1712,7 +1712,7 @@ pub(super) fn local_names_around(ctx: &AssistCtx<'_>, node: &SyntaxNode) -> Vec<
 /// 内联时把 `actual` 类型的表达式放到原来按 `declared` 类型解析的位置上，要不要转换成 `declared`：
 /// 作为调用的实参（重载按静态类型选择），或者涉及基本类型（拓宽、装箱改变运算）时才需要。
 /// 类型推断不出来时，只在作为实参时保守地转换。
-pub(super) fn needs_cast(actual: &Ty, declared: &Ty, as_argument: bool) -> bool {
+fn needs_cast(actual: &Ty, declared: &Ty, as_argument: bool) -> bool {
     if actual.is_unknown() || declared.is_unknown() {
         as_argument
     } else {
@@ -1720,11 +1720,8 @@ pub(super) fn needs_cast(actual: &Ty, declared: &Ty, as_argument: bool) -> bool 
     }
 }
 
-/// 把只有一条语句的方法内联到所有调用处，并删除方法。
-///
-/// 只处理能确定安全的情形：方法不可被覆写（`private` / `static` / `final`）、不递归，
-/// 方法体是单条 `return 表达式;` 或单条表达式语句；所有调用都在同一个类里、
-/// 不带限定（或以 `this` 限定），实参没有副作用。
+/// Inline all uses of a non-overridable method and remove its declaration,
+/// or report why its uses cannot be rewritten safely.
 pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let db = ctx.db;
     let Some(token) = syntax::algo::pick_ident_token(&ctx.root, ctx.range.start()) else {
@@ -1775,10 +1772,13 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     // or it is said why they can't.
     let label = base_db::tr!("内联方法 {}", "Inline method {}", method_data.name);
     let edits = if fixed {
-        inline_expression(ctx, method, &decl, &body).map_or_else(
-            || super::inline_statements::inline_statements(ctx, method, &decl),
-            Ok,
-        )
+        if body.statements().count() > 1 {
+            super::inline_statements::inline_statements(ctx, method, &decl)
+        } else {
+            // Keep the existing safety checks for single-expression methods.
+            inline_expression(ctx, method, &decl, &body)
+                .ok_or_else(|| "its expression can't be inlined safely".to_owned())
+        }
     } else {
         Err("other classes can override it".to_owned())
     };
@@ -1804,14 +1804,8 @@ fn inline_expression(
         return None;
     };
     let (result, is_void) = match &only {
-        ast::Stmt::ReturnStmt(ret) => match ret.expr() {
-            Some(expr) => (expr, false),
-            None => return None,
-        },
-        ast::Stmt::ExprStmt(stmt) => match stmt.syntax().children().find_map(ast::Expr::cast) {
-            Some(expr) => (expr, true),
-            None => return None,
-        },
+        ast::Stmt::ReturnStmt(ret) => (ret.expr()?, false),
+        ast::Stmt::ExprStmt(stmt) => (stmt.syntax().children().find_map(ast::Expr::cast)?, true),
         _ => return None,
     };
     let body_range = result.syntax().text_range();
@@ -1864,15 +1858,11 @@ fn inline_expression(
     let mut param_uses: Vec<Vec<(TextRange, bool)>> = Vec::new();
     let mut param_types: Vec<(Ty, Option<String>)> = Vec::new();
     for param in &params {
-        let Some(name) = param.name() else {
-            return None;
-        };
+        let name = param.name()?;
         let Some(Definition::Local(local)) = ctx.sema.classify_name(ctx.file, &name) else {
             return None;
         };
-        let Some(ty_node) = param.ty() else {
-            return None;
-        };
+        let ty_node = param.ty()?;
         let refs = references_in_file(db, ctx.file, &Definition::Local(local), &name.text());
         if refs.iter().any(|r| r.kind.is_write()) {
             return None;
@@ -1901,9 +1891,7 @@ fn inline_expression(
     let return_type = if is_void {
         None
     } else {
-        let Some(ret) = decl.return_type() else {
-            return None;
-        };
+        let ret = decl.return_type()?;
         let body_ty = ctx
             .sema
             .type_of_expr(ctx.file, &result)
@@ -1961,15 +1949,12 @@ fn inline_expression(
         {
             return None;
         }
-        let Some(call) = ctx
+        let call = ctx
             .root
             .covering_element(reference.range)
             .ancestors()
             .take(3)
-            .find_map(ast::MethodCall::cast)
-        else {
-            return None;
-        };
+            .find_map(ast::MethodCall::cast)?;
         if !matches!(call.receiver(), None | Some(ast::Expr::ThisExpr(_))) {
             return None;
         }
