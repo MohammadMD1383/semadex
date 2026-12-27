@@ -26,6 +26,8 @@ const PROCESSES: u64 = 4096;
 const ATTACH: Duration = Duration::from_secs(60);
 /// Stands before what a breakpoint logs, with the number of the breakpoint.
 const LOG: &str = "\u{1}semadex:";
+/// Before why the condition of a breakpoint fails.
+const FAILED: &str = "\u{2}semadex:";
 
 enum Event {
     Core(Value),
@@ -663,6 +665,15 @@ impl Adapter {
             }
             "output" => {
                 let said = body["output"].as_str().unwrap_or("");
+                if let Some((id, why)) = said.strip_prefix(FAILED).and_then(|l| l.split_once('\u{1}')) {
+                    let id: u64 = id.parse().unwrap_or(0);
+                    if let Some(b) = self.breakpoints.values().flatten().find(|b| b.id == id) {
+                        let message = format!("the condition could not be evaluated at least once, which counts as not fulfilled: {why}");
+                        let b = json!({"id": id, "verified": true, "line": b.line, "message": message});
+                        self.event("breakpoint", json!({"reason": "changed", "breakpoint": b}));
+                    }
+                    return;
+                }
                 let Some((id, text)) = said.trim_start().strip_prefix(LOG).and_then(|l| l.split_once('\u{1}')) else {
                     // What code of `evaluate` printed. debugpy's own words are of no use to the reader.
                     if matches!(body["category"].as_str(), Some("stdout" | "stderr")) {
@@ -742,13 +753,16 @@ fn place(p: &mut Process, file: &Path, list: &[Breakpoint]) {
         .iter()
         .map(|b| {
             let mut v = json!({"line": b.line});
-            if !b.condition.is_null() {
-                v["condition"] = b.condition.clone();
+            // In hexadecimal, because debugpy looks for brackets in what is logged.
+            let ours = |function: &str, message: Value| {
+                let hex: String = message.to_string().bytes().map(|b| format!("{b:02x}")).collect();
+                format!("__import__('sys').modules['semadex_debug'].{function}('{hex}', globals(), locals())")
+            };
+            if let Some(c) = b.condition.as_str().filter(|c| !c.trim().is_empty()) {
+                v["condition"] = json!(ours("holds", json!([b.id, c.trim()])));
             }
             if let Some(l) = &b.log {
-                // In hexadecimal, because debugpy looks for brackets in it.
-                let hex: String = json!([b.id, parts(l)]).to_string().bytes().map(|b| format!("{b:02x}")).collect();
-                v["logMessage"] = json!(format!("{{__import__('sys').modules['semadex_debug'].said('{hex}', globals(), locals())}}"));
+                v["logMessage"] = json!(format!("{{{}}}", ours("said", json!([b.id, parts(l)]))));
             }
             v
         })

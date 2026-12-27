@@ -740,7 +740,8 @@ Any project, with or without a `pyproject.toml`. Python itself is needed for tas
 by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruff).
 
 - `check` calls something an error only if Python fails on that line whatever the values: a name, module or member
-  that isn't there, a call with too few or too many arguments, code that doesn't parse. A value that contradicts an annotation
+  that isn't there, a call with too few or too many arguments, code that doesn't parse, or something done with a value that can't
+  do it, such as `fetch()["a"]` where the `await` is missing, `1 + "a"` or `raise Cart()`. A value that contradicts an annotation
   is a warning, because Python runs such code. In a project that uses no type checker, what follows only from types that
   nobody wrote down is an info, which `--severity info` shows. A rule that `[tool.ty.rules]` sets to `"error"` is an error.
 - `check` includes Ruff, with the project's own rules. Without any, only those that find mistakes are on. `fixes`
@@ -753,6 +754,13 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   Questions give back what they took once it is too much, and renaming a method that 2,228 places use takes 13 seconds on two cores.
 - `refs` of a method that Python calls by itself finds `with cart:` for `__enter__`, `len(cart)` for `__len__`, `Cart()` for `__init__`,
   and the operators, and counts the places where the type is unknown.
+- Fields are followed where no dot leads to them: `replace(self, size=1)`, `case Cart(size=1)`, and the keys of a `TypedDict`
+  in `cart["size"]`, `cart.get("size")` and `{"size": 1}`. `refs`, `def` and `rename` know them all, and start from any.
+- `refs` and `callers` of a method also list where it is called through a class above, and say so. `refs` of an attribute lists who sets it.
+- Code for another system or Python version, and code after something that never returns, is read as well: `refs`, `callers`, `rename`,
+  `def` and `complete` work there.
+- What a function returns is known without annotations, also with `@cached_property`, `@cache` and `@contextmanager`.
+- Values that Python can't read are errors: `re.compile("(")`, `int("1.5")`, `{[1]: 2}`.
 - Mistakes in `pyproject.toml`, `ruff.toml` and `ty.toml` are found by `check` too: what can't be read, and rules, options and versions
   that don't exist.
 - The environment of the project is found by itself: `.venv` and `venv`, and those that uv, Poetry, PDM, Pipenv, Hatch, Conda
@@ -786,7 +794,8 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   known for sure, in the form that the project's oldest Python reads, and lists what it left open. `--apply` writes it.
 - `run package-api NAME` shows what an installed package or a module offers, with signatures and the first line of each
   description; `run package-api click Command` or `json dumps` shows one thing with all of its text.
-- `run install` makes `.venv` if there is no environment and installs what the project needs, with the tool it uses. `run add`,
+- `run install` makes `.venv` if there is no environment and installs what the project needs, with the groups and extras that its tests
+  and development need, with the tool it uses. `run add`,
   `remove`, `packages`, `outdated`, `why NAME`, `audit` and `build` go to the same tool.
 - `run unused` lists functions, classes, methods and variables that nothing uses, or only tests, files that nothing imports, and
   packages that are asked for and not imported, or the other way round. Public names of a project that others can install count as used
@@ -796,7 +805,7 @@ by one native program, built from [ty and Ruff](https://github.com/astral-sh/ruf
   surely get there from those that may. `run test --affected` runs them. In 214 tries on Flask and httpx no test that
   ran the function was missing.
 - `run coverage` runs the tests and lists the lines that none of them ran. With a path or `--since main` it runs only the tests that
-  can get there. `run profile FILE.py`, `-m MODULE`, `test` or a command of the environment shows which functions and lines take
+  can get there. Each project of the repository runs its own tests with its own environment. `run profile FILE.py`, `-m MODULE`, `test` or a command of the environment shows which functions and lines take
   the time, over all threads and processes. Both need nothing installed.
 - `run find '$a == None'` lists code by its shape, however it is laid out. `$a` is one expression, statement or name, `$$$a` any
   number of arguments or statements, and the same name twice means the same code twice; `$_` may differ. Named arguments fit in any

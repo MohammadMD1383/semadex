@@ -12,7 +12,8 @@ _state = {"saved": 0}
 def _is_own(name):
     known = _own.get(name)
     if known is None:
-        path = os.path.abspath(name) if name and not name.startswith("<") else ""
+        # Not `abspath`: tests of asynchronous code can forbid it.
+        path = os.path.normpath(os.path.join(_state["at"], name)) if name and not name.startswith("<") else ""
         root = _state["root"]
         known = path if path.startswith(root) and "site-packages" not in path and os.sep + "." not in path[len(root) - 1 :] else ""
         _own[name] = known
@@ -44,6 +45,7 @@ def at_the_end(what):
 
 
 def start(out, root):
+    _state["at"] = os.getcwd()
     _state["out"], _state["root"] = out, os.path.join(os.path.abspath(root), "")
     at_the_end(save)
     monitoring = getattr(sys, "monitoring", None)
