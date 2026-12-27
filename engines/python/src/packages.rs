@@ -19,6 +19,16 @@ pub fn find(root: &Path) {
         all.extend(settings(root, root));
     }
     all.sort_by(|a, b| a.folder.cmp(&b.folder));
+    // One without an environment of its own shares those of the others, before what the system has.
+    if env::chosen(root).is_none() {
+        let mut shared: Vec<SystemPathBuf> = Vec::new();
+        for path in all.iter().flat_map(|p| &p.installed) {
+            if !shared.contains(path) {
+                shared.push(path.clone());
+            }
+        }
+        all.iter_mut().filter(|p| p.installed.is_empty()).for_each(|p| p.installed.clone_from(&shared));
+    }
     set_packages(&OsSystem::new(&system_root), all);
 }
 

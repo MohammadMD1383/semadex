@@ -150,6 +150,10 @@ fn quick_fixes(db: &ProjectDatabase, file: File, uri: &str, d: &Value, out: &mut
             return;
         }
         let mut found = salsa::attach(db, || ty_ide::code_actions(db, db.program_file(file), range, code));
+        // Words that aren't Python yet are no names to import.
+        if meant::is_in_broken_line(&imports::Source::new(db, file), range) {
+            found.clear();
+        }
         // Not what a type checker brings along for itself.
         found.retain(|a| !a.title.starts_with("import mypy.typeshed."));
         let away = |a: &ty_ide::QuickFix| a.title.strip_prefix("import ").map_or(0, |name| salsa::attach(db, || meant::distance_of(db, file, name)));

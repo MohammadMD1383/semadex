@@ -71,7 +71,16 @@ pub fn level(db: &ProjectDatabase, policy: &Policy, file: File, d: &Diagnostic) 
             })
         }),
         "duplicate-base" | "cyclic-class-definition"
-        | "zero-stepsize-in-slice" | "duplicate-kw-only" | "invalid-named-tuple" | "conflicting-metaclass" => true,
+        | "zero-stepsize-in-slice" | "duplicate-kw-only" | "invalid-named-tuple" => true,
+        "conflicting-metaclass" => {
+            let message = d.concise_message().to_str().into_owned();
+            let named: Vec<&str> = message.split('`').skip(1).step_by(2).map(|n| n.rsplit('.').next().unwrap_or(n)).collect();
+            // The same one, out of two environments of a repository. There is only one when it runs.
+            if matches!(named.as_slice(), [_, a, _, b, ..] if a == b) {
+                return None;
+            }
+            true
+        }
         // About comments for ty and mypy, which only matter to those who run them.
         n if n.contains("ignore-comment") => return None,
         // True for how a parameter is passed, and never wrong when it runs with the calls that are there.

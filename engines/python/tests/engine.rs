@@ -549,6 +549,9 @@ fn a_rename_follows_overrides_strings_and_docstrings() {
     let a = "class A:\n    def go(self, |size=1):\n        \"\"\":param size: the size\"\"\"\n\nclass B(A):\n    def go(self, size=2): return super().go(size=size)\n\nB().go(size=1)\n";
     let now = renamed("n2", &[("a.py", a)], "width").unwrap();
     assert_eq!(now["a.py"], a.replace('|', "").replace("size", "width").replace("the width", "the size"));
+    let a = "from typing import overload\n\n@overload\ndef go(*, |size: int) -> int: ...\n@overload\ndef go(*, size: str) -> str: ...\ndef go(*, size): return size\n\ngo(size=1), go(size='')\n";
+    let now = renamed("n13", &[("a.py", a)], "width").unwrap();
+    assert_eq!(now["a.py"], a.replace('|', "").replace("size", "width"));
     let a = "from functools import partial\n\ndef f(|size): ...\n\ndef g(size): ...\n\npartial(f, size=1), partial(g, size=1)\n";
     let now = renamed("n12", &[("a.py", a)], "width").unwrap();
     assert_eq!(now["a.py"], "from functools import partial\n\ndef f(width): ...\n\ndef g(size): ...\n\npartial(f, width=1), partial(g, size=1)\n");
@@ -686,6 +689,59 @@ fn a_rename_of_a_parameter_sees_through_decorators() {
     assert_eq!(now["a.py"], code.replace("|price: int): return price", "cost: int): return cost").replace("add(price", "add(cost"));
     let mut e = Engine::new("wrapped3", &[("pyproject.toml", PROJECT), ("a.py", "")]);
     assert_eq!(e.at("textDocument/references", "a.py", &code).as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn a_rename_reaches_the_examples_in_text() {
+    let code = "\
+from dataclasses import dataclass
+
+@dataclass
+class Item:
+    size: int = 1
+
+class Cart:
+    \"\"\"Holds things.
+
+    ```python
+    cart = Cart()
+    cart.add(
+        1, count=2)
+    Cart(1).add(3)
+    other.add(5)
+    ```
+    \"\"\"
+    def __init__(self, n=0): ...
+    def add(self, x, count=1):
+        \"\"\"Adds it.
+
+        >>> Cart(n=1).add(1, count=1)
+        >>> Item(size=2)
+        \"\"\"
+        return self  # Cart(n=2)
+
+class Big(Cart): ...
+
+def pack(items, fast=False):
+    \"\"\"Like `pack(items, fast=True)`, or shop.pack([], fast=True), not json.pack(fast=1).\"\"\"
+";
+    let guide = "```python\nfrom shop import Big, Item, pack\nbig = Big(n=1)\nbig.add(1, count=2)\npack([Item(size=1)], fast=True)\n```\n";
+    let files = |at: &str| [("pyproject.toml", PROJECT.to_string()), ("shop.py", code.replacen(at, &format!("|{at}"), 1)), ("README.md", guide.to_string())];
+    let now = |name: &str, at: &str| {
+        let files = files(at);
+        renamed(name, &files.iter().map(|(p, t)| (*p, t.as_str())).collect::<Vec<_>>(), "to").unwrap()
+    };
+    let new = now("x1", "count=1):");
+    assert_eq!(new["shop.py"], code.replace("count", "to"));
+    assert_eq!(new["README.md"], guide.replace("count", "to"));
+    let new = now("x2", "size: int");
+    assert_eq!((&new["shop.py"], &new["README.md"]), (&code.replace("size", "to"), &guide.replace("size", "to")));
+    let new = now("x3", "n=0");
+    assert_eq!((&new["shop.py"], &new["README.md"]), (&code.replace("n=", "to="), &guide.replace("n=", "to=")));
+    let new = now("x4", "fast=False");
+    assert_eq!((&new["shop.py"], &new["README.md"]), (&code.replace("fast", "to").replace("json.pack(to", "json.pack(fast"), &guide.replace("fast", "to")));
+    let new = now("x5", "add(self");
+    assert_eq!(new["shop.py"], code.replace("add(", "to(").replace("other.to(", "other.add("));
 }
 
 #[test]
@@ -1010,6 +1066,11 @@ fn signed(name: &str, code: &str, to: &str) -> Result<String, String> {
 fn a_signature_changes_with_its_calls() {
     let now = signed("s1", "def |f(a, b=2, *, c=3): return a, b, c\n\nf(1)\nf(1, 5)\nf(f(1, 2), b=f(3))\nf(b=1, a=2, c=4)\nf(\n    1,\n    2,\n    c=(yield),\n)\n", "b, a, new: int = 7, *, c=3");
     assert_eq!(now.unwrap(), "def f(b, a, new: int = 7, *, c=3): return a, b, c\n\nf(2, 1)\nf(5, 1)\nf(f(2, 3), f(2, 1))\nf(b=1, a=2, c=4)\nf(\n    2,\n    1,\n    c=(yield),\n)\n".replace("f(f(2, 3), f(2, 1))", "f(a=f(2, 1), b=f(2, 3))"));
+    // Python works arguments out from left to right.
+    let now = signed("s8", "def |f(a, b, c=0): return a\n\ndef x(): return 1\n\nf(x(), x())\nf(x(), 2)\nf(x, x())\nf(x.a, x(), 3)\nf(1, x(), x())\n", "b, a, c=0");
+    assert!(now.unwrap().ends_with("\n\nf(a=x(), b=x())\nf(2, x())\nf(x(), x)\nf(a=x.a, b=x(), c=3)\nf(x(), 1, x())\n"));
+    let now = signed("s9", "def |f(a, b, *c): return a\n\ndef x(): return 1\n\nf(x(), x(), 1)\n", "b, a, *c");
+    assert!(now.unwrap_err().contains("another order"));
     let now = signed("s2", "def |f(a, b): return b\n\nf(1, 2)\nf(*[1], b=2)\n", "n=0, b");
     assert!(now.unwrap_err().contains("a.py:4: `*[1]` gives several"));
     let now = signed("s3", "def |f(a, b, *more, k, **kw): return b, more, kw\n\nf(1, 2, 3, k=1, z=2)\nf(1, 2, *[4], k=1, **{})\n", "n=0, b, *more, k, **kw -> int");
@@ -1245,6 +1306,87 @@ fn projects_of_a_repository_know_each_other() {
     assert_eq!(now["libs/app/src/app/docs.py"], docs.replace("tools.make", "tools.build").replace("[`make`]", "[`build`]").replace("buildr", "maker"));
 }
 
+/// Each project has its own environment, with the same library in them, or one that is older.
+#[test]
+fn environments_of_a_repository_share_a_library() {
+    let lib = "class Meta(type): ...\nclass Model(metaclass=Meta): ...\n";
+    let app = "from core.tools import Tool\nfrom lib import Model\n\nclass Mine(Tool, Model): ...\n";
+    let main = |name: &str| (format!("libs/{name}/pyproject.toml"), format!("[project]\nname = \"{name}\"\nversion = \"1\"\n"));
+    let environment = |name: &str, version: &str| [
+        (format!("libs/{name}/.venv/pyvenv.cfg"), "home = /usr/bin\n".to_string()),
+        (format!("libs/{name}/.venv/lib/python3.12/site-packages/lib/__init__.py"), lib.to_string()),
+        (format!("libs/{name}/.venv/lib/python3.12/site-packages/lib-{version}.dist-info/METADATA"), format!("Name: lib\nVersion: {version}\n")),
+    ];
+    let mut files = vec![main("core"), ("libs/core/core/__init__.py".into(), String::new()), ("libs/core/core/tools.py".into(), "from lib import Model\n\nclass Tool(Model): ...\n".into())];
+    files.extend(environment("core", "1.0"));
+    for name in ["same", "older", "without"] {
+        files.push(main(name));
+        files.push((format!("libs/{name}/{name}/__init__.py"), app.to_string()));
+    }
+    files.extend(environment("same", "1.0"));
+    files.extend(environment("older", "0.9"));
+    let mut e = Engine::new("environments", &files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect::<Vec<_>>());
+    for (name, from) in [("same", "core"), ("older", "older"), ("without", "core")] {
+        let path = format!("libs/{name}/{name}/__init__.py");
+        assert_eq!(e.found(&[&path], 1), Vec::<String>::new(), "{path}");
+        let defined = e.at("textDocument/definition", &path, &app.replace("class Mine(Tool, Model)", "class Mine(Tool, |Model)"));
+        assert!(defined.to_string().contains(&format!("libs/{from}/.venv/")), "{name}: {defined}");
+    }
+}
+
+#[test]
+fn what_a_stub_leaves_out_is_found_in_its_module() {
+    let files = [("a.py", "def _go(x): return x\n\ndef pub(x): return _go(x)\n"), ("a.pyi", "def pub(x: int) -> int: ...\n"), ("b.py", "import a\nfrom a import _go\n\n_go(1)\na._go(2)\n")];
+    let now = renamed("left_out", &[files[1], files[2], ("a.py", &files[0].1.replace("def _go", "def |_go"))], "_run").unwrap();
+    assert_eq!(now["b.py"], files[2].1.replace("_go", "_run"));
+    assert_eq!(now["a.py"], files[0].1.replace("_go", "_run"));
+}
+
+#[test]
+fn a_rename_reaches_stubs_and_metaclasses() {
+    let stub = ("m.pyi", "from typing import overload\n\n@overload\ndef f(size: int) -> int: ...\n@overload\ndef f(size: str) -> str: ...\n\nclass A:\n    def go(self, size: int) -> int: ...\n");
+    let of = ("m.py", "def f(size): return size\n\nclass A:\n    def go(self, size): return size\n");
+    let user = ("b.py", "from m import A, f\n\nf(size=1)\nA().go(size=2)\n");
+    let now = renamed("s_stub", &[stub, user, (of.0, &of.1.replace("f(size", "f(|size"))], "width").unwrap();
+    assert_eq!(now["m.pyi"], stub.1.replacen("size", "width", 2));
+    assert_eq!(now["b.py"], user.1.replacen("size", "width", 1));
+    let now = refactored("s_sig", &[("pyproject.toml", PROJECT), stub, user, (of.0, &of.1.replace("def go", "def |go"))], "signature", "size, x=1").unwrap();
+    assert_eq!(now["m.pyi"], stub.1.replace("self, size: int", "self, size: int, x=1"));
+    let mut e = Engine::new("s_refs", &[("pyproject.toml", PROJECT), stub, user, ("m.py", of.1)]);
+    for at in ["def |f(", "def |go("] {
+        let marked = of.1.replacen(&at.replace('|', ""), at, 1);
+        let items = e.at("textDocument/prepareCallHierarchy", "m.py", &marked);
+        assert_eq!(e.ask("callHierarchy/incomingCalls", json!({"item": items[0]})).as_array().unwrap().len(), 1, "{at}");
+        let (offset, line) = (marked.find('|').unwrap(), marked[..marked.find('|').unwrap()].matches('\n').count());
+        let character = offset - marked[..offset].rfind('\n').map_or(0, |i| i + 1);
+        let refs = e.ask("textDocument/references", json!({"textDocument": {"uri": e.uri("m.py")}, "position": {"line": line, "character": character}, "context": {"includeDeclaration": false}}));
+        assert!(refs.as_array().unwrap().iter().any(|r| r["uri"].as_str().unwrap().ends_with("b.py")), "{at} {refs}");
+    }
+    // An override that has the new parameter already.
+    let a = "class A:\n    def |go(self): ...\n\nclass B(A):\n    def go(self, x=1): ...\n";
+    let why = refactored("s_twice", &[("pyproject.toml", PROJECT), ("a.py", a)], "signature", "x=1").unwrap_err();
+    assert!(why.contains("a.py:5: `x` is a parameter there already"), "{why}");
+    let a = "class Meta(type):\n    def __init__(cls, *a):\n        cls.hooks = 1\n\nclass A(metaclass=Meta):\n    |hooks: int\n    def go(self): return self.hooks\n";
+    let now = renamed("s_meta", &[("a.py", a)], "ways").unwrap();
+    assert_eq!(now["a.py"], a.replace('|', "").replace("hooks", "ways"));
+}
+
+#[test]
+fn a_class_whose_decorator_is_unknown_is_still_a_class() {
+    let a = "import nothere\n\n@nothere.mark()\nclass |Base:\n    def go(self): ...\n\nclass Child(Base): ...\n";
+    let b = "import a\nfrom a import Base as B\n\nclass X(a.Base): ...\n\nclass Y(B):\n    def go(self): ...\n";
+    let mut e = Engine::new("decorated", &[("pyproject.toml", PROJECT), ("a.py", ""), ("b.py", b)]);
+    let items = e.at("textDocument/prepareTypeHierarchy", "a.py", a);
+    let found = e.ask("typeHierarchy/subtypes", json!({"item": items[0]}));
+    let mut names: Vec<&str> = found.as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["Child", "X", "Y"]);
+    let items = e.at("textDocument/prepareTypeHierarchy", "b.py", &b.replace("class Y", "class |Y"));
+    assert_eq!(e.ask("typeHierarchy/supertypes", json!({"item": items[0]}))[0]["name"], "Base");
+    let now = e.at("textDocument/rename", "b.py", &b.replace("def go", "def |go"));
+    assert_eq!(changed(&e, &now).len(), 2);
+}
+
 /// The tutorial of Flask, which is a project of its own below the one of Flask.
 #[test]
 fn a_module_of_an_example_moves_for_its_own_tests_and_the_documentation() {
@@ -1364,6 +1506,22 @@ fn says_which_name_was_meant() {
     assert_eq!(all, [Some("`OrderedDict`?"), Some("`path`?"), Some("`total`?"), Some("`price`?"), Some("`count`?"), Some("`append`?"), None, None], "{found:?}");
     let fix = actions(&mut e, "a.py", "quickfix").into_iter().find(|a| a["title"] == "Change to `price`").unwrap();
     assert_eq!(applied(&e, "a.py", &fix["edit"]), code.replace("prcie", "price"));
+}
+
+#[test]
+fn what_hasattr_denies_is_still_run() {
+    let code = "class A:\n    def |go(self): ...\n\n    @property\n    def pin(self):\n        if not hasattr(self, \"_pin\"):\n            self._pin = self.go()\n        return self._pin\n";
+    let now = renamed("denied", &[("a.py", code)], "run").unwrap();
+    assert_eq!(now["a.py"], code.replace('|', "").replace("go(", "run("));
+}
+
+#[test]
+fn a_name_without_a_value_yet_was_not_meant() {
+    let code = "def f():\n    with Client() as client: ...\n    for field in list(fielsd): ...\n    while f:\n        print(totl)\n        total = 1\n\n\ndef g(client):\n    with Client() as client: ...\n\n\nclass Stream(Streams): ...\n";
+    let mut e = Engine::new("not_meant", &[("pyproject.toml", PROJECT), ("a.py", code)]);
+    let found = e.found(&["a.py"], 1);
+    let meant: Vec<_> = found.iter().map(|f| f.split_once("Did you mean ").map(|(_, m)| m)).collect();
+    assert_eq!(meant, [Some("`client`?"), None, None, None, Some("`total`?")], "{found:#?}");
 }
 
 #[test]
@@ -2143,7 +2301,7 @@ An example::
 Then https://x.org/shop.total and shop.total(3).
 ";
     assert_eq!(now["docs/index.rst"], expected, "{}", now["docs/index.rst"]);
-    assert_eq!(now["README.md"], md.replace(":members: pay", ":members: zz"), "{}", now["README.md"]);
+    assert_eq!(now["README.md"], md.replace(":members: pay", ":members: zz").replace("Cart().pay()", "Cart().zz()"), "{}", now["README.md"]);
     let now = all("total");
     let expected = rst.replace(":func:`total`", ":func:`zz`").replace("shop.cart.total", "shop.cart.zz").replace("autofunction:: total", "autofunction:: zz").replace("Cart, total", "Cart, zz")
         .replace("(total(\"total\"), total=total)", "(zz(\"total\"), total=zz)").replace("shop.total(3)", "shop.zz(3)").replace("return total(3)", "return zz(3)");

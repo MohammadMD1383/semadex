@@ -37,7 +37,8 @@ pub fn by(db: &ProjectDatabase, file: File, d: &Diagnostic) -> Option<(TextRange
                 }
             }
             let names = if is_module { vec![] } else { s.model.scoped_completions((*n).into()) };
-            Some((n.range(), names.into_iter().map(|c| c.name.to_string()).collect::<Vec<_>>()))
+            let later = given_later(&s, &all, n.range());
+            Some((n.range(), names.into_iter().map(|c| c.name.to_string()).filter(|n| !later.contains(n)).collect::<Vec<_>>()))
         }
         AnyNodeRef::ExprAttribute(a) if code.as_str() == "missing-attribute" => Some((a.attr.range(), s.model.attribute_completions(a).into_iter().map(|c| c.name.to_string()).collect())),
         AnyNodeRef::Alias(a) if code.as_str() == "missing-module-member" => {
@@ -62,6 +63,33 @@ pub fn by(db: &ProjectDatabase, file: File, d: &Diagnostic) -> Option<(TextRange
     let written = s.str(at);
     let best = nearest(written, near.iter().map(String::as_str))?;
     Some((at, best.to_string()))
+}
+
+/// Names of the function or module that have no value yet at a place: `with Client() as client`.
+fn given_later(s: &Source, around: &[AnyNodeRef], at: TextRange) -> Vec<String> {
+    let mut parameters = Vec::new();
+    let mut body = s.body();
+    for n in around {
+        if let AnyNodeRef::StmtFunctionDef(f) = n
+            && f.body.iter().any(|b| b.range().contains_range(at))
+        {
+            body = &f.body;
+            parameters.extend(f.parameters.iter().map(|p| p.name().to_string()));
+            break;
+        }
+    }
+    let in_loop = |name: TextRange| {
+        around.iter().any(|n| match n {
+            AnyNodeRef::StmtWhile(w) => w.range().contains_range(name),
+            AnyNodeRef::StmtFor(f) => f.range().contains_range(name) && !f.iter.range().contains_range(at),
+            _ => false,
+        })
+    };
+    // `x = f(y)`, `for x in y`, `class X(Y)`: the value comes after what is asked for.
+    let statement = around.iter().find(|n| n.is_statement()).map_or(at, |n| n.range());
+    let all = crate::scopes::bound(body);
+    let has_value = |name: &str| parameters.iter().any(|p| p == name) || all.iter().any(|(n, r)| *n == name && (r.end() <= at.start() && !statement.contains_range(*r) || in_loop(*r)));
+    all.iter().filter(|(n, _)| !has_value(n)).map(|(n, _)| n.to_string()).collect()
 }
 
 const KEYWORDS: &[&str] = &[

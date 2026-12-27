@@ -20,6 +20,7 @@ mod debug;
 mod dependencies;
 mod env;
 mod docs;
+mod examples;
 mod extract;
 mod flow;
 mod git;

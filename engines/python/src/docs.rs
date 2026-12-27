@@ -164,9 +164,22 @@ struct Reader<'a> {
     unsure: Vec<usize>,
 }
 
+/// How a text is written.
+#[derive(Clone, PartialEq)]
+pub enum Format {
+    Markdown,
+    Restructured,
+    /// Either, of which only the examples are read. With what the names of its module mean.
+    Docstring(FxHashMap<String, String>),
+}
+
 /// Where the text names the thing.
-pub fn mentions(t: &Thing, text: &str, is_markdown: bool, is_history: bool) -> Mentions {
-    let mut r = Reader { t, module: String::new(), class: None, code: Code::default(), certain: vec![], unsure: vec![] };
+pub fn mentions(t: &Thing, text: &str, format: Format, is_history: bool) -> Mentions {
+    let has_fences = format != Format::Restructured;
+    let has_blocks = format != Format::Markdown;
+    let is_only_code = matches!(format, Format::Docstring(_));
+    let code = if let Format::Docstring(imported) = format { Code { imported, ..Code::default() } } else { Code::default() };
+    let mut r = Reader { t, module: String::new(), class: None, code, certain: vec![], unsure: vec![] };
     let mut fence: Option<(String, bool)> = None;
     // A literal block of reStructuredText: the indentation of what announced it.
     let mut block: Option<usize> = None;
@@ -177,7 +190,7 @@ pub fn mentions(t: &Thing, text: &str, is_markdown: bool, is_history: bool) -> M
         let line = line.trim_end_matches(['\n', '\r']);
         let trimmed = line.trim_start();
         let indent = line.len() - trimmed.len();
-        if is_markdown && let Some(mark) = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m)) {
+        if has_fences && let Some(mark) = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m)) {
             fence = match &fence {
                 Some((open, _)) if open == mark => None,
                 Some(_) => fence,
@@ -204,7 +217,7 @@ pub fn mentions(t: &Thing, text: &str, is_markdown: bool, is_history: bool) -> M
         if r.class.as_ref().is_some_and(|(i, _)| indent <= *i) {
             r.class = None;
         }
-        if !is_markdown {
+        if has_blocks {
             let is_python = |rest: &str| rest.is_empty() || rest.starts_with("py") || rest.starts_with("default");
             let code = trimmed.strip_prefix(".. ").and_then(|d| d.split_once("::")).filter(|(d, _)| matches!(*d, "code-block" | "sourcecode" | "code"));
             match code {
@@ -213,7 +226,7 @@ pub fn mentions(t: &Thing, text: &str, is_markdown: bool, is_history: bool) -> M
                 _ => {}
             }
         }
-        if !r.directive(line, indent, start) {
+        if !is_only_code && !r.directive(line, indent, start) {
             r.prose(line, start, n, is_history);
         }
     }
@@ -425,6 +438,8 @@ impl Reader<'_> {
             let next = line[p.end..].trim_start();
             let is_set = rest.is_empty() && next.starts_with('=') && !next.starts_with("==");
             let is_class = self.t.is_member && self.is_class(first);
+            // `Cart().total()`
+            let is_made = self.t.is_member && first == old && self.is_made(&line[..p.start]);
             let mut push = |x: Range<usize>| self.certain.push(start + p.start + x.start..start + p.start + x.end);
             if self.t.is_member {
                 let member = first.len() + 1..first.len() + 1 + old.len();
@@ -433,7 +448,7 @@ impl Reader<'_> {
                     push(member);
                 } else if let Some(x) = self.t.within(path, &[""]) {
                     push(x);
-                } else if rest.is_empty() && self.code.heir.is_some_and(|i| i < p.start) && line[..p.start].trim_end().ends_with("def") {
+                } else if is_made || rest.is_empty() && self.code.heir.is_some_and(|i| i < p.start) && line[..p.start].trim_end().ends_with("def") {
                     push(0..old.len());
                 } else if !rest.is_empty() && rest.split('.').any(|x| x == old) || line[..p.start].ends_with('.') {
                     self.unsure.push(n);
@@ -466,6 +481,21 @@ impl Reader<'_> {
                 }
             }
         }
+    }
+
+    /// Whether what stands before is `Cart(…).`, of a class that has the member.
+    fn is_made(&self, before: &str) -> bool {
+        let Some(call) = before.strip_suffix('.').filter(|b| b.ends_with(')')) else { return false };
+        let mut depth = 0;
+        let open = call.char_indices().rev().find(|(_, c)| {
+            depth += match c {
+                ')' => 1,
+                '(' => -1,
+                _ => 0,
+            };
+            depth == 0
+        });
+        open.is_some_and(|(i, _)| paths(&call[..i]).last().is_some_and(|p| p.end == i && self.is_class(&call[p.clone()])))
     }
 
     /// Whether a name in code is a class that has the member.
