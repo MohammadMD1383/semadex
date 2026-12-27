@@ -355,6 +355,23 @@ def javaSourceSetExport = { project, sourceSet ->
         def targets = dependency.fixtures ? ["testFixtures"] : ["main", "commonMain", "jvmMain"]
         targets.each { addDependency(moduleDependencies, dependency.path, it) }
     }
+    // semadex: source sets of the module itself that it is compiled with: `associateWith(main)`,
+    // `compileClasspath += sourceSets.main.output`.
+    def seen = new LinkedHashSet<String>()
+    try {
+        def compilation = project.extensions.findByName("kotlin")?.target?.compilations?.findByName(sourceSet.name)
+        def all = compilation?.metaClass?.hasProperty(compilation, "allAssociatedCompilations") ? compilation.allAssociatedCompilations : compilation?.associatedCompilations
+        all?.each { seen << it.name }
+    } catch (ignored) {
+    }
+    try {
+        def classpath = sourceSet.compileClasspath.files
+        project.extensions.getByName("sourceSets").each { other ->
+            if (other.output.classesDirs.files.any { classpath.contains(it) }) seen << other.name
+        }
+    } catch (ignored) {
+    }
+    seen.findAll { it != sourceSet.name }.each { addDependency(moduleDependencies, modulePath(project), it) }
     def kotlinSourceSet = null
     try {
         kotlinSourceSet = project.extensions.findByName("kotlin")?.sourceSets?.findByName(sourceSet.name)

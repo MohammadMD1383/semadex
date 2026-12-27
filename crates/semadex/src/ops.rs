@@ -1525,6 +1525,19 @@ impl Call<'_> {
         if a.get("edit").is_none() {
             return Err(Error::usage(format!("{} needs an editor and can't be applied here", a["title"])));
         }
+        if let (elsewhere @ Value::Object(_), Some((reader, writer))) = (&a["data"]["elsewhere"], self.ws.pair(&s)?) {
+            let mut edit = Merged::default();
+            edit.add(&a["edit"], |u| !self.ws.is_stub_uri(u))?;
+            let data = json!({"textDocument": {"uri": text::uri(&path)}, "position": declaration, "fromJava": elsewhere});
+            let rest = writer.query("codeAction/resolve", json!({"title": a["title"], "data": data}))?;
+            if let Some(why) = rest["disabled"]["reason"].as_str() {
+                return Err(Error::usage(format!("Kotlin code that uses it can't be changed along: {why}")));
+            }
+            if rest.get("edit").is_some() {
+                edit.add(&rest["edit"], |_| true)?;
+            }
+            return self.finish_checked(Plan::from_workspace_edit(&edit.into_workspace_edit())?, &[reader, writer], &path, &[]);
+        }
         if !declaration.is_null() {
             self.refuse_foreign_uses(&s, &path, &declaration)?;
         }
@@ -1643,7 +1656,10 @@ impl Call<'_> {
         let Some((_, writer)) = self.ws.pair(s)? else {
             return Ok(());
         };
-        let p = json!({"textDocument": {"uri": text::uri(path)}, "position": declaration, "context": {"includeDeclaration": false}});
+        // The writer doesn't read the other language's code, only what is declared there.
+        let p = json!({"textDocument": {"uri": text::uri(path)}, "position": declaration});
+        let (path, start) = self.declaration(s, &p)?.unwrap_or((path.to_owned(), declaration.clone()));
+        let p = json!({"textDocument": {"uri": text::uri(&path)}, "position": start, "context": {"includeDeclaration": false}});
         let uses = writer.query("textDocument/references", p)?;
         let foreign = |u: &Value| s.spec.language_of(&text::path_of(u["uri"].as_str()?)?).is_none().then(|| u.clone());
         let Some(first) = uses.as_array().into_iter().flatten().find_map(foreign) else {
@@ -2034,7 +2050,8 @@ impl Call<'_> {
                 let Some((path, line, character)) = stubs::source_of(&stub, line_of(&e["range"]["start"]) as usize - 1) else { continue };
                 let at = json!({"textDocument": {"uri": text::uri(&path)}, "position": text::position(line, character)});
                 // A stub's line may mention the symbol without being about it.
-                let same = text::word_at(&session::read(&path)?, line, character).is_some_and(|w| w == from);
+                // A property is known by its getter.
+                let same = text::word_at(&session::read(&path)?, line, character).is_some_and(|w| w == from || stubs::property_of(from).as_deref() == Some(w));
                 if same && !asks.contains(&at) {
                     asks.push(at);
                 }

@@ -5148,3 +5148,61 @@ fun main() {
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn an_evaluated_assignment_changes_the_program() {
+    let jdk = require_jdk!();
+    let (mut client, dir, thread, frame) = stopped_for_fragments(&jdk, "assignments");
+    let ask = |client: &mut Client, expression: &str| {
+        let arguments = json!({"expression": expression, "frameId": frame, "context": "repl"});
+        let answer = client.response("evaluate", arguments);
+        let value = answer["body"]["result"].as_str();
+        value
+            .or(answer["message"].as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    for (expression, expected) in [
+        ("count = 10", "10"),
+        ("count += 2", "12"),
+        ("count++", "12"),
+        ("--count", "12"),
+        ("count = twice(count)", "24"),
+        ("text = \"new\" + count", "\"new24\""),
+        ("text += 1", "\"new241\""),
+        ("field = 8", "8"),
+        ("Main.field *= 2", "16"),
+        ("self.own = field", "16"),
+        ("self.own++", "16"),
+        ("nums[1] = 20", "20"),
+        ("nums[nums.length - 1] <<= 1", "6"),
+        ("(nums[0]) = 'a'", "97"),
+        ("for (int i = 0; i < 2; i++) { nums[i] = i; } nums[1]", "1"),
+        ("list = null", "null"),
+        ("count", "24"),
+        ("self.own", "17"),
+        ("text", "\"new241\""),
+        (
+            "count = \"a\"",
+            "Incompatible types: java.lang.String cannot be converted to int",
+        ),
+        (
+            "count = 1L",
+            "Incompatible types: long cannot be converted to int",
+        ),
+        ("nothingHere = 1", "There is no variable `nothingHere` here"),
+        ("self.none = 1", "`self` has no field `none`"),
+        (
+            "nums[7] = 1",
+            "java.lang.ArrayIndexOutOfBoundsException: Index 7 out of bounds for length 3",
+        ),
+        ("nums.length = 1", "The length of an array can't be changed"),
+        ("count", "24"),
+    ] {
+        assert_eq!(ask(&mut client, expression), expected, "{expression}");
+    }
+    ask(&mut client, "slot[0] = (Runnable) () -> {}");
+    assert_eq!(ask(&mut client, "slot[0] instanceof Runnable"), "true");
+    // The program goes on with them.
+    finish_fragments(client, &dir, thread);
+}

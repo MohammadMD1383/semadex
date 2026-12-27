@@ -301,10 +301,9 @@ fn same_method_family(db: &dyn Db, a: MethodId, b: MethodId) -> bool {
     // 签名要按父类型实参代换之后相同（泛型方法自己的类型参数按位置对应），
     // 数组元素类型也就递归比较了
     let overrides = |sub: MethodId, sup: MethodId| {
-        overridden_methods(db, sub)
-            .methods
-            .iter()
-            .any(|m| m.method == sup)
+        let overridden = overridden_methods(db, sub);
+        let mut all = overridden.methods.iter().chain(&overridden.likely);
+        all.any(|m| m.method == sup)
     };
     overrides(a, b) || overrides(b, a)
 }

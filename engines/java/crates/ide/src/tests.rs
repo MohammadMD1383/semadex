@@ -2062,6 +2062,34 @@ abstract class Y implements I { public String m(Missing a) { return "y"; } }
     }
 }
 
+/// semadex: a type of a library that is missing is the same where it's written the same.
+#[test]
+fn rename_override_with_types_of_a_missing_library() {
+    let fx = fixture(
+        r#"
+//- /A.java
+import lib.Out;
+abstract class A<T> { abstract void write(T value, Out out, lib.Mode[] modes); void use(T t) { write(t, null, null); } }
+abstract class B<T> extends A<T> { abstract void write(T value, Out out, lib.Mode[] modes); }
+class C extends B<String> { void write$0(String value, Out out, lib.Mode[] modes) {} }
+class D extends A<Long> { void write(Long value, lib.Out out, lib.Mode[] modes) {} void write(String value, Out out, lib.Mode[] modes) {} void write(Long value, lib.In in, lib.Mode[] modes) {} }
+"#,
+    );
+    let change = crate::rename::rename(&fx.db, position(&fx), "put").unwrap();
+    let changed = apply_change(&fx, &change);
+    assert_eq!(
+        changed[0].1.trim(),
+        r#"
+import lib.Out;
+abstract class A<T> { abstract void put(T value, Out out, lib.Mode[] modes); void use(T t) { put(t, null, null); } }
+abstract class B<T> extends A<T> { abstract void put(T value, Out out, lib.Mode[] modes); }
+class C extends B<String> { void put(String value, Out out, lib.Mode[] modes) {} }
+class D extends A<Long> { void put(Long value, lib.Out out, lib.Mode[] modes) {} void write(String value, Out out, lib.Mode[] modes) {} void write(Long value, lib.In in, lib.Mode[] modes) {} }
+"#
+        .trim()
+    );
+}
+
 /// 上界等价但写法不同（次序不同、`T` 与 `T extends Object`）、或者形参有解析不出来的类型
 /// 但另一个确定的形参就排除了覆写：都照常改名，和原来一样改到接口方法和调用。
 #[test]
@@ -2731,6 +2759,7 @@ public class Probe { public static void m(int x) {} }
         ["a.Probe", "b.Probe"]
     );
     // 非 public 的类、外层类非 public 的嵌套类不算
+    // semadex: they aren't offered at all, as an import of them is an error.
     let hidden = r#"
 //- /a/Probe.java
 package a;
@@ -2744,7 +2773,7 @@ class Outer { public static class Probe { public static void m() {} } }
 "#;
     assert_eq!(
         candidates(hidden, "    void f() { Pro$0be.m(); }"),
-        ["a.Probe", "b.Probe", "c.Outer.Probe"]
+        ["a.Probe"]
     );
     // 没有接口的枚举只多出 `values()`、`valueOf()`，确定没有别的同名成员
     let enums = r#"
@@ -7309,4 +7338,34 @@ fn members_are_generated_from_the_class_and_not_from_its_methods() {
         assert!(offered_on(source, "return a", id).is_empty(), "{id}");
     }
     assert_eq!(offered_on(source, "a;", "generate_getters").len(), 1);
+}
+
+#[test]
+fn a_lambda_inside_two_generic_calls_has_the_types_of_the_target() {
+    let fx = fixture(
+        r#"
+interface Two<A, B> { void run(A a, B b); }
+interface Named<T> { static <T> Named<T> of(String name, T value) { return null; } }
+interface All<T> { static <T> All<T> of(T... all) { return null; } }
+interface One<T> { static <T> One<T> of(T value) { return null; } }
+class Main {
+    void hit(int a) {}
+    static All<Named<Two<Main, Object[]>>> all() {
+        return All.of(Named.of("a", (l, v) -> l.hit(1)), Named.of("b", (l, v) -> l.hit(2)));
+    }
+    static One<Named<Two<Main, String>>> one() { return One.of(Named.of("a", (l, v) -> l.hit(3))); }
+    void take(One<Named<Two<Main, String>>> one) {}
+    void given() { take(One.of(Named.of("a", (l, v) -> l.hit(4)))); }
+}
+"#,
+    );
+    assert_eq!(reference_lines(&fx, "hit(int a)", false).len(), 4);
+}
+
+#[test]
+fn a_method_that_names_its_type_parameter_is_not_inlined() {
+    let fx = fixture(
+        "class Main {\n    private <R> R ca$0st(Object o) { return (R) o; }\n    void f() { String s = cast(\"\"); }\n}\n",
+    );
+    assert!(assist(&fx, "inline_method").is_none());
 }

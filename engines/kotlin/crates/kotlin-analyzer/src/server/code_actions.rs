@@ -302,6 +302,9 @@ fn selected(
 
 const MOVE: &str = "move";
 
+/// semadex: the refactorings that change what uses a declaration.
+const CHANGES_USES: [&str; 4] = ["signature", "parameter.object", "invert", "inline"];
+
 /// semadex: a path as someone writes it who works on `from`: a name is in the same folder,
 /// and `src/main/kotlin/a/B.kt` is below the folder that has a `src`.
 fn path_near(from: &std::path::Path, written: &str) -> std::path::PathBuf {
@@ -352,6 +355,9 @@ fn resolve_assist(snapshot: &Snapshot, action: &mut CodeAction, id: &str) -> Can
     };
     match change {
         Ok((change, in_java)) => {
+            if CHANGES_USES.contains(&id) {
+                super::notes::unsure(snapshot, file, range.start as usize, "not changed")?;
+            }
             action.edit = Some(super::editing::workspace_edit(snapshot, change)?);
             if !in_java.is_empty() {
                 let mut data = data;
@@ -402,8 +408,56 @@ fn for_java(snapshot: &Snapshot, part: &ide::InJava) -> Cancellable<Value> {
     Ok(json!({ "places": places, "change": change }))
 }
 
+/// semadex: what Kotlin code needs when a method of Java gets other parameters.
+fn follow_java(snapshot: &Snapshot, action: &mut CodeAction, data: &Value) -> Cancellable<()> {
+    let position = serde_json::from_value(data["position"].clone()).ok();
+    let file = snapshot.request_file.filter(|_| snapshot.loaded);
+    let (Some(position), Some(file)) = (position, file) else {
+        return Ok(());
+    };
+    let text = snapshot.analysis.file_text(file)?.unwrap_or_default();
+    let offset = convert::offset(&text, position, snapshot.encoding);
+    let list = |key: &str| {
+        data["fromJava"][key]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let string = |value: &Value| value.as_str().map(str::to_owned);
+    let old: Vec<(String, bool)> = list("old")
+        .iter()
+        .map(|p| {
+            let name = string(&p["name"]).unwrap_or_default();
+            (name, p["varargs"] == json!(true))
+        })
+        .collect();
+    let new: Vec<ide::FromJava> = list("new")
+        .iter()
+        .map(|p| ide::FromJava {
+            name: string(&p["name"]).unwrap_or_default(),
+            old: p["old"].as_u64().map(|index| index as usize),
+            ty: string(&p["type"]),
+            value: string(&p["value"]),
+        })
+        .collect();
+    let analysis = &snapshot.analysis;
+    match analysis.follow_java_signature(file, offset, &old, &new)? {
+        Ok(change) => {
+            super::notes::unsure(snapshot, file, offset, "not changed")?;
+            action.edit = Some(super::editing::workspace_edit(snapshot, change)?);
+        }
+        Err(reason) => action.disabled = Some(lsp_types::CodeActionDisabled { reason }),
+    }
+    Ok(())
+}
+
 /// `codeAction/resolve`: a source action with its edit.
 pub(super) fn resolve(snapshot: &Snapshot, mut action: CodeAction) -> Cancellable<Value> {
+    let data = action.data.clone().unwrap_or_default();
+    if data.get("fromJava").is_some() {
+        follow_java(snapshot, &mut action, &data)?;
+        return Ok(serde_json::to_value(action).unwrap_or_default());
+    }
     let assist = action
         .data
         .as_ref()

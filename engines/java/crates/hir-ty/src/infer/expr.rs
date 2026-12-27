@@ -5354,7 +5354,18 @@ impl InferCtx<'_> {
             if with_lambda && self.retarget_depth >= MAX_LAMBDA_RETARGET_DEPTH {
                 continue;
             }
-            let target = call.finish_ty(db, self.platform, &call.param_ty(idx), None);
+            let mut target = call.finish_ty(db, self.platform, &call.param_ty(idx), None);
+            // semadex: `Stream.of(Named.of("a", (x, y) -> …))`: nothing but what is
+            // expected of this call says what the argument is.
+            if let Some(expected) = expected.filter(|_| target.contains_unknown()) {
+                let mut open = call.clone();
+                open.forget_unknown();
+                let mut open = self.with_target_bindings(&open, Some(expected));
+                let wanted = open.finish_ty(db, self.platform, &open.param_ty(idx), None);
+                if !wanted.contains_unknown() {
+                    target = wanted;
+                }
+            }
             if target.is_unknown() {
                 continue;
             }

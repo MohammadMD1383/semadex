@@ -422,7 +422,8 @@ pub(crate) fn method_family(db: &dyn Db, method: MethodId) -> Vec<MethodId> {
     }
     let loose = loose_method_family(db, method);
     // 起点自己就判断不了：完全照粗略的覆写链（[`refers_to`] 的判断）
-    if overridden_methods(db, method).undecided {
+    let own = overridden_methods(db, method);
+    if own.undecided && own.likely.is_empty() {
         return loose;
     }
     let mut family: Vec<MethodId> = vec![method];
@@ -431,7 +432,7 @@ pub(crate) fn method_family(db: &dyn Db, method: MethodId) -> Vec<MethodId> {
     while let Some(&member) = family.get(next) {
         next += 1;
         let overridden = overridden_methods(db, member);
-        for o in &overridden.methods {
+        for o in overridden.methods.iter().chain(&overridden.likely) {
             let decided = same_type_param_bounds(db, member, o);
             if (decided || loose.contains(&o.method))
                 && !is_static(o.method)
@@ -450,7 +451,8 @@ pub(crate) fn method_family(db: &dyn Db, method: MethodId) -> Vec<MethodId> {
                     continue;
                 }
                 let overridden = overridden_methods(db, candidate);
-                let decided = match overridden.methods.iter().find(|o| o.method == member) {
+                let mut all = overridden.methods.iter().chain(&overridden.likely);
+                let decided = match all.find(|o| o.method == member) {
                     Some(o) if same_type_param_bounds(db, candidate, o) => true,
                     Some(_) => false,
                     None if overridden.undecided => false,

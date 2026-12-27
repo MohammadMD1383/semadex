@@ -1807,6 +1807,16 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 .collect()
         })
         .unwrap_or_default();
+    // semadex: `(R) value` of a `<R> R cast(…)` means nothing where it is called.
+    let names_type_param = result
+        .syntax()
+        .descendants()
+        .filter_map(ast::ClassType::cast)
+        .filter_map(|ty| ty.name_ref())
+        .any(|name| method_type_params.iter().any(|p| *p == name.text()));
+    if names_type_param {
+        return;
+    }
     // 声明的类型，以及在调用处写强制转换时用的文本（用到方法的类型形参时写不出来）
     let declared_type = |ty_node: &ast::Type, dims: usize| -> (Ty, Option<String>) {
         let mut declared = ctx.sema.resolve_type(ctx.file, ty_node);

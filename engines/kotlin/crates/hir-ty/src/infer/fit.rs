@@ -492,13 +492,47 @@ impl Types<'_> {
     /// -> Unit`, `Comparator<T>` → `(T, T) -> Int`): its single abstract
     /// method, through the type's arguments.
     pub fn functional_interface_type(&self, class_type: &ClassType) -> Option<FunctionType> {
-        let class_tree = hir_def::item_tree(self.db, class_type.class.container);
-        let class_item = class_tree.item(class_type.class.item);
+        let (method, class) = self.functional_method_of(class_type.class)?;
+        let substitution = &self
+            .all_supertypes(class_type)
+            .iter()
+            .find(|supertype| supertype.class == class)
+            .map(class_substitution)?;
+        let signature = self.signature(crate::signature::Callable::Function(method))?;
+        Some(FunctionType {
+            // semadex: `fun interface F<A> { fun A.combine(b: A): A }`.
+            receiver: signature
+                .receiver
+                .as_ref()
+                .map(|receiver| receiver.substitute(substitution)),
+            parameters: signature
+                .parameters
+                .iter()
+                .map(|parameter| parameter.ty.substitute(substitution))
+                .collect(),
+            result: signature.result.substitute(substitution),
+            suspend: false,
+            nullability: Nullability::NotNull,
+        })
+    }
+
+    /// semadex: the one function of a functional interface.
+    pub fn functional_method(&self, class: hir_def::ItemLocation) -> Option<hir_def::ItemLocation> {
+        self.functional_method_of(class).map(|(method, _)| method)
+    }
+
+    /// The one function of a functional interface, and the interface that declares it.
+    fn functional_method_of(
+        &self,
+        class: hir_def::ItemLocation,
+    ) -> Option<(hir_def::ItemLocation, hir_def::ItemLocation)> {
+        let class_tree = hir_def::item_tree(self.db, class.container);
+        let class_item = class_tree.item(class.item);
         if class_item.kind != ItemKind::Class(ClassKind::Interface) {
             return None;
         }
         // semadex: a Kotlin interface says so (`KClass` has one function).
-        let is_kotlin = !crate::members::is_java(self.db, class_type.class);
+        let is_kotlin = !crate::members::is_java(self.db, class);
         if is_kotlin && !class_item.modifiers.contains(Modifiers::FUN_INTERFACE) {
             return None;
         }
@@ -507,7 +541,7 @@ impl Types<'_> {
         let mut met: Vec<(intern::Name, crate::members::Member)> = Vec::new();
         let mut abstract_methods = Vec::new();
         // In the interface's own type parameters: an argument may be unknown.
-        for supertype in self.all_supertypes(&self.self_type(class_type.class)) {
+        for supertype in self.all_supertypes(&self.self_type(class)) {
             let tree = hir_def::item_tree(self.db, supertype.class.container);
             for child in tree.item(supertype.class.item).children.iter() {
                 let item = tree.item(*child);
@@ -533,30 +567,10 @@ impl Types<'_> {
                 met.push((item.name, member));
             }
         }
-        let [(method, class)] = &abstract_methods[..] else {
-            return None;
-        };
-        let substitution = &self
-            .all_supertypes(class_type)
-            .iter()
-            .find(|supertype| supertype.class == *class)
-            .map(class_substitution)?;
-        let signature = self.signature(crate::signature::Callable::Function(*method))?;
-        Some(FunctionType {
-            // semadex: `fun interface F<A> { fun A.combine(b: A): A }`.
-            receiver: signature
-                .receiver
-                .as_ref()
-                .map(|receiver| receiver.substitute(substitution)),
-            parameters: signature
-                .parameters
-                .iter()
-                .map(|parameter| parameter.ty.substitute(substitution))
-                .collect(),
-            result: signature.result.substitute(substitution),
-            suspend: false,
-            nullability: Nullability::NotNull,
-        })
+        match abstract_methods[..] {
+            [found] => Some(found),
+            _ => None,
+        }
     }
 }
 

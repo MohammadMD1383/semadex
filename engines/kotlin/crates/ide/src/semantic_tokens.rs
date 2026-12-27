@@ -289,13 +289,19 @@ fn local_kind(kind: LocalKind) -> TokenKind {
         | LocalKind::ImplicitIt => TokenKind::Parameter,
         LocalKind::Function => TokenKind::Function,
         LocalKind::Class => TokenKind::Class,
-        LocalKind::Value | LocalKind::Variable | LocalKind::BackingField => TokenKind::Variable,
+        LocalKind::TypeParameter => TokenKind::TypeParameter,
+        LocalKind::Value
+        | LocalKind::Variable
+        | LocalKind::MemberVariable
+        | LocalKind::BackingField => TokenKind::Variable,
     }
 }
 
 fn local_modifiers(kind: LocalKind) -> TokenModifiers {
     match kind {
-        LocalKind::Variable | LocalKind::BackingField => TokenModifiers::MUTABLE,
+        LocalKind::Variable | LocalKind::MemberVariable | LocalKind::BackingField => {
+            TokenModifiers::MUTABLE
+        }
         _ => TokenModifiers::READONLY,
     }
 }

@@ -421,7 +421,14 @@ impl ProjectModel {
     /// semadex: gives a module of Java alone the standard library its Kotlin
     /// neighbours have. Without one its `Object` isn't their `Any`, and its
     /// `int` is nothing.
-    pub fn lend_standard_library(&mut self) {
+    /// Where a build names none for Kotlin, the one `on_this_machine` is used.
+    pub fn lend_standard_library(&mut self, on_this_machine: bool) {
+        self.lend_standard_library_or(|| {
+            standard_library::find(&standard_library::Places::of_user()).filter(|_| on_this_machine)
+        });
+    }
+
+    fn lend_standard_library_or(&mut self, find: impl FnOnce() -> Option<Library>) {
         let is_standard = |library: &Library| {
             library
                 .jar
@@ -432,13 +439,13 @@ impl ProjectModel {
                         .is_some_and(|rest| rest.starts_with(|char: char| char.is_ascii_digit()))
                 })
         };
-        let found = self
+        let known = self
             .source_sets
             .iter()
             .flat_map(|source_set| &source_set.libraries)
             .find(|library| is_standard(library))
             .cloned();
-        let Some(found) = found else {
+        let Some(found) = known.or_else(|| self.missing_standard_library(find)) else {
             return;
         };
         for source_set in &mut self.source_sets {
@@ -447,6 +454,26 @@ impl ProjectModel {
                 source_set.libraries.push(found.clone());
             }
         }
+    }
+
+    /// The library that Kotlin code of a build needs and the build doesn't have, which is told of.
+    fn missing_standard_library(
+        &mut self,
+        find: impl FnOnce() -> Option<Library>,
+    ) -> Option<Library> {
+        let mut is_needed = false;
+        for source_set in &mut self.source_sets {
+            let is_jvm = source_set.platform == Platform::Jvm;
+            if is_jvm && source_set.directories.iter().any(|it| has_kotlin(it)) {
+                is_needed = true;
+                source_set.classpath = Classpath::Partial;
+                let name = "org.jetbrains.kotlin:kotlin-stdlib".to_owned();
+                if !source_set.unresolved.contains(&name) {
+                    source_set.unresolved.push(name);
+                }
+            }
+        }
+        if is_needed { find() } else { None }
     }
 
     fn set_standard_library(&mut self, find: impl FnOnce() -> Option<Library>) {
@@ -655,6 +682,22 @@ impl ProjectModel {
     }
 }
 
+/// Whether there is a Kotlin file somewhere below `directory`.
+fn has_kotlin(directory: &Path) -> bool {
+    let mut directories = vec![directory.to_owned()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => directories.push(path),
+                Ok(_) if path.extension().is_some_and(|it| it == "kt") => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod platform_tests {
     use super::Platform;
@@ -751,6 +794,37 @@ mod combine_tests {
             ],
             None,
         )
+    }
+
+    #[test]
+    fn kotlin_without_a_standard_library_gets_the_one_of_this_machine() {
+        let root = std::env::temp_dir().join(format!("ka-no-stdlib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let library = Library {
+            coordinates: None,
+            jar: PathBuf::from("/lib/kotlin-stdlib-2.4.20.jar"),
+            sources_jar: None,
+        };
+        let found = || Some(library.clone());
+        let mut model = model(root.to_str().unwrap(), "app");
+        model.lend_standard_library_or(found);
+        assert!(
+            model.source_sets[0].libraries.is_empty(),
+            "there is no Kotlin"
+        );
+        std::fs::create_dir_all(root.join("src/main/kotlin/a")).unwrap();
+        std::fs::write(root.join("src/main/kotlin/a/A.kt"), "class A").unwrap();
+        model.lend_standard_library_or(found);
+        assert_eq!(model.source_sets[0].libraries.len(), 1);
+        assert_eq!(model.source_sets[0].classpath, Classpath::Partial);
+        assert_eq!(model.source_sets[1].classpath, Classpath::Complete);
+        assert!(
+            model
+                .missing_libraries_note(None)
+                .unwrap()
+                .contains("kotlin-stdlib")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

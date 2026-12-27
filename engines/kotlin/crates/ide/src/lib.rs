@@ -24,6 +24,7 @@ mod implicit_uses;
 mod inlay_hints;
 mod inline_values;
 mod java_stubs;
+mod labels;
 mod navigation_target;
 mod near_names;
 mod on_type;
@@ -35,6 +36,7 @@ mod signature_help;
 mod source_actions;
 mod statistics;
 mod stored_memory;
+mod type_parameters;
 mod uses;
 mod workspace_symbols;
 
@@ -44,7 +46,7 @@ use std::sync::Arc;
 use hir::{FileChange, FileId, ProjectModel, RootDatabase, SourceDatabase};
 use syntax::{SyntaxError, TextRange};
 
-pub use assists::{Assist, InJava, JavaChange, JavaParameter};
+pub use assists::{Assist, FromJava, InJava, JavaChange, JavaParameter};
 pub use code_lens::{CodeLens, CodeLensKind, TestTarget};
 pub use completion::{CompletionItem, CompletionKind, Completions};
 pub use diagnostics::{Check, Diagnostic, DiagnosticsConfig, Fix, Severity, Stability, TextEdit};
@@ -233,6 +235,11 @@ impl Analysis {
         self.with_db(|db| references::references_of_family(db, file, offset, include_declaration))
     }
 
+    /// semadex: where it may be used too, after a value whose type isn't known.
+    pub fn unsure_uses(&self, file: FileId, offset: usize) -> Cancellable<Vec<FileRange>> {
+        self.with_db(|db| references::unsure_uses(db, file, offset))
+    }
+
     /// The occurrences in `file` of what the name at `offset` means, writes
     /// told apart.
     pub fn highlights(&self, file: FileId, offset: usize) -> Cancellable<Vec<Highlight>> {
@@ -318,6 +325,18 @@ impl Analysis {
         changes_java: bool,
     ) -> Cancellable<Result<(SourceChange, Vec<InJava>), String>> {
         self.with_db(|db| assists::resolve(db, file, range, id, name, changes_java))
+    }
+
+    /// semadex: what Kotlin code needs when a method of Java, whose name is at a place, gets other
+    /// parameters. Of the `old` ones it is said which takes any number of values.
+    pub fn follow_java_signature(
+        &self,
+        file: FileId,
+        offset: usize,
+        old: &[(String, bool)],
+        new: &[FromJava],
+    ) -> Cancellable<Result<SourceChange, String>> {
+        self.with_db(|db| assists::follow_java(db, file, offset, old, new))
     }
 
     /// The edits that organize `file`'s imports; none when they are.

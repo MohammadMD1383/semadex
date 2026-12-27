@@ -469,24 +469,43 @@ fn parenthesized_length(text: &str) -> Option<usize> {
     None
 }
 
-/// semadex: `text` with spaces for the parentheses of `(name) infix …`, `(name) ?: …` and `(name)` where a
-/// statement starts, which the grammar takes for a destructuring declaration.
+/// semadex: `text` with spaces for the parentheses of `(name) infix …`, `(name) ?: …`, `(name).member`
+/// and `(name)` where a statement starts, which the grammar takes for a destructuring declaration.
 fn without_leading_parentheses(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
-    const OPERATORS: [&str; 13] = [
-        "?:", "==", "!=", "&&", "||", "<", ">", "+", "-", "*", "/", "%", "..",
+    const OPERATORS: [&str; 18] = [
+        "?:", "==", "!=", "&&", "||", "<", ">", "+", "-", "*", "/", "%", ".", "?.", "!!", "[", "(",
+        "..",
     ];
     let is_name_char = |char: char| char.is_alphanumeric() || char == '_';
+    let starts_statement = |before: &str| {
+        let ends_with_word = |before: &str, word: &str| {
+            let rest = before.strip_suffix(word);
+            rest.is_some_and(|rest| !rest.ends_with(is_name_char))
+        };
+        before.is_empty()
+            || before.ends_with(['\n', '{', ';'])
+            || before.ends_with("->")
+            || ends_with_word(before, "else")
+            || ends_with_word(before, "do")
+            || before.ends_with(')')
+                && opening_parenthesis(before).is_some_and(|open| {
+                    let head = before[..open].trim_end();
+                    ["if", "while", "for"]
+                        .iter()
+                        .any(|word| ends_with_word(head, word))
+                })
+    };
     let mut found = Vec::new();
     for (open, _) in text.match_indices('(') {
         let before = text[..open].trim_end_matches([' ', '\t']);
-        if !before.is_empty() && !before.ends_with(['\n', '{', ';']) {
-            continue;
-        }
         let inside = &text[open + 1..];
         let length = inside.find(|char| !is_name_char(char)).unwrap_or(0);
         let Some(after) = inside[length..].strip_prefix(')') else {
             continue;
         };
+        if !starts_statement(before) {
+            continue;
+        }
         let next = after.trim_start_matches([' ', '\t']);
         let is_operator = OPERATORS.iter().any(|operator| next.starts_with(operator));
         let is_infix = next.starts_with(|next: char| next.is_alphabetic() || next == '`');
@@ -504,6 +523,22 @@ fn without_leading_parentheses(text: std::borrow::Cow<'_, str>) -> std::borrow::
         replaced.replace_range(at..at + 1, " ");
     }
     std::borrow::Cow::Owned(replaced)
+}
+
+/// Where the parenthesis starts that `text` ends with.
+fn opening_parenthesis(text: &str) -> Option<usize> {
+    let mut depth = 0;
+    for (at, char) in text.char_indices().rev() {
+        match char {
+            ')' => depth += 1,
+            '(' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return Some(at);
+        }
+    }
+    None
 }
 
 impl Parse {
@@ -923,7 +958,7 @@ mod tests {
     #[test]
     fn parentheses_at_the_start_are_no_destructuring() {
         let text = "fun f(a: Int?) = run { (a) ?: 1 }\nfun g(a: Int) {\n    (a) + 1\n    (a) == 2\n    \
-                    h { (a) -> a }\n    (a)\n}\n";
+                    h { (a) -> a }\n    (a)\n    (a).b(1)\n    (a)?.b()[1]\n    if (a) (a).b() else (a)!!.b\n}\n";
         let parse = parse(Arc::from(text), Language::Kotlin);
         assert_eq!(parse.errors(), []);
         assert_eq!(parse.text(), text);

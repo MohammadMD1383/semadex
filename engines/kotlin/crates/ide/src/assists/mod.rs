@@ -28,7 +28,8 @@ use crate::diagnostics::TextEdit;
 use crate::diagnostics::imports::ImportPlacement;
 use crate::references::SourceChange;
 use java::not_in_java;
-pub use java::{InJava, JavaChange, JavaParameter};
+pub use java::{FromJava, InJava, JavaChange, JavaParameter};
+pub(crate) use signature::follow_java;
 
 /// What can be done with the selected code.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -517,9 +518,12 @@ fn is_reassigned(context: &Context<'_>, node: SyntaxNode<'_>) -> bool {
         return false;
     }
     // `list += 1` for a `val list` changes the list.
-    let is_val = context
-        .local(node)
-        .is_some_and(|(_, local)| local.kind != hir::LocalKind::Variable);
+    let is_val = context.local(node).is_some_and(|(_, local)| {
+        !matches!(
+            local.kind,
+            hir::LocalKind::Variable | hir::LocalKind::MemberVariable
+        )
+    });
     let assignment = ancestors(node).find(|n| n.kind() == "assignment");
     !is_val || assignment.is_none_or(|it| syntax::has_token(it, "="))
 }
@@ -748,9 +752,8 @@ fn whole_lines(text: &str, range: TextRange) -> TextRange {
 }
 
 /// Changes to several files.
-struct Changes<'a, 'db> {
-    /// Where the change starts from.
-    from: &'a Context<'db>,
+struct Changes<'db> {
+    db: &'db RootDatabase,
     contexts: Vec<(FileId, std::rc::Rc<Context<'db>>)>,
     edits: Vec<(FileId, Vec<TextEdit>)>,
     imports: Vec<(FileId, Vec<String>)>,
@@ -761,10 +764,14 @@ struct Changes<'a, 'db> {
     moving: Vec<ItemLocation>,
 }
 
-impl<'a, 'db> Changes<'a, 'db> {
-    fn new(from: &'a Context<'db>) -> Changes<'a, 'db> {
+impl<'db> Changes<'db> {
+    fn new(from: &Context<'db>) -> Changes<'db> {
+        Changes::of(from.db)
+    }
+
+    fn of(db: &'db RootDatabase) -> Changes<'db> {
         Changes {
-            from,
+            db,
             contexts: Vec::new(),
             edits: Vec::new(),
             imports: Vec::new(),
@@ -779,11 +786,11 @@ impl<'a, 'db> Changes<'a, 'db> {
             return Ok(known.clone());
         }
         let range = TextRange::new(0, 0);
-        let context = Context::new(self.from.db, file, range, None);
+        let context = Context::new(self.db, file, range, None);
         let context = context.ok_or_else(|| {
-            let source = self.from.db.source_file(file);
+            let source = self.db.source_file(file);
             let package = source.map(|source| {
-                let tree = hir::file_item_tree(self.from.db, source);
+                let tree = hir::file_item_tree(self.db, source);
                 tree.package.to_string()
             });
             format!(

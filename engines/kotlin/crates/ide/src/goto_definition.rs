@@ -88,6 +88,9 @@ pub(crate) fn goto_definition(
     file: FileId,
     offset: usize,
 ) -> Vec<NavigationTarget> {
+    if let Some((_, at)) = crate::labels::of(db, file, offset) {
+        return goto_definition(db, file, at);
+    }
     let Some(name) = name_at(db, file, offset) else {
         return called_by_sign(db, file, offset)
             .into_iter()
@@ -95,12 +98,32 @@ pub(crate) fn goto_definition(
             .collect();
     };
     match name.target {
+        // semadex: a member of an anonymous object is where it is declared.
+        NameTarget::Declarations(declarations) if declarations.is_empty() => {
+            member_of_a_body(db, file, name.range).into_iter().collect()
+        }
         NameTarget::Declarations(declarations) => declarations
             .into_iter()
             .filter_map(|location| NavigationTarget::of(db, location))
             .collect(),
         NameTarget::Local { file, local } => vec![NavigationTarget::of_local(db, file, &local)],
     }
+}
+
+fn member_of_a_body(db: &RootDatabase, file: FileId, range: TextRange) -> Option<NavigationTarget> {
+    let source = db.source_file(file)?;
+    let parse = hir::parse(db, source);
+    let (start, end) = (range.start as usize, range.end as usize);
+    let name = parse.root().named_descendant_for_byte_range(start, end)?;
+    crate::references::names_a_member(name).then(|| {
+        let local = Local {
+            name: hir::Name::new(parse.text_of(name)),
+            name_range: range,
+            ty: Ty::Unknown,
+            kind: LocalKind::Function,
+        };
+        NavigationTarget::of_local(db, source, &local)
+    })
 }
 
 /// `textDocument/declaration`: where the name at `offset` is declared for
@@ -148,12 +171,29 @@ pub(crate) fn name_at(db: &RootDatabase, file: FileId, offset: usize) -> Option<
     };
     let range = TextRange::of(identifier);
     if source.language(db) == Language::Kotlin
-        && let Some(in_body) = body_name(db, source, range)
+        && let Some(mut in_body) = body_name(db, source, range)
     {
+        if let NameTarget::Declarations(found) = &in_body.target
+            && let Some(alias) = named_by_alias(db, source, parse.text_of(identifier), range, found)
+        {
+            in_body.target = NameTarget::Declarations(alias);
+        }
         return Some(
             labelled_parameter(db, identifier, parse.text_of(identifier), &in_body)
                 .unwrap_or(in_body),
         );
+    }
+    if source.language(db) == Language::Kotlin
+        && let Some(local) = crate::type_parameters::at(&parse, identifier)
+    {
+        return Some(NameAt {
+            range,
+            target: NameTarget::Local {
+                file: source,
+                local,
+            },
+            ty: None,
+        });
     }
     let mut declarations = match source.language(db) {
         Language::Kotlin => kotlin_declarations(db, source, &parse, identifier),
@@ -167,6 +207,28 @@ pub(crate) fn name_at(db: &RootDatabase, file: FileId, offset: usize) -> Option<
         target: NameTarget::Declarations(declarations),
         ty: None,
     })
+}
+
+/// semadex: the `typealias` that `Alias()` names, whose class's constructor it calls.
+fn named_by_alias(
+    db: &RootDatabase,
+    source: SourceFile,
+    written: &str,
+    range: TextRange,
+    found: &[ItemLocation],
+) -> Option<Vec<ItemLocation>> {
+    let name = hir::Name::new(written.trim_matches('`'));
+    let item = |it: &ItemLocation| hir::item_tree(db, it.container).item(it.item).clone();
+    if found.is_empty() || found.iter().any(|it| item(it).name == name) {
+        return None;
+    }
+    let path = Path::new([name]);
+    let named = hir::resolve_type_path(db, source, &path, range.start as usize).declarations();
+    let is_alias = !named.is_empty()
+        && named
+            .iter()
+            .all(|it| item(it).kind == hir::ItemKind::TypeAlias);
+    is_alias.then_some(named)
 }
 
 /// semadex: the `constructor` of a class's second constructor, which has no other name.

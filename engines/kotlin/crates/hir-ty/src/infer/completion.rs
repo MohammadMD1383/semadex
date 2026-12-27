@@ -13,7 +13,7 @@ use syntax::{Language, SyntaxNode};
 use super::Local;
 use super::declarations::Inferrer;
 use super::expressions::Typed;
-use super::member_scope::enclosing_member;
+use super::member_scope::outermost_member;
 use crate::ty::Ty;
 
 /// A placeholder name put where the cursor is when no name is there yet
@@ -36,6 +36,8 @@ pub enum Qualifier {
     Value(Ty),
     Class(ItemLocation),
     Package(Path),
+    /// semadex: what is before `::`, and whether it is a type and no value.
+    Reference(Ty, bool),
 }
 
 /// Where the probe is and what it captured.
@@ -70,16 +72,21 @@ pub fn expression_type(
     text: &str,
     range: std::ops::Range<usize>,
 ) -> Option<Ty> {
-    let end = format!(").{PLACEHOLDER}");
     let before = &text[..range.start];
-    let probed = format!(
-        "{before}({}{end}{}",
-        &text[range.clone()],
-        &text[range.end..]
-    );
-    let end_at = range.end as u32 + 1;
-    let inserted = vec![(range.start as u32, 1), (end_at, end.len() as u32)];
-    let scope = probed_scope(db, file, probed.into(), end_at + 2, inserted)?;
+    let expression = &text[range.clone()];
+    let after = &text[range.end..];
+    // The parser takes `(name)` at the start of a statement for a `val` in parts.
+    let is_name = expression.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let (opened, closed) = match is_name {
+        true => ("", ""),
+        false => ("(", ")"),
+    };
+    let probed = format!("{before}{opened}{expression}{closed}.{PLACEHOLDER}{after}");
+    let end = (range.end + opened.len()) as u32;
+    let added = (closed.len() + 1 + PLACEHOLDER.len()) as u32;
+    let inserted = vec![(range.start as u32, opened.len() as u32), (end, added)];
+    let name = end + closed.len() as u32 + 1;
+    let scope = probed_scope(db, file, probed.into(), name, inserted)?;
     match scope.qualifier? {
         Qualifier::Value(ty) if !ty.has_unknown_part() && !ty.is_error() => Some(ty),
         _ => None,
@@ -108,7 +115,7 @@ fn probed_scope(
     let at_cursor = parse
         .root()
         .descendant_for_byte_range(offset as usize, offset as usize);
-    match at_cursor.and_then(enclosing_member) {
+    match at_cursor.and_then(outermost_member) {
         Some(member) => {
             let declaration = member.declaration();
             inferrer.enter_enclosing_classes(declaration);
@@ -132,6 +139,15 @@ impl Inferrer<'_> {
 
     /// Captures the scope for the probed name, qualified by `qualifier`.
     pub(super) fn capture(&mut self, qualifier: Option<&Typed>) {
+        let qualifier = qualifier.map(|typed| match typed {
+            Typed::Value(ty) => Qualifier::Value(ty.clone()),
+            Typed::Class(class) => Qualifier::Class(*class),
+            Typed::Package(path) => Qualifier::Package(path.clone()),
+        });
+        self.capture_after(qualifier);
+    }
+
+    pub(super) fn capture_after(&mut self, qualifier: Option<Qualifier>) {
         let locals = self
             .visible_locals()
             .into_iter()
@@ -145,11 +161,6 @@ impl Inferrer<'_> {
             .rev()
             .map(|index| self.receiver_type(index))
             .collect();
-        let qualifier = qualifier.map(|typed| match typed {
-            Typed::Value(ty) => Qualifier::Value(ty.clone()),
-            Typed::Class(class) => Qualifier::Class(*class),
-            Typed::Package(path) => Qualifier::Package(path.clone()),
-        });
         if let Some(probe) = &mut self.probe {
             probe.captured = Some(CompletionScope {
                 locals,

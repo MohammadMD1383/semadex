@@ -17,7 +17,7 @@ use crate::diagnostics::imports::ImportPlacement;
 use crate::workspace_symbols::{MatchQuality, match_quality};
 
 /// How many items a completion returns at most.
-const LIMIT: usize = 200;
+const LIMIT: usize = 2000;
 
 /// Names shorter than this don't get not-yet-imported suggestions: too
 /// many to be useful.
@@ -200,16 +200,28 @@ fn offered(db: &RootDatabase, file: FileId, offset: usize, alike: Option<&str>) 
     match context {
         Context::Import => builder.import_path(&parse, node),
         Context::Type => {
-            builder.scope_classifiers();
-            builder.importable(true);
+            let before = node.map_or(Vec::new(), |node| parts_before(&parse, node));
+            if before.is_empty() {
+                builder.classifiers_around(prefix_start, true);
+                builder.scope_classifiers();
+                builder.importable(true);
+            } else {
+                builder.classifiers_of(&Path::new(before), prefix_start);
+            }
         }
         Context::Expression => {
             if let Some(named) = node.and_then(|node| argument_names(&parse, node)) {
                 builder.named_arguments(file, offset, &named);
             }
-            let scope = hir::completion_scope(db, source, probed, probe_offset, inserted)
-                .unwrap_or_default();
-            builder.expression(&scope);
+            let scope = hir::completion_scope(db, source, probed, probe_offset, inserted);
+            match (scope, path_before(&text[..prefix_start])) {
+                (Some(scope), _) => builder.expression(&scope, prefix_start),
+                // In an annotation: `@Throws(IOException::class)`.
+                (None, Some((path, is_reference))) => {
+                    builder.of_type(&path, is_reference, prefix_start);
+                }
+                (None, None) => builder.expression(&CompletionScope::default(), prefix_start),
+            }
         }
     }
     builder.finish()
@@ -270,6 +282,36 @@ fn context_of(node: SyntaxNode<'_>) -> Context {
         current = ancestor.parent();
     }
     Context::Expression
+}
+
+/// semadex: `a` and `B` before the `C` of the type `a.B.C`.
+fn parts_before(parse: &syntax::Parse, node: SyntaxNode<'_>) -> Vec<Name> {
+    let parts = node.parent().into_iter().flat_map(syntax::named_children);
+    parts
+        .take_while(|part| part.id() != node.id())
+        .filter(|part| matches!(part.kind(), "type_identifier" | "simple_identifier"))
+        .map(|part| Name::new(parse.text_of(part)))
+        .collect()
+}
+
+/// semadex: `a.B` before a `.` or, then `true`, before `::`.
+fn path_before(text: &str) -> Option<(Path, bool)> {
+    let (before, is_reference) = match (text.strip_suffix("::"), text.strip_suffix('.')) {
+        (Some(before), _) => (before, true),
+        (None, Some(before)) => (before, false),
+        (None, None) => return None,
+    };
+    let is_part = |char: char| char.is_alphanumeric() || matches!(char, '_' | '.' | '`');
+    let start = before
+        .char_indices()
+        .rev()
+        .take_while(|(_, char)| is_part(*char))
+        .last()?
+        .0;
+    Some((
+        Path::new(before[start..].split('.').map(Name::new)),
+        is_reference,
+    ))
 }
 
 struct Builder<'db> {
@@ -382,11 +424,18 @@ impl<'db> Builder<'db> {
         }
     }
 
-    fn expression(&mut self, scope: &CompletionScope) {
+    fn expression(&mut self, scope: &CompletionScope, offset: usize) {
         match &scope.qualifier {
             // semadex: an extension of any type would fit what isn't known.
             Some(Qualifier::Value(receiver)) if receiver.is_error() || receiver.is_unknown() => {}
-            Some(Qualifier::Value(receiver)) => self.members(receiver, true),
+            Some(Qualifier::Value(receiver)) => {
+                self.members(receiver, true);
+                self.member_extensions(receiver, &scope.receivers);
+                self.importable_extensions(receiver);
+            }
+            Some(Qualifier::Reference(receiver, is_type)) => {
+                self.referable(receiver, *is_type, &scope.receivers);
+            }
             Some(Qualifier::Class(class)) => self.statics(*class),
             Some(Qualifier::Package(package)) => self.package_members(package),
             None => {
@@ -404,6 +453,7 @@ impl<'db> Builder<'db> {
                 for receiver in &scope.receivers {
                     self.members(receiver, false);
                 }
+                self.classifiers_around(offset, false);
                 self.scope_declarations();
                 self.importable(false);
             }
@@ -452,8 +502,171 @@ impl<'db> Builder<'db> {
         }
     }
 
+    /// semadex: what can be written after the name of a type.
+    fn of_type(&mut self, path: &Path, is_reference: bool, offset: usize) {
+        let resolved = hir::resolve_type_path(self.db, self.file, path, offset);
+        for class in resolved.declarations() {
+            match is_reference {
+                true => self.referable(&Ty::Class(self.types.self_type(class)), true, &[]),
+                false => self.statics(class),
+            }
+        }
+        if let (true, hir::Resolution::Package(package)) = (self.items.is_empty(), &resolved) {
+            self.package_members(package);
+        }
+    }
+
+    /// semadex: what can be written after `receiver::`.
+    fn referable(&mut self, receiver: &Ty, is_type: bool, around: &[Ty]) {
+        let class = receiver.class().filter(|_| is_type);
+        self.push(
+            "class".to_owned(),
+            CompletionKind::Property,
+            None,
+            Source::Member(MemberRank::OwnProperty),
+            None,
+        );
+        if receiver.is_error() || receiver.is_unknown() {
+            return;
+        }
+        if let Some(class) = class.filter(|class| hir::is_java(self.db, class.class)) {
+            self.statics(class.class);
+        }
+        self.members(receiver, true);
+        self.member_extensions(receiver, around);
+    }
+
+    /// semadex: the extensions that the classes around the cursor declare.
+    fn member_extensions(&mut self, receiver: &Ty, around: &[Ty]) {
+        for holder in around {
+            for member in self.types.all_members(holder) {
+                let location = member.location;
+                if is_extension(self.db, location)
+                    && hir::extends(self.db, self.file, location, receiver)
+                {
+                    self.push_declaration(location, Source::Extension, None);
+                }
+            }
+        }
+    }
+
+    /// semadex: the classes in the classes around `offset`, and in what those extend; with
+    /// `parameters`, the type parameters too.
+    fn classifiers_around(&mut self, offset: usize, parameters: bool) {
+        let tree = hir::file_item_tree(self.db, self.file);
+        let map = hir::file_item_source_map(self.db, self.file);
+        for item in map.items_enclosing(&tree, offset).into_iter().rev() {
+            if parameters {
+                for parameter in &tree.item(item).type_parameters {
+                    let name = parameter.name.to_string();
+                    self.push(name, CompletionKind::Class, None, Source::Local, None);
+                }
+            }
+            if !tree.item(item).kind.is_classifier() {
+                continue;
+            }
+            let own = self.types.self_type(ItemLocation::in_file(self.file, item));
+            for class in self.types.all_supertypes(&own) {
+                self.nested_classifiers(class.class);
+            }
+        }
+    }
+
+    fn nested_classifiers(&mut self, class: ItemLocation) {
+        let tree = hir::item_tree(self.db, class.container);
+        for child in tree.item(class.item).children.iter() {
+            let kind = tree.item(*child).kind;
+            let is_companion = kind == ItemKind::Class(hir::ClassKind::CompanionObject);
+            if kind.is_classifier() && !is_companion {
+                let location = ItemLocation {
+                    container: class.container,
+                    item: *child,
+                };
+                self.push_declaration(location, Source::Scope, None);
+            }
+        }
+    }
+
+    /// semadex: the classes that `path.` has, of a class or a package.
+    fn classifiers_of(&mut self, path: &Path, offset: usize) {
+        let resolved = hir::resolve_type_path(self.db, self.file, path, offset);
+        let classes = resolved.declarations();
+        for class in &classes {
+            self.nested_classifiers(*class);
+        }
+        if !classes.is_empty() {
+            return;
+        }
+        for name in hir::package_names(self.db, self.file, path) {
+            for location in hir::visible_top_level(self.db, self.file, path, name) {
+                if hir::is_classifier(self.db, location) {
+                    self.push_declaration(location, Source::Scope, None);
+                }
+            }
+        }
+    }
+
+    /// semadex: extensions that would need an import, once some of the name is typed.
+    fn importable_extensions(&mut self, receiver: &Ty) {
+        if self.alike.is_some() || self.prefix.len() < IMPORT_PREFIX_LENGTH {
+            return;
+        }
+        let in_scope: FxHashSet<Path> = self.scope_packages().into_iter().collect();
+        let mut found: Vec<(Name, Path)> = hir::importable_names(self.db, self.file)
+            .into_iter()
+            .filter(|(name, package)| {
+                !in_scope.contains(package) && self.matches(name.as_str()).is_some()
+            })
+            .collect();
+        found.sort_by(|left, right| (left.0.as_str(), &left.1).cmp(&(right.0.as_str(), &right.1)));
+        found.dedup();
+        for (name, package) in found.into_iter().take(LIMIT) {
+            for location in hir::visible_top_level(self.db, self.file, &package, name) {
+                if !is_extension(self.db, location)
+                    || !hir::extends(self.db, self.file, location, receiver)
+                {
+                    continue;
+                }
+                let count = self.items.len();
+                let qualified = package.join(name).to_string();
+                self.push_declaration(location, Source::Import, Some(qualified.clone()));
+                let added = self.items.get_mut(count);
+                if let Some((_, item)) = added {
+                    item.import_edit = Some(self.imports.edit(&qualified));
+                    let detail = item.detail.take().unwrap_or_default();
+                    item.detail = Some(format!("{detail} (import {qualified})"));
+                }
+            }
+        }
+    }
+
     /// Extensions declared at the levels the file sees that take `receiver`.
     fn extensions(&mut self, receiver: &Ty) {
+        // semadex: those that are imported by name come first.
+        let tree = hir::file_item_tree(self.db, self.file);
+        for import in tree.imports.iter() {
+            let visible = import.visible_name();
+            let Some(visible) = visible.filter(|name| self.matches(name.as_str()).is_some()) else {
+                continue;
+            };
+            let imported = hir::resolve_import_path(self.db, self.file, &import.path);
+            for location in imported.declarations() {
+                if !is_extension(self.db, location)
+                    || !hir::extends(self.db, self.file, location, receiver)
+                {
+                    continue;
+                }
+                let own = hir::item_tree(self.db, location.container);
+                let item = own.item(location.item);
+                let detail = Some(own.signature(location.item));
+                let kind = kind_of(item.kind, item.parent.is_some());
+                if self.push(visible.to_string(), kind, detail, Source::Extension, None)
+                    && let Some((_, added)) = self.items.last_mut()
+                {
+                    added.declaration = Some(location);
+                }
+            }
+        }
         for package in self.scope_packages() {
             for name in hir::package_names(self.db, self.file, &package) {
                 if self.matches(name.as_str()).is_none() {
@@ -665,6 +878,15 @@ impl<'db> Builder<'db> {
         for name in hir::package_names(self.db, self.file, &package) {
             for location in hir::visible_top_level(self.db, self.file, &package, name) {
                 self.push_declaration(location, Source::Scope, None);
+            }
+        }
+        // semadex: and what a class or an object has.
+        if package.segments().is_empty() {
+            return;
+        }
+        for class in hir::resolve_import_path(self.db, self.file, &package).declarations() {
+            if hir::is_classifier(self.db, class) {
+                self.statics(class);
             }
         }
     }
