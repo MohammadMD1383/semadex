@@ -505,6 +505,16 @@ fn formatting_what_changed_leaves_the_other_lines() {
 }
 
 #[test]
+fn a_variable_is_found_without_its_dollar_sign() {
+    let p = Project::new();
+    p.write("a.toy", "def $one\ndef two\nuse $one\n");
+    let refs = p.ok(&["refs", "a.toy:1:$one"]);
+    assert_eq!(p.ok(&["refs", "a.toy:1:one"]), refs);
+    let (code, _, err) = p.run(&["refs", "a.toy:2:one"]);
+    assert_eq!((code, err.contains("`one` is not on a.toy:2")), (1, true), "{err}");
+}
+
+#[test]
 fn another_worktree_inside_the_project_is_left_alone() {
     let p = Project::new();
     p.write("a.toy", "def one\n");

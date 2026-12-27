@@ -697,7 +697,9 @@ impl Workspace {
             let col = match last.parse::<usize>() {
                 Ok(0) => return Err(Error::usage("columns count from 1")),
                 Ok(c) => c,
+                // A shell may have taken the `$` of a variable away.
                 Err(_) => text::find_word(l, last)
+                    .or_else(|| text::find_word(l, &format!("${last}")))
                     .ok_or_else(|| Error::not_found(format!("`{last}` is not on {}:{line}", self.shown(&path))))?,
             };
             return Ok(Place { path, line: line - 1, character: text::to_utf16(l, col) });
