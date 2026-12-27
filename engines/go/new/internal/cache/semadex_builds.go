@@ -21,6 +21,8 @@ import (
 	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/file"
 	"golang.org/x/tools/gopls/internal/protocol"
+	"golang.org/x/tools/gopls/internal/util/pathutil"
+	"golang.org/x/tools/internal/robustio"
 )
 
 // A SemadexBuild is the project for another system or with other build tags.
@@ -310,6 +312,16 @@ func (s *Session) SemadexIn(ctx context.Context, b *SemadexBuild, do func(*Snaps
 	}
 	defer done()
 	return do(snapshot)
+}
+
+// SemadexForget drops the text of the files in a folder from memory. They are read again when needed.
+func (s *Session) SemadexForget(dir string) {
+	fs := s.cache.memoizedFS
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	maps.DeleteFunc(fs.filesByID, func(_ robustio.FileID, files []*diskFile) bool {
+		return pathutil.InDir(dir, files[0].uri.Path())
+	})
 }
 
 // SemadexOtherModules returns the modules in the folder of a view that belong to none of the views,
