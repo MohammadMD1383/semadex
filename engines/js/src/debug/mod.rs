@@ -69,6 +69,8 @@ struct Breakpoint {
     condition: String,
     /// The line it really is on, once known.
     bound: Option<u32>,
+    /// The last condition error reported for this breakpoint, if any.
+    problem: Option<String>,
 }
 
 struct Script {
@@ -163,8 +165,6 @@ struct Adapter {
     seq: i64,
     launch: Value,
     child: Option<u32>,
-    /// Breakpoints that were said to have a condition that fails.
-    failing: HashSet<(String, u32)>,
     /// The process attached to, and whether its inspector was opened for us.
     guest: Option<(i32, bool)>,
     dir: PathBuf,
@@ -201,7 +201,6 @@ pub fn serve() {
         seq: 0,
         launch: Value::Null,
         child: None,
-        failing: HashSet::new(),
         guest: None,
         dir: PathBuf::new(),
         logs: 0,
@@ -555,15 +554,17 @@ impl Adapter {
         for b in p["breakpoints"].as_array().into_iter().flatten() {
             let id = self.next_breakpoint;
             self.next_breakpoint += 1;
-            let condition = b["condition"].as_str().unwrap_or("");
+            let condition = b["condition"].as_str().unwrap_or("").trim();
             let log = b["logMessage"].as_str();
+            let catch = format!("const __w=String(__e);if((globalThis.__semadexF??={{}})[{id}]!==__w){{globalThis.__semadexF[{id}]=__w;globalThis.__semadexLog(JSON.stringify([{id},null,__w]))}}");
             let code = match (condition, log) {
-                (c, None) => c.to_owned(),
-                ("", Some(m)) => format!("__semadexLog(JSON.stringify([{id},{}])),false", message_code(m)),
-                (c, Some(m)) => format!("({c})&&__semadexLog(JSON.stringify([{id},{}])),false", message_code(m)),
+                ("", None) => String::new(),
+                (c, None) => format!("try{{!!({c}\n)}}catch(__e){{{catch};false}}"),
+                ("", Some(m)) => format!("globalThis.__semadexLog(JSON.stringify([{id},{}])),false", message_code(m)),
+                (c, Some(m)) => format!("try{{if({c}\n)globalThis.__semadexLog(JSON.stringify([{id},{}]));false}}catch(__e){{{catch};false}}", message_code(m)),
             };
             let line = number(&b["line"]).saturating_sub(1);
-            self.breakpoints.push(Breakpoint { id, file: file.clone(), line, condition: code, bound: None });
+            self.breakpoints.push(Breakpoint { id, file: file.clone(), line, condition: code, bound: None, problem: None });
             let b = self.breakpoints.last().expect("just added").clone();
             for i in 0..self.processes.len() {
                 self.place(i, &b, None);
@@ -628,7 +629,11 @@ impl Adapter {
         let Some(b) = self.breakpoints.iter_mut().find(|b| b.id == ours) else { return };
         if b.bound.is_none() {
             b.bound = Some(line);
-            self.event("breakpoint", json!({"reason": "changed", "breakpoint": {"id": ours, "verified": true, "line": line + 1}}));
+            let mut bp = json!({"id": ours, "verified": true, "line": line + 1});
+            if let Some(problem) = &b.problem {
+                bp["message"] = json!(problem);
+            }
+            self.event("breakpoint", json!({"reason": "changed", "breakpoint": bp}));
         }
     }
 
@@ -892,16 +897,7 @@ impl Adapter {
                 self.logged(p["payload"].as_str().unwrap_or(""));
             }
             // A condition or a log that can't be worked out. It would be as if the breakpoint was never reached.
-            "Runtime.exceptionThrown" if p["exceptionDetails"]["stackTrace"]["callFrames"][0]["functionName"] == "eval" => {
-                let (d, frames) = (&p["exceptionDetails"], &p["exceptionDetails"]["stackTrace"]["callFrames"]);
-                let (file, line, _) = self.original(i, &frames[1]);
-                let own = frames[0]["url"] == "" && self.breakpoints.iter().any(|b| b.file.to_str() == Some(&file) && !b.condition.is_empty() && b.bound.unwrap_or(b.line) == line);
-                if own && self.failing.insert((file.clone(), line)) {
-                    let why = d["exception"]["description"].as_str().unwrap_or("").lines().next().unwrap_or("").to_owned();
-                    let hint = if why.starts_with("ReferenceError") { ". A function can only see the outer variables that it uses itself" } else { "" };
-                    self.event("output", json!({"category": "stderr", "output": format!("the breakpoint at {file}:{} does not stop, because its condition or log fails: {why}{hint}\n", line + 1)}));
-                }
-            }
+            "Runtime.exceptionThrown" if self.condition_exception(i, p) => {}
             "NodeWorker.attachedToWorker" => {
                 let (info, id) = (&p["workerInfo"], p["sessionId"].as_str().map(str::to_owned));
                 let Some(socket) = self.processes[i].socket.as_ref().and_then(|s| s.try_clone().ok()) else { return };
@@ -923,9 +919,58 @@ impl Adapter {
         }
     }
 
-    /// What a breakpoint logs: its number, and the text.
+    /// Handles a V8 exception thrown while compiling or evaluating a breakpoint condition.
+    fn condition_exception(&mut self, i: usize, p: &Value) -> bool {
+        let d = &p["exceptionDetails"];
+        let Some(frames) = d["stackTrace"]["callFrames"].as_array() else { return false };
+        let frame = if frames.first().is_some_and(|f| f["functionName"] == "eval" && f["url"] == "") {
+            frames.get(1)
+        } else if d["text"].as_str() == Some("") && d["scriptId"].as_str().is_some_and(|id| !self.processes[i].scripts.contains_key(id)) {
+            frames.first()
+        } else {
+            None
+        };
+        let Some(frame) = frame else { return false };
+        let (file, line, _) = self.original(i, frame);
+        let ids: Vec<u64> = self
+            .breakpoints
+            .iter()
+            .filter(|b| b.file.to_str() == Some(&file) && !b.condition.is_empty() && b.bound.unwrap_or(b.line) == line)
+            .map(|b| b.id)
+            .collect();
+        if ids.is_empty() {
+            return false;
+        }
+        let why = d["exception"]["description"].as_str().or(d["text"].as_str()).unwrap_or("").to_owned();
+        for id in ids {
+            self.report_condition_error(id, &why);
+        }
+        true
+    }
+
+    fn report_condition_error(&mut self, id: u64, why: &str) {
+        let why = why.lines().next().unwrap_or("").trim();
+        if why.is_empty() {
+            return;
+        }
+        let hint = if why.starts_with("ReferenceError") { ". A function can only see the outer variables that it uses itself" } else { "" };
+        let message = format!("the condition could not be evaluated at least once, which counts as not fulfilled: {why}{hint}");
+        let Some(b) = self.breakpoints.iter_mut().find(|b| b.id == id) else { return };
+        if b.problem.as_deref() == Some(&message) {
+            return;
+        }
+        b.problem = Some(message.clone());
+        let line = b.bound.unwrap_or(b.line) + 1;
+        self.event("breakpoint", json!({"reason": "changed", "breakpoint": {"id": id, "verified": true, "line": line, "message": message}}));
+    }
+
+    /// What a breakpoint logs: its number, and the text (or a condition error in element 2).
     fn logged(&mut self, said: &str) {
         let said: Value = serde_json::from_str(said).unwrap_or_default();
+        if let (Some(id), Some(why)) = (said[0].as_u64(), said[2].as_str()) {
+            self.report_condition_error(id, why);
+            return;
+        }
         let b = said[0].as_u64().and_then(|id| self.breakpoints.iter().find(|b| b.id == id));
         let Some((file, line)) = b.map(|b| (b.file.clone(), b.bound.unwrap_or(b.line))) else { return };
         self.event("output", json!({"category": "console", "output": format!("{}\n", said[1].as_str().unwrap_or("")), "source": {"path": file}, "line": line + 1, "data": {"breakpoint": said[0]}}));

@@ -48,6 +48,7 @@ struct Breakpoint {
     line: u64,
     condition: Value,
     log: Option<String>,
+    problem: Option<String>,
 }
 
 /// What an answer of a process is for.
@@ -393,7 +394,7 @@ impl Adapter {
         for b in p["breakpoints"].as_array().into_iter().flatten() {
             let id = self.next_breakpoint;
             self.next_breakpoint += 1;
-            list.push(Breakpoint { id, line: with_code(&source, b["line"].as_u64().unwrap_or(1)), condition: b["condition"].clone(), log: b["logMessage"].as_str().map(str::to_owned) });
+            list.push(Breakpoint { id, line: with_code(&source, b["line"].as_u64().unwrap_or(1)), condition: b["condition"].clone(), log: b["logMessage"].as_str().map(str::to_owned), problem: None });
         }
         // debugpy finds the line once the code is loaded.
         let shown: Vec<Value> = list.iter().map(|b| json!({"id": b.id, "verified": false, "line": b.line})).collect();
@@ -665,12 +666,14 @@ impl Adapter {
             }
             "output" => {
                 let said = body["output"].as_str().unwrap_or("");
-                if let Some((id, why)) = said.strip_prefix(FAILED).and_then(|l| l.split_once('\u{1}')) {
+                if let Some((id, why)) = said.trim_start().strip_prefix(FAILED).and_then(|l| l.split_once('\u{1}')) {
                     let id: u64 = id.parse().unwrap_or(0);
-                    if let Some(b) = self.breakpoints.values().flatten().find(|b| b.id == id) {
-                        let message = format!("the condition could not be evaluated at least once, which counts as not fulfilled: {why}");
-                        let b = json!({"id": id, "verified": true, "line": b.line, "message": message});
-                        self.event("breakpoint", json!({"reason": "changed", "breakpoint": b}));
+                    let why = why.trim_end();
+                    let message = format!("the condition could not be evaluated at least once, which counts as not fulfilled: {why}");
+                    if let Some(b) = self.breakpoints.values_mut().flatten().find(|b| b.id == id) {
+                        b.problem = Some(message.clone());
+                        let bp = json!({"id": id, "verified": true, "line": b.line, "message": message});
+                        self.event("breakpoint", json!({"reason": "changed", "breakpoint": bp}));
                     }
                     return;
                 }
@@ -694,10 +697,18 @@ impl Adapter {
     /// The code of a breakpoint is loaded, and debugpy knows its line.
     fn found(&mut self, id: u64, b: &Value) {
         if b["verified"] == true {
+            let mut problem = None;
             for ours in self.breakpoints.values_mut().flatten().filter(|o| o.id == id) {
                 ours.line = b["line"].as_u64().unwrap_or(ours.line);
+                if ours.problem.is_some() {
+                    problem = ours.problem.clone();
+                }
             }
-            self.event("breakpoint", json!({"reason": "changed", "breakpoint": {"id": id, "verified": true, "line": b["line"]}}));
+            let mut bp = json!({"id": id, "verified": true, "line": b["line"]});
+            if let Some(message) = problem {
+                bp["message"] = json!(message);
+            }
+            self.event("breakpoint", json!({"reason": "changed", "breakpoint": bp}));
         }
     }
 
