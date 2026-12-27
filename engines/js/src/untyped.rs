@@ -167,6 +167,54 @@ pub fn declarations(e: &Engine, p: &Value) -> Result<Vec<Value>, Value> {
     Ok(alike(e, p)?.into_iter().filter(|(_, declares)| *declares).map(|(l, _)| l).collect())
 }
 
+/// More uses of a name than this are not looked at: asking for the type of each takes too long.
+const MOST: usize = 600;
+
+/// The uses of a class's or a type's member that nothing ties to it, because the type of the value
+/// before the dot is not known.
+fn unsure(e: &Engine, p: &Value) -> Result<Vec<Value>, Value> {
+    let uri = p["textDocument"]["uri"].as_str().unwrap_or("");
+    let mut word = String::new();
+    let is_member = with_file(e, uri, |f| {
+        let at = text::offset(f.text, &p["position"]);
+        let n = node_at(f, &(at..at)).filter(|n| matches!(n.kind(), Kind::Identifier))?;
+        word = n.text().to_string();
+        let of = n.parent().filter(|of| of.name() == Some(n))?;
+        let kinds = [Kind::MethodDeclaration, Kind::PropertyDeclaration, Kind::GetAccessor, Kind::SetAccessor, Kind::MethodSignature, Kind::PropertySignature, Kind::PropertyAccessExpression];
+        kinds.contains(&of.kind()).then_some(())
+    })?;
+    if is_member.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut all = Vec::new();
+    for file in e.files_mentioning(&word) {
+        let uri = text::uri(&file);
+        let Some(source) = e.text(&uri) else { continue };
+        let found = members(&uri, &source, &word);
+        all.extend(found.iter().map(|(at, _)| json!({"uri": uri, "range": text::range(&source, *at, at + word.len())})));
+        if all.len() > MOST {
+            return Ok(Vec::new());
+        }
+    }
+    let mut out = Vec::new();
+    for l in all {
+        if definitions(e, l["uri"].as_str().unwrap_or(""), &l["range"]["start"])?.is_empty() {
+            out.push(l);
+        }
+    }
+    Ok(out)
+}
+
+/// Where the first few of some places are, for a note.
+fn some_of(e: &Engine, places: &[Value]) -> String {
+    let shown: Vec<String> = places.iter().take(5).map(|l| {
+        let path = text::path_of(l["uri"].as_str().unwrap_or("")).unwrap_or_default();
+        let path = path.strip_prefix(e.root()).unwrap_or(&path);
+        format!("{}:{}", path.display(), l["range"]["start"]["line"].as_u64().unwrap_or(0) + 1)
+    }).collect();
+    format!("{}{}", shown.join(", "), if places.len() > shown.len() { ", .." } else { "" })
+}
+
 /// Adds to the usages that TypeScript finds.
 pub fn usages(e: &Engine, p: &Value, found: &mut Vec<Value>) -> Result<(), Value> {
     let with_declarations = p["context"]["includeDeclaration"] == true;
@@ -175,6 +223,12 @@ pub fn usages(e: &Engine, p: &Value, found: &mut Vec<Value>) -> Result<(), Value
     let more = all.into_iter().filter(|(_, declares)| with_declarations || !declares).map(|(l, _)| l);
     let more: Vec<Value> = more.filter(|l| !found.iter().any(|f| same(f, l))).collect();
     if more.is_empty() {
+        let mut more = unsure(e, p)?;
+        more.retain(|l| !found.iter().any(|f| same(f, l)));
+        if !more.is_empty() {
+            let one = if more.len() == 1 { "1 more place has".to_owned() } else { format!("{} more places have", more.len()) };
+            e.note(&format!("{one} this name on a value whose type is not known: {}", some_of(e, &more)));
+        }
         return Ok(());
     }
     if nothing {
@@ -196,9 +250,16 @@ pub fn no_rename(e: &Engine, p: &Value) -> Option<Value> {
 
 /// Says that a rename leaves out what may have to change with it.
 pub fn left_alone(e: &Engine, p: &Value, edited: &[Value]) -> Result<(), Value> {
-    let more = alike(e, p)?.into_iter().filter(|(l, _)| !edited.iter().any(|k| same(k, l))).count();
+    let left = |l: &Value| !edited.iter().any(|k| same(k, l));
+    let more = alike(e, p)?.into_iter().filter(|(l, _)| left(l)).count();
     if more > 0 {
         e.note(&format!("{more} more uses of this name, on values whose type is not known, stay as they are; `semadex refs` shows them"));
+        return Ok(());
+    }
+    let mut more = unsure(e, p)?;
+    more.retain(left);
+    if !more.is_empty() {
+        e.note(&format!("{} on a value whose type is not known stay as they are: {}", if more.len() == 1 { "1 more use of this name".to_owned() } else { format!("{} more uses of this name", more.len()) }, some_of(e, &more)));
     }
     Ok(())
 }

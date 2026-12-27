@@ -18,7 +18,7 @@ mod lower;
 mod members;
 mod modules;
 mod moving;
-pub use moving::package;
+pub use moving::{module_of, normal, package};
 mod order;
 mod overloads;
 mod pattern;

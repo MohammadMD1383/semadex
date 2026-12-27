@@ -11,7 +11,7 @@ use tsrs_checker::{ContextFlags, Type, TypeFlags};
 use tsrs_core::P;
 
 /// The property that a place names, and where it is declared.
-fn property_at(f: &mut File, at: usize) -> Option<(String, Vec<Key>)> {
+pub fn property_at(f: &mut File, at: usize) -> Option<(String, Vec<Key>)> {
     let n = node_at(f, &(at..at)).filter(|n| matches!(n.kind(), Kind::Identifier | Kind::StringLiteral))?;
     let symbol = f.checker.get_symbol_at_location_exported(n)?;
     let kinds = SymbolFlags::Property | SymbolFlags::Method | SymbolFlags::Accessor;

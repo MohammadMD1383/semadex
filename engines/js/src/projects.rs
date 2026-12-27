@@ -95,10 +95,31 @@ pub fn options_of(config: &Path, fs: &Arc<dyn FS>) -> Option<P<CompilerOptions>>
     parsed?.parsed_config.compiler_options
 }
 
+/// Folders of packages, and those where tools keep what they make. Others with a dot, such as
+/// `.vitepress`, hold code.
+fn is_no_source(p: &Path) -> bool {
+    const MADE: [&str; 34] = [
+        ".git", ".hg", ".svn", ".jj", ".yarn", ".pnpm-store", ".npm", ".next", ".nuxt", ".output", ".svelte-kit", ".astro", ".vercel", ".netlify", ".wrangler",
+        ".turbo", ".nx", ".cache", ".parcel-cache", ".rollup.cache", ".docusaurus", ".angular", ".expo", ".tanstack", ".vinxi", ".react-router", ".vite", ".swc",
+        ".temp", ".tmp", ".idea", ".history", ".obsidian", ".venv",
+    ];
+    let name = |p: &Path| p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_owned();
+    let n = name(p);
+    let built = matches!(n.as_str(), "cache" | "dist" | "temp") && p.parent().is_some_and(|d| matches!(name(d).as_str(), ".vitepress" | ".vuepress"));
+    n == "node_modules" || MADE.contains(&n.as_str()) || n.starts_with(".pnp.") || built
+}
+
+/// The configs of a file in the folder that is closest to it.
+fn nearest<'a>(f: &'a Path, owners: &'a [PathBuf]) -> impl Iterator<Item = &'a PathBuf> {
+    let depth = move |o: &PathBuf| o.parent().filter(|d| f.starts_with(d)).map_or(0, |d| d.components().count());
+    let most = owners.iter().map(depth).max().unwrap_or(0);
+    owners.iter().filter(move |o| depth(o) == most)
+}
+
 fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added, Vec<PathBuf>, Vec<String>) {
     let (mut files, mut configs, mut components) = (HashMap::new(), Vec::new(), Vec::new());
     let (mut packages, mut denos) = (Vec::new(), Vec::new());
-    let walk = ignore::WalkBuilder::new(root).require_git(false).filter_entry(|e| e.file_name() != "node_modules").build();
+    let walk = ignore::WalkBuilder::new(root).hidden(false).require_git(false).filter_entry(|e| e.depth() == 0 || !is_no_source(e.path())).build();
     for e in walk.flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file())) {
         let p = e.into_path();
         if CONFIGS.iter().any(|c| p.ends_with(c)) {
@@ -226,7 +247,8 @@ impl Projects {
         }
         self.known(root);
         let files = self.files.as_ref().expect("just looked");
-        let open = files.iter().filter(|(_, owners)| !owners.iter().any(|o| self.loaded.contains(o)));
+        // A config further up may have the file as well, but not know what its imports mean.
+        let open = files.iter().filter(|(f, owners)| !nearest(f, owners).any(|o| self.loaded.contains(o)));
         let mut out: Vec<PathBuf> = open
             .filter(|(f, _)| std::fs::read_to_string(f).is_ok_and(|t| mentions(&t, word, whole) && (alone || !self.is_alone(root, f, &t))))
             .map(|(f, _)| f.clone())
@@ -271,7 +293,7 @@ impl Projects {
         }
         self.known(root);
         let files = self.files.as_ref().expect("just looked");
-        let open: Vec<&PathBuf> = files.iter().filter(|(_, owners)| !owners.iter().any(|o| self.loaded.contains(o))).map(|(f, _)| f).collect();
+        let open: Vec<&PathBuf> = files.iter().filter(|(f, owners)| !nearest(f, owners).any(|o| self.loaded.contains(o))).map(|(f, _)| f).collect();
         if open.is_empty() {
             return Vec::new();
         }
@@ -339,7 +361,13 @@ impl Projects {
     }
 
     pub fn is_loaded(&self, file: &Path) -> bool {
-        self.owners(file).iter().any(|o| self.loaded.contains(o))
+        nearest(file, self.owners(file)).any(|o| self.loaded.contains(o))
+    }
+
+    /// After a file was opened: tsrs has the projects of its own configs now, or will not take them.
+    pub fn opened(&mut self, file: &Path) {
+        let own: Vec<PathBuf> = nearest(file, self.owners(file)).cloned().collect();
+        self.loaded.extend(own);
     }
 
     pub fn loaded(&mut self, config: &Path) {
