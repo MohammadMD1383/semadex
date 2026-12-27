@@ -12,6 +12,7 @@ use crate::flow::{Flow, Knows, Spot};
 use crate::history;
 use crate::memory;
 use crate::missed;
+use crate::taken;
 use crate::libraries::{self, Question};
 use crate::new_test;
 use crate::plugin::{CoreTask, Coverage};
@@ -1944,6 +1945,7 @@ impl Call<'_> {
         };
         let mut edit = Merged::default();
         let own = ask(&s, &p, &to)?;
+        taken::refuse(self.ws, &s, &own, &to)?;
         let leaves = |edits: &Value| {
             let line = |(uri, edits): (Value, &Value)| {
                 let path = uri.as_str().and_then(text::path_of).map(|p| self.ws.real(p));

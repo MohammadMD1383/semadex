@@ -309,22 +309,33 @@ impl Session {
 
     /// Runs `ask` while the engine sees `draft` in place of the file on disk.
     pub fn with_draft<T>(&self, p: &Path, draft: &str, ask: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.open(p)?;
-        // Held throughout, so no other query sees the draft.
+        self.with_drafts(&[(p, draft)], ask)
+    }
+
+    /// The same for several files, of which each is named once.
+    pub fn with_drafts<T>(&self, drafts: &[(&Path, &str)], ask: impl FnOnce() -> Result<T>) -> Result<T> {
+        for (p, _) in drafts {
+            self.open(p)?;
+        }
+        // Held throughout, so no other query sees the drafts.
         let mut f = self.files.lock().unwrap();
-        let Some(doc) = f.open.get_mut(p) else { return Err(Error::internal("the file was closed meanwhile")) };
-        let mut show = |t: &str| {
+        if !drafts.iter().all(|(p, _)| f.open.contains_key(*p)) {
+            return Err(Error::internal("a file was closed meanwhile"));
+        }
+        let mut show = |p: &Path, t: &str| {
+            let doc = f.open.get_mut(p).expect("looked at above");
             doc.version += 1;
+            t.clone_into(&mut doc.text);
             self.client.notify(
                 "textDocument/didChange",
                 json!({"textDocument": {"uri": text::uri(p), "version": doc.version}, "contentChanges": [{"text": t}]}),
             )
         };
-        show(draft)?;
-        let answer = ask();
-        let original = read(p)?;
-        show(&original)?;
-        doc.text = original;
+        let shown = drafts.iter().try_for_each(|(p, t)| show(p, t));
+        let answer = shown.and_then(|()| ask());
+        // Every file is put back, also if one can't be read any more.
+        let back: Vec<Result<()>> = drafts.iter().map(|(p, _)| show(p, &read(p)?)).collect();
+        back.into_iter().collect::<Result<()>>()?;
         answer
     }
 
