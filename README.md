@@ -356,8 +356,7 @@ out, and so are test cases that the settings of ESLint or Prettier ignore and no
   and `.finally` that a function returns to `await`. They refuse what would change the program. In rare cases, mostly where a type was inferred from its surroundings,
   the result needs a type annotation; `check` shows where.
 - Quick fixes exist for about 90 errors. Of those that TypeScript 6 had, these are left out: installing
-  types for a package and changing `tsconfig.json` (the error says what to do), `@override` comments,
-  a getter for an inherited property, `super` properties, and hints that are not errors.
+  types for a package and changing `tsconfig.json` (the error says what to do), `@override` comments, and hints that are not errors.
 - Every script in `package.json` is a task, next to `install`, `packages`, `outdated` and `audit`.
   Those of a package in a monorepo run as `semadex run packages/a:test`.
 - `check` warns about packages that are used but not named in `package.json`; `run unused` lists named

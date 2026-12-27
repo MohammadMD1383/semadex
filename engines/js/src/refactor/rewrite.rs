@@ -515,7 +515,7 @@ fn conditional(f: &mut File, n: P<Node>) -> Option<Result<Vec<Edit>, Refusal>> {
 
 // Accessors
 
-fn accessors(f: &mut File, p: P<Node>) -> Result<Vec<Edit>, Refusal> {
+pub fn accessors(f: &mut File, p: P<Node>) -> Result<Vec<Edit>, Refusal> {
     let name = p.name().ok_or("it has no name")?;
     let class = p.parent().ok_or("it is in no class")?;
     if name.kind() != Kind::Identifier {
@@ -537,7 +537,7 @@ fn accessors(f: &mut File, p: P<Node>) -> Result<Vec<Edit>, Refusal> {
     }
     // An accessor can't take the place of a property of the parent.
     let of_class = f.checker.get_type_at_location(class);
-    if f.checker.get_base_types_exported(of_class).iter().any(|b| f.checker.get_property_of_type_exported(*b, &field).is_some() || f.checker.get_property_of_type_exported(*b, text).is_some()) {
+    if f.checker.get_base_types_exported(of_class).iter().any(|b| f.checker.get_property_of_type_exported(*b, &field).is_some() || f.checker.get_property_of_type_exported(*b, text).is_some_and(|s| !s.flags().intersects(ast::SymbolFlags::Accessor))) {
         return Err("the parent class has this property too".into());
     }
     if p.type_node().is_some_and(|t| f.slice(t).starts_with("unique ")) {

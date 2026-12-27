@@ -704,6 +704,18 @@ fn overloads_become_one_signature() {
     assert!(refused.contains("line 2 returns something else"), "{refused}");
 }
 
+#[test]
+fn what_a_parent_class_has_in_another_form_can_be_repaired() {
+    let mut e = Engine::on(&[("a.ts", "class A {\n  n = 1;\n  get v() { return 1; }\n  set v(x: number) {}\n}\nexport class B extends A {\n  v = 3;\n  f() { return super.n; }\n}\n")]);
+    for (name, title) in [("v = 3", "Convert to getter and setter"), ("n; }", "Read it from `this`")] {
+        let p = e.at("textDocument/diagnostic", "a.ts", name, json!({}));
+        let line = if name == "n; }" { 7 } else { 6 };
+        let d = p["items"].as_array().unwrap().iter().find(|d| d["range"]["start"]["line"] == line).unwrap().clone();
+        let offers = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": e.uri("a.ts")}, "range": d["range"], "context": {"diagnostics": [d]}}));
+        assert!(offers.as_array().unwrap().iter().any(|o| o["title"] == title && o["kind"] == "quickfix"), "{offers}");
+    }
+}
+
 /// Issue 286.
 #[test]
 fn callers_of_a_constructor_are_those_of_super_too() {
