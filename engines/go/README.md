@@ -27,7 +27,7 @@ at build time. No copy of gopls is kept here:
 | `golang/semadex_graph.go`, `server/semadex_tasks.go` | What uses what in the whole project, for `run unused` and `run affected-tests`. In doubt it takes something as used. |
 | `server/semadex_tests.go`, `server/semadex_coverage.go` | `run tests` and `run coverage`, by way of `go test` |
 | `server/semadex_api.go`, `golang/semadex_library_uses.go` | `run api-diff`, with golang.org/x/exp/apidiff |
-| `golang/semadex_extract.go` | An extracted function doesn't give back what is the same in every return with an error |
+| `golang/semadex_extract.go` | An extracted function doesn't give back what is the same in every return with an error, gets the type parameters it needs, and declares constants without a type again |
 | `golang/semadex_shape.go`, `server/semadex_shape.go` | `run find` and `run replace`: patterns are Go code with placeholders, compared with syntax trees and types. The result of a replacement is compiled before it is shown. |
 | `golang/semadex_dependencies.go`, `server/semadex_dependencies.go` | `run dependencies` |
 | `golang/semadex_template.go`, `server/semadex_template.go` | Templates. It follows `*template.Template` values through the program to learn which files make up a set and what type of data each gets. What it can't follow gives no error. |
@@ -49,6 +49,8 @@ at build time. No copy of gopls is kept here:
 | `server/semadex_bazel.go`, `cache/semadex_bazel.go` | Finds projects that only Bazel can list, and asks rules_go's driver for programs too, which `./...` leaves out |
 | `analysis/unclosed` | Finds what is opened and not closed on every path |
 | `analysis/failed` | Finds uses of results that are nil because the call failed. It knows of other functions only what they return with an error and which arguments they can't do without |
+| `analysis/testsignature` | Finds tests with parameters or results that `go test` refuses, which compile all the same |
+| `server/semadex_completion.go` | Completion where the rest of a line is not written yet: the next lines are no part of it |
 | `golang/semadex_flow.go` | What changes where: whether a new function would lose a change, and whether an expression or an argument has the same value in its new place |
 | `golang/semadex_inline.go` | Inlining a variable takes the variable away with its only use, and refuses where that changes what happens |
 | `cache/semadex_index.go` | Deletes old lists of the module cache, which gopls leaves behind with every new library |

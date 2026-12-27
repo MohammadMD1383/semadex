@@ -38,6 +38,7 @@ type SemadexShape struct {
 	names   map[string]bool   // placeholders of the pattern
 	words   []string          // that a file with a match has
 	fixed   map[string]string // name in the pattern -> path of the package it means
+	gaps    []*shapeGap       // what the new code has as the pattern has it
 }
 
 // shapeCode is Go code with placeholders, which are identifiers with one of the prefixes.
@@ -99,6 +100,9 @@ func encodeShape(src string) (string, map[string]string, error) {
 			if i < len(src) && src[i] == '*' {
 				prefix = manyPrefix
 				i++
+			} else if strings.HasPrefix(src[i:], "$$") { // as for other languages
+				prefix = manyPrefix
+				i += 2
 			}
 			rest := src[i:]
 			braces := strings.HasPrefix(rest, "{")
@@ -278,8 +282,104 @@ func SemadexNewShape(pattern string, to *string) (*SemadexShape, error) {
 		} else if missing != "" {
 			return nil, fmt.Errorf("`$%s` is in the new code but not in the pattern", missing)
 		}
+		of := p.gaps()
+		for _, g := range s.to.gaps() {
+			if slices.ContainsFunc(of, func(o *shapeGap) bool {
+				return o.before == g.before && o.after == g.after && slices.Equal(o.code, g.code)
+			}) {
+				s.gaps = append(s.gaps, g)
+			}
+		}
 	}
 	return s, nil
+}
+
+// A shapeGap is the code between two placeholders, or before the first or after the last. Where the
+// new code has the same as the pattern, what the file has there stays: its lines and comments too.
+type shapeGap struct {
+	before, after string // names of placeholders, or ""
+	start, end    int    // offsets
+	code          []string
+}
+
+func (s *shapeCode) gaps() (out []*shapeGap) {
+	g := &shapeGap{start: s.from}
+	end := func(name string, at int) {
+		g.after, g.end, g.code = name, at, codeTokens(s.text[g.start:at])
+		out = append(out, g)
+	}
+	for _, id := range s.placeholders() {
+		name, _, _ := shapeName(id)
+		end(name, int(id.Pos())-s.base)
+		g = &shapeGap{before: name, start: int(id.End()) - s.base}
+	}
+	end("", s.to)
+	return out
+}
+
+func (s *shapeCode) placeholders() (out []*ast.Ident) {
+	for _, n := range s.nodes() {
+		ast.Inspect(n, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				if _, _, ok := shapeName(id); ok {
+					out = append(out, id)
+				}
+			}
+			return true
+		})
+	}
+	slices.SortFunc(out, func(a, b *ast.Ident) int { return cmp.Compare(a.Pos(), b.Pos()) })
+	return slices.Compact(out)
+}
+
+// codeTokens returns the tokens of a piece of code, but not those that depend on its lines.
+func codeTokens(text string) (out []string) {
+	var sc scanner.Scanner
+	fset := token.NewFileSet()
+	sc.Init(fset.AddFile("", -1, len(text)), []byte(text), func(token.Position, string) {}, 0)
+	for {
+		_, tok, lit := sc.Scan()
+		switch {
+		case tok == token.EOF:
+			return out
+		case tok == token.SEMICOLON && lit == "\n":
+			continue
+		case (tok == token.RPAREN || tok == token.RBRACE || tok == token.RBRACK) && len(out) > 0 && out[len(out)-1] == ",":
+			out = out[:len(out)-1]
+		}
+		if lit == "" || tok == token.SEMICOLON {
+			lit = tok.String()
+		}
+		out = append(out, lit)
+	}
+}
+
+// kept returns the places in the file of the gaps that stay as they are there.
+func (s *SemadexShape) kept(f *changeFile, m *shapeMatch) map[*shapeGap][2]token.Pos {
+	out := make(map[*shapeGap][2]token.Pos)
+	for _, g := range s.gaps {
+		start, end := m.start, m.end
+		if g.before != "" {
+			_, start = m.binds[g.before].extent()
+		}
+		if g.after != "" {
+			end, _ = m.binds[g.after].extent()
+		}
+		if start.IsValid() && end.IsValid() && start <= end && slices.Equal(codeTokens(f.source(start, end)), g.code) {
+			out[g] = [2]token.Pos{start, end}
+		}
+	}
+	return out
+}
+
+// extent returns where the code starts and ends, if it is in one place.
+func (b *bound) extent() (start, end token.Pos) {
+	if b != nil && b.start.IsValid() {
+		return b.start, b.end
+	} else if b != nil && len(b.nodes) == 1 {
+		return b.nodes[0].Pos(), b.nodes[0].End()
+	}
+	return token.NoPos, token.NoPos
 }
 
 // Wanted reports whether a file can have a match.
@@ -932,15 +1032,24 @@ func (s *SemadexShape) searchFile(ctx context.Context, snapshot *cache.Snapshot,
 		if s.to == nil || refused != "" {
 			continue
 		}
+		kept := s.kept(f, m)
+		inGap := func(g *ast.CommentGroup) bool {
+			for _, at := range kept {
+				if at[0] <= g.Pos() && g.End() <= at[1] {
+					return true
+				}
+			}
+			return false
+		}
 		for _, g := range pgf.File.Comments {
-			if g.Pos() >= m.start && g.End() <= m.end && !m.keeps(g) {
+			if g.Pos() >= m.start && g.End() <= m.end && !m.keeps(g) && !inGap(g) {
 				out[i].Refused = "a comment in it would be lost"
 			}
 		}
 		if out[i].Refused != "" {
 			continue
 		}
-		text, err := r.write(m)
+		text, err := r.write(m, kept)
 		if err != nil {
 			out[i].Refused = err.Error()
 			continue
@@ -1076,7 +1185,7 @@ type shapePiece struct {
 	text       func() string
 }
 
-func (r *shapeWriter) write(m *shapeMatch) (func() string, error) {
+func (r *shapeWriter) write(m *shapeMatch, kept map[*shapeGap][2]token.Pos) (func() string, error) {
 	to := r.shape.to
 	var pieces []shapePiece
 	put := func(start, end token.Pos, text func() string) {
@@ -1084,8 +1193,32 @@ func (r *shapeWriter) write(m *shapeMatch) (func() string, error) {
 	}
 	fixed := func(s string) func() string { return func() string { return s } }
 	own := r.f.pkg.Types()
+	for g, at := range kept {
+		if g.start < g.end || at[0] < at[1] {
+			pieces = append(pieces, shapePiece{g.start, g.end, fixed(r.f.source(at[0], at[1]))})
+		}
+	}
+	stays := func(at int) bool {
+		for g := range kept {
+			if g.start <= at && at < g.end {
+				return true
+			}
+		}
+		return false
+	}
+	around := func(start, end int) bool { // what is around a placeholder stays
+		before, after := false, false
+		for g := range kept {
+			before = before || g.end == start
+			after = after || g.start == end
+		}
+		return before && after
+	}
 	var failed error
 	name := func(id *ast.Ident, end token.Pos, member string) {
+		if stays(int(id.Pos()) - to.base) {
+			return
+		}
 		// A name of the pattern means the same here; another is what it is in the file.
 		if p := m.means[id.Name]; p != nil {
 			prefix := ""
@@ -1134,6 +1267,8 @@ func (r *shapeWriter) write(m *shapeMatch) (func() string, error) {
 				switch p := parent.(type) {
 				case *ast.CallExpr:
 					alone = len(p.Args) == 1 && p.Args[0] == id
+				case *ast.CompositeLit:
+					alone = len(p.Elts) == 1 && p.Elts[0] == id
 				case *ast.ExprStmt:
 					block, ok := stack[max(0, len(stack)-3)].(*ast.BlockStmt)
 					alone = ok && len(block.List) == 1
@@ -1143,7 +1278,14 @@ func (r *shapeWriter) write(m *shapeMatch) (func() string, error) {
 						failed = errors.New("arguments with `...` have to be the last")
 					}
 				}
-				put(id.Pos(), id.End(), func() string { return r.bound(b, parent, id, alone) })
+				put(id.Pos(), id.End(), func() string {
+					if before, after := int(id.Pos())-to.base, int(id.End())-to.base; around(before, after) {
+						if from, end := b.extent(); from.IsValid() && !r.replaced(b) {
+							return r.text(from, end)
+						}
+					}
+					return r.bound(b, parent, id, alone)
+				})
 				return true
 			}
 			switch p := parent.(type) {
@@ -1169,7 +1311,7 @@ func (r *shapeWriter) write(m *shapeMatch) (func() string, error) {
 	if failed != nil {
 		return nil, failed
 	}
-	slices.SortFunc(pieces, func(a, b shapePiece) int { return cmp.Compare(a.start, b.start) })
+	slices.SortFunc(pieces, func(a, b shapePiece) int { return cmp.Or(cmp.Compare(a.start, b.start), cmp.Compare(a.end, b.end)) })
 	return sync.OnceValue(func() string {
 		var out strings.Builder
 		at := to.from
@@ -1189,8 +1331,8 @@ func (r *shapeWriter) write(m *shapeMatch) (func() string, error) {
 			out.WriteString(text)
 		}
 		out.WriteString(to.text[at:to.to])
-		text := out.String()
-		if e, ok := m.node.(ast.Expr); ok && r.shape.pattern.expr != nil && needsParens(r.top(e), m.parent, e) {
+		text := strings.TrimRight(out.String(), " \t") // `return $*a` of nothing
+		if e, ok := m.node.(ast.Expr); ok && r.shape.pattern.expr != nil && needsParens(r.top(e), m.parent, e) && !sameLit(e, r.top(e)) {
 			text = "(" + text + ")"
 		}
 		return text
@@ -1235,6 +1377,22 @@ func (r *shapeWriter) bound(b *bound, parent ast.Node, at ast.Expr, alone bool) 
 		return strings.Join(all, ", ")
 	}
 	return strings.TrimSpace(r.text(b.start, b.end))
+}
+
+// sameLit reports whether both are composite literals, so one can stand where the other did.
+func sameLit(e, to ast.Expr) bool {
+	_, was := e.(*ast.CompositeLit)
+	_, is := to.(*ast.CompositeLit)
+	return was && is
+}
+
+// replaced reports whether the code of a placeholder is itself a match, so it can need other parentheses.
+func (r *shapeWriter) replaced(b *bound) bool {
+	if len(b.nodes) != 1 {
+		return false
+	}
+	e, ok := b.nodes[0].(ast.Expr)
+	return ok && r.top(e) != ast.Unparen(e)
 }
 
 // text returns code with the matches in it replaced, also if it is one itself. It does what

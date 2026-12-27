@@ -251,12 +251,17 @@ pub fn run(ws: &Workspace, p: &Value) -> Result<Value> {
         }
         "break" | "clear" => {
             let given = breakpoints(ws, p)?;
-            if given.is_empty() {
+            let all = given.is_empty() && action == "clear";
+            if given.is_empty() && !all {
                 return Err(Error::usage("`at` is missing"));
             }
             let mut files: Vec<PathBuf> = Vec::new();
             {
                 let mut s = program.shared.state();
+                if all {
+                    files = s.breakpoints.drain(..).map(|b| b.file).collect();
+                    files.dedup();
+                }
                 for b in given {
                     s.breakpoints.retain(|o| o.file != b.file || o.line != b.line);
                     if !files.contains(&b.file) {

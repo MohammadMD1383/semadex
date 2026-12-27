@@ -301,6 +301,41 @@ fn runs(e: &syn::Expr) -> bool {
     v.runs
 }
 
+/// Whether the program could do something else if two expressions changed places.
+pub fn order_matters(a: &str, b: &str) -> bool {
+    let (Ok(a), Ok(b)) = (syn::parse_str::<syn::Expr>(a), syn::parse_str::<syn::Expr>(b)) else { return true };
+    match (runs(&a), runs(&b)) {
+        (false, false) => false,
+        (true, true) => true,
+        (true, false) => touched_in(&a).iter().any(|n| names_in(&b).contains(n)),
+        (false, true) => touched_in(&b).iter().any(|n| names_in(&a).contains(n)),
+    }
+}
+
+/// Variables that an expression could change: what it calls methods of, borrows as `&mut` or assigns to.
+fn touched_in(e: &syn::Expr) -> Vec<String> {
+    struct Touched(Vec<String>);
+    impl<'a> Visit<'a> for Touched {
+        fn visit_expr(&mut self, e: &'a syn::Expr) {
+            match e {
+                syn::Expr::MethodCall(m) if method_runs(m) => self.0.extend(names_in(&m.receiver)),
+                syn::Expr::Reference(r) if r.mutability.is_some() => self.0.extend(names_in(&r.expr)),
+                syn::Expr::Assign(a) => self.0.extend(names_in(&a.left)),
+                syn::Expr::Binary(b) if is_assigning(&b.op) => self.0.extend(names_in(&b.left)),
+                syn::Expr::Macro(m) => self.0.extend(m.mac.tokens.clone().into_iter().filter_map(|t| match t {
+                    TokenTree::Ident(i) => Some(i.to_string()),
+                    _ => None,
+                })),
+                _ => {}
+            }
+            visit::visit_expr(self, e);
+        }
+    }
+    let mut v = Touched(Vec::new());
+    v.visit_expr(e);
+    v.0
+}
+
 fn call_runs(c: &syn::ExprCall) -> bool {
     let syn::Expr::Path(p) = &*c.func else { return true };
     let Some(last) = p.path.segments.last() else { return true };

@@ -66,7 +66,11 @@ func (s *server) semadexActions(ctx context.Context, snapshot *cache.Snapshot, f
 		case a.Kind == settings.GoToggleCompilerOptDetails || a.Kind == settings.GoplsDragonSlayer || a.Kind == settings.GoplsDocFeatures:
 		case a.Edit != nil:
 			a.Command = nil
-			out = append(out, a)
+			if ok, err := s.sound(ctx, snapshot, &a); err != nil {
+				return nil, err
+			} else if ok {
+				out = append(out, a)
+			}
 		case a.Data != nil:
 			var cmd protocol.Command
 			if err := protocol.UnmarshalJSON(*a.Data, &cmd); err != nil {
@@ -99,6 +103,28 @@ func (s *server) semadexActions(ctx context.Context, snapshot *cache.Snapshot, f
 		}
 	}
 	return out, nil
+}
+
+// sound reports whether the fix for a piece of advice leaves code that compiles, after it has corrected
+// the imports if need be. An analyzer only looks at the place itself. A fix for an error may be one of
+// several that are needed.
+func (s *server) sound(ctx context.Context, snapshot *cache.Snapshot, a *protocol.CodeAction) (bool, error) {
+	if a.Kind != protocol.QuickFix || a.Edit == nil || len(a.Diagnostics) == 0 ||
+		slices.ContainsFunc(a.Diagnostics, func(d protocol.Diagnostic) bool { return d.Severity == protocol.SeverityError }) {
+		return true, nil
+	}
+	changes := a.Edit.DocumentChanges
+	if len(changes) == 0 || slices.ContainsFunc(changes, func(c protocol.DocumentChange) bool {
+		return c.TextDocumentEdit == nil || !strings.HasSuffix(c.TextDocumentEdit.TextDocument.URI.Path(), ".go")
+	}) || golang.SemadexVerify(ctx, snapshot, changes) == nil {
+		return true, ctx.Err()
+	}
+	changes, err := golang.SemadexRepair(ctx, snapshot, slices.Clone(changes))
+	if err != nil || golang.SemadexVerify(ctx, snapshot, changes) != nil {
+		return false, ctx.Err()
+	}
+	a.Edit = protocol.NewWorkspaceEdit(changes...)
+	return true, nil
 }
 
 // refusal shows a reason with the project's own paths.

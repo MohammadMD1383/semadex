@@ -1068,7 +1068,11 @@ impl Graph {
         if other > 0 {
             e.left_out(&format!("{other} items are for features or platforms that are off here, so nothing is said about them"));
         }
-        let broken = e.never_built();
+        let off = e.never_built(true);
+        if !off.is_empty() {
+            e.left_out(&format!("what {} use is not known, because features they need are off.{}", off.join(", "), crate::builds::COVER));
+        }
+        let broken = e.never_built(false);
         if !broken.is_empty() {
             e.left_out(&format!(
                 "what {} use is not known, because they never compiled; `check --all` tells the errors",

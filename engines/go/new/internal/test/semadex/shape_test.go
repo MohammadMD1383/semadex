@@ -405,3 +405,51 @@ no new errors`},
 		}
 	})
 }
+
+// What the new code has as the pattern has it stays as it is in the file.
+func TestReplaceKeepsLines(t *testing.T) {
+	const files = `
+-- go.mod --
+module example.com/m
+
+go 1.26
+-- a.go --
+package a
+
+import "log"
+
+func f(xs []int, ok bool) (int, string) {
+	log.Printf( // tell
+		"%v",
+		xs, // all
+	)
+	if ok { // fine
+		return (1), "a" + // first
+			"b"
+	}
+	for _, x := range [1]int{
+		2,
+	} {
+		_ = x
+	}
+	return 0, ""
+}
+
+func g() { return }
+`
+	Run(t, files, func(t *testing.T, env *Env) {
+		before := env.ReadWorkspaceFile("a.go")
+		for _, same := range []string{"$x.$f($$$a)", "if $c { $*b }", "$a + $b", "return $*a", "$t{$*e}", "for $k, $i := range $x { $*b }", "$f($*a)"} {
+			shapeText(t, env, "replace", same, same, "--apply")
+			if got := env.ReadWorkspaceFile("a.go"); got != before {
+				t.Fatalf("%s: got\n%s", same, got)
+			}
+		}
+		shapeText(t, env, "replace", "log.Printf($*a)", "log.Panicf($*a)", "--apply")
+		shapeText(t, env, "replace", "if $c { $*b }", "if !$c { $*b }", "--apply")
+		want := strings.NewReplacer("Printf", "Panicf", "if ok", "if !ok").Replace(before)
+		if got := env.ReadWorkspaceFile("a.go"); got != want {
+			t.Errorf("got\n%s", got)
+		}
+	})
+}
