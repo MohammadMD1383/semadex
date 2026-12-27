@@ -319,9 +319,29 @@ pub fn add_edit(edit: &mut Value, uri: &str, change: Value) {
 }
 
 pub fn rename(e: &Engine, p: &Value) -> Answer {
+    let declared = crate::properties::declared(e, p);
+    let p = declared.as_ref().unwrap_or(p);
     let mut edit = renamed(e, p).map_err(|why| crate::untyped::no_rename(e, p).unwrap_or(why))?;
     crate::components::rename(e, p, &mut edit)?;
     if !edit.is_null() {
+        for l in crate::overrides::of(e, p, true).iter().skip(1) {
+            let of = json!({"textDocument": {"uri": l["uri"]}, "position": l["range"]["start"], "newName": p["newName"]});
+            for (uri, more) in lists(&renamed(e, &of)?) {
+                let known = edited(&edit);
+                for t in more.into_iter().filter(|t| !known.iter().any(|k| same(k, &json!({"uri": uri, "range": t["range"]})))) {
+                    add_edit(&mut edit, &uri, t);
+                }
+            }
+        }
+        for l in crate::properties::missing(e, p, &edited(&edit))? {
+            let uri = l["uri"].as_str().unwrap_or("");
+            let mut new = p["newName"].as_str().unwrap_or("").to_owned();
+            if l["short"] == true {
+                let source = e.text(uri).unwrap_or_default();
+                new = format!("{new}: {}", text::word_at(&source, text::offset(&source, &l["range"]["start"])));
+            }
+            add_edit(&mut edit, uri, json!({"range": l["range"], "newText": new}));
+        }
         for l in crate::keyed::missing(e, p, &edited(&edit))? {
             add_edit(&mut edit, l["uri"].as_str().unwrap_or(""), json!({"range": l["range"], "newText": p["newName"]}));
         }
@@ -383,7 +403,10 @@ fn renamed(e: &Engine, p: &Value) -> Answer {
         return Ok(edit);
     }
     keep_offered(e, p, &mut edit)?;
-    let mut more = crate::through::missing(e, p, &edited(&edit))?;
+    // `import { a }` renamed at one of its uses is `import { a as b }`: only this file changes.
+    let first = edited(&edit);
+    let at = definitions(e, p["textDocument"]["uri"].as_str().unwrap_or(""), &p["position"])?;
+    let mut more = if at.iter().any(|d| first.iter().any(|n| same(n, d))) { crate::through::missing(e, p, &first)? } else { Vec::new() };
     let (word, declared) = declared_in_js(e, p)?.unwrap_or_default();
     // Only `exports.name = ...`. For `module.exports = { name }` tsrs keeps the exported name.
     // And not for a variable that takes the name out of the module, which is renamed alone.

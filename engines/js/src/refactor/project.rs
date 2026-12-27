@@ -99,7 +99,14 @@ pub struct Usages {
 pub fn usages(e: &Engine, uri: &str, position: &Value) -> Result<Usages, Value> {
     let p = json!({"textDocument": {"uri": uri}, "position": position, "context": {"includeDeclaration": true}});
     e.load_projects_around(&p);
-    let found = commonjs::references(e, &p)?;
+    let mut found = commonjs::references(e, &p)?;
+    if let Some(all) = found.as_array_mut() {
+        for l in crate::overrides::of(e, &p, true).iter().skip(1) {
+            let p = json!({"textDocument": {"uri": l["uri"]}, "position": l["range"]["start"], "context": {"includeDeclaration": true}});
+            all.extend(commonjs::references(e, &p)?.as_array().into_iter().flatten().cloned());
+        }
+        all.extend(crate::properties::missing(e, &p, all)?);
+    }
     let mut files: Vec<(String, Vec<Value>)> = Vec::new();
     for l in found.as_array().into_iter().flatten() {
         let u = l["uri"].as_str().unwrap_or("");

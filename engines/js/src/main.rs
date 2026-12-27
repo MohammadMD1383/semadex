@@ -28,9 +28,11 @@ mod moves;
 mod node_types;
 mod outline;
 mod packages;
+mod overrides;
 mod pnp;
 mod profile;
 mod projects;
+mod properties;
 mod refactor;
 mod renamed;
 mod search;
@@ -321,7 +323,8 @@ impl Engine {
             }
             "textDocument/implementation" => {
                 self.load_projects_around(p);
-                implementations::answer(self, p)
+                let same = overrides::of(self, p, false);
+                if same.len() > 1 { Some(Ok(same.into())) } else { implementations::answer(self, p) }
             }
             "textDocument/references" => {
                 let p = &self.on_name(p);
@@ -430,11 +433,17 @@ impl Engine {
 
     fn usages(&self, p: &Value) -> Answer {
         let left = untyped::canonical(self, p);
+        let left = left.or_else(|| properties::declared(self, p));
         let p = left.as_ref().unwrap_or(p);
         let mut found = commonjs::references(self, p)?;
         if let Some(all) = found.as_array_mut() {
             siblings::retain(self, p, all, |l| (l["uri"].as_str().unwrap_or("").to_owned(), l["range"].clone()));
             outline::without_closing_tags(self, all);
+            let mut more = properties::missing(self, p, all)?;
+            more.iter_mut().filter_map(Value::as_object_mut).for_each(|l| {
+                l.remove("short");
+            });
+            all.extend(more);
             untyped::usages(self, p, all)?;
             components::usages(self, p, all)?;
             let more = keyed::missing(self, p, all)?;

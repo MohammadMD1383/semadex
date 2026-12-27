@@ -484,6 +484,13 @@ struct Files {
     /// Imports that the new file needs, and the code.
     imports: Vec<String>,
     code: String,
+    /// Names in it that mean something global.
+    global: Vec<&'static str>,
+}
+
+/// The names that mean something global here.
+fn global(f: &File, facts: &Facts) -> Vec<&'static str> {
+    facts.uses.iter().filter(|u| u.node.kind() == Kind::Identifier && scope::declarations(f, u.symbol).next().is_none()).map(|u| u.node.text()).collect()
 }
 
 /// Adds `export` to declarations that have none.
@@ -579,7 +586,16 @@ pub fn take_imports(f: &mut File, statements: &[P<Node>], l: &Leaving) -> Result
             let Some(symbol) = f.checker.get_symbol_at_location_exported(n) else { continue };
             let react = n.text() == "React";
             let needed = l.inside.of_symbol(symbol).next().is_some() || react && l.jsx;
-            if !needed {
+            // By way of a file that passes it on: the code comes to where it is declared.
+            let declared = f.checker.skip_alias(symbol);
+            let home = needed
+                && declared.name() == n.text()
+                && declared.declarations().first().and_then(|d| ast::get_source_file_of_node(*d)).is_some_and(|x| Path::new(x.file_name()) == l.new)
+                && !resolves_to(f, s.as_import_declaration().module_specifier, l.new);
+            if home && !f.js && !l.listed.contains(&n.text()) && l.outside.of_symbol(symbol).next().is_none() {
+                unused.push(i);
+            }
+            if home || !needed {
                 unneeded.push(i);
             } else if !f.js && !react && !l.listed.contains(&n.text()) && l.outside.of_symbol(symbol).next().is_none() {
                 unused.push(i);
@@ -779,7 +795,7 @@ fn split(f: &mut File, moved: &Moved, new: &Path, keep: bool, exists: bool) -> R
         }
         new_file += &format!("{}\n", code.trim_end());
     }
-    Ok(Files { new_file, old: edits, imports, code })
+    Ok(Files { new_file, old: edits, imports, code, global: global(f, &inside) })
 }
 
 /// `./a` as seen from another folder.
@@ -844,9 +860,7 @@ pub fn add_imports(f: &mut File, imports: &[String], edits: &mut Vec<Edit>) -> R
                 left.push(s);
                 continue;
             }
-            let same = same.is_some();
-            let own_name = own.iter().any(|s| declared_names(*s).iter().any(|d| d.text() == local));
-            if !same && !own_name {
+            if same.is_none() {
                 return Err(format!("`{local}` means something else in that file"));
             }
         }
@@ -891,6 +905,13 @@ fn receive(f: &mut File, names: &[(String, bool)], old: &Path, parts: &Files) ->
         if imported.is_some() && !from_old {
             return Err(format!("`{n}` already means something in that file"));
         }
+    }
+    if let Some(n) = parts.global.iter().find(|n| !f.name_is_free(n, &[file])) {
+        return Err(format!("`{n}` means something else in that file"));
+    }
+    let (here_used, _) = uses(f, &own);
+    if let Some(n) = global(f, &here_used).into_iter().find(|n| names.iter().any(|(name, _)| name == n)) {
+        return Err(format!("that file uses the `{n}` that is there everywhere"));
     }
     add_imports(f, &parts.imports, &mut edits)?;
     // `class A extends B` needs the `B` that comes to stand above it.

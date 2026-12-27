@@ -112,6 +112,14 @@ impl Engine {
         self.ask(method, p)
     }
 
+    /// A file after an edit of several.
+    fn applied(&self, file: &str, edit: &Value) -> String {
+        let source = std::fs::read_to_string(self.root.join(file)).unwrap();
+        let uri = self.uri(file);
+        let of_file = edit["documentChanges"].as_array().into_iter().flatten().find(|c| c["textDocument"]["uri"] == uri).map(|c| &c["edits"]);
+        of_file.or_else(|| edit["changes"].get(&uri)).map_or(source.clone(), |edits| applied(&source, edits))
+    }
+
     /// `file:line` of locations or hierarchy items.
     fn places(&self, v: &Value) -> Vec<String> {
         let root = self.uri("");
@@ -3343,4 +3351,86 @@ fn a_name_with_a_type_that_names_it_too_has_offers() {
     let at = json!({"line": 1, "character": 6});
     let r = e.ask("textDocument/codeAction", json!({"textDocument": {"uri": e.uri("a.ts")}, "range": {"start": at, "end": at}, "context": {"diagnostics": []}}));
     assert!(!r.as_array().unwrap().is_empty());
+}
+
+#[test]
+fn properties_of_literals_that_a_call_gives_back() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true}}"#),
+        ("a.ts", "export interface Row { size: number; id: string }\n\
+                  export function rows(all: string[]): Row[] {\n  return all.map(id => ({ size: id.length, id }));\n}\n"),
+    ]);
+    let r = e.at("textDocument/references", "a.ts", "size", json!({"context": {"includeDeclaration": false}}));
+    assert_eq!(e.places(&r), ["a.ts:3"]);
+    let after = |e: &mut Engine, name: &str| {
+        let edit = e.at("textDocument/rename", "a.ts", name, json!({"newName": "renamed"}));
+        e.applied("a.ts", &edit)
+    };
+    let t = after(&mut e, "size: number");
+    assert!(t.contains("{ renamed: number;") && t.contains("({ renamed: id.length, id })"), "{t}");
+    let t = after(&mut e, "id: string");
+    assert!(t.contains("renamed: string }") && t.contains("size: id.length, renamed: id })"), "{t}");
+    let t = after(&mut e, "size: id");
+    assert!(t.contains("{ renamed: number;") && t.contains("({ renamed: id.length, id })"), "asked at the literal: {t}");
+}
+
+#[test]
+fn usages_name_the_places_whose_type_is_not_known() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true}}"#),
+        ("a.ts", "export class Report {\n  add() {}\n}\nnew Report().add();\n"),
+        ("b.ts", "declare const any: any;\nany.add();\nnew Set<number>().add(1);\n"),
+    ]);
+    let r = e.at("textDocument/references", "a.ts", "add", json!({"context": {"includeDeclaration": false}}));
+    assert_eq!(e.places(&r), ["a.ts:4"]);
+    let notes: Vec<&str> = e.messages.iter().filter(|m| m["method"] == "semadex/note").filter_map(|m| m["params"]["message"].as_str()).collect();
+    assert_eq!(notes, ["1 more place has this name on a value whose type is not known: b.ts:2"]);
+}
+
+#[test]
+fn static_methods_override_each_other() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"strict": true, "module": "esnext", "moduleResolution": "bundler"}}"#),
+        ("a.ts", "export class S {\n  static t() { return 1; }\n  static run() { return this.t(); }\n}\nexport class M extends S {}\n"),
+        ("b.ts", "import { S, M } from \"./a\";\nexport class T extends M { static t() { return 2; } }\nexport class U { static t() {} }\nS.t() + T.t(); U.t();\n"),
+    ]);
+    let r = e.at("textDocument/implementation", "a.ts", "t()", json!({}));
+    assert_eq!(e.places(&r), ["a.ts:2", "b.ts:2"]);
+    let edit = e.at("textDocument/rename", "b.ts", "t() { return 2", json!({"newName": "look"}));
+    let (a, b) = (e.applied("a.ts", &edit), e.applied("b.ts", &edit));
+    assert!(a.contains("static look()") && a.contains("this.look()"), "{a}");
+    assert!(b.contains("static look() { return 2") && b.contains("S.look() + T.look(); U.t();"), "{b}");
+}
+
+#[test]
+fn moved_code_keeps_the_meaning_of_its_names() {
+    let files = [
+        ("a.ts", "import { passed } from \"./index\";\nimport { far } from \"./far\";\nconst k = 2;\n\
+                  export function one() { return k; }\nexport function two() { return far(); }\n\
+                  export function three() { return structuredClone(1); }\nexport function Event() {}\n\
+                  export function four() { return passed(); }\n"),
+        ("b.ts", "const k = 100;\nfunction far() { return k; }\nfunction structuredClone(n: number) { return n + far(); }\n\
+                  export function passed() { return structuredClone(1); }\nexport const e = new Event(\"x\");\n"),
+        ("index.ts", "export { passed } from \"./b\";\n"),
+        ("far.ts", "export function far() { return 1; }\n"),
+    ];
+    for (name, why) in [("one", "`k` means something else"), ("two", "`far` means something else"), ("three", "`structuredClone` means something else"), ("Event", "that file uses the `Event`")] {
+        let r = move_to(&files, "a.ts", name, "b.ts");
+        assert!(r.as_ref().is_err_and(|m| m.starts_with(why)), "{name}: {r:?}");
+    }
+    let now = move_to(&files, "a.ts", "four", "b.ts").unwrap();
+    assert!(now["b.ts"].contains("return passed()") && !now["b.ts"].contains("import"), "it comes home: {}", now["b.ts"]);
+}
+
+#[test]
+fn a_name_renamed_where_it_is_imported_changes_there_only() {
+    let mut e = Engine::on(&[
+        ("tsconfig.json", r#"{"compilerOptions": {"module": "esnext", "moduleResolution": "bundler"}}"#),
+        ("a.ts", "export function look() {}\n"),
+        ("b.ts", "import { look } from \"./a\";\nlook();\n"),
+        ("c.ts", "import { look } from \"./a\";\nlook();\n"),
+    ]);
+    let edit = e.at("textDocument/rename", "b.ts", "look();", json!({"newName": "see"}));
+    assert_eq!(e.applied("b.ts", &edit), "import { look as see } from \"./a\";\nsee();\n");
+    assert!(e.applied("c.ts", &edit).contains("import { look }") && e.applied("a.ts", &edit).contains("look"));
 }

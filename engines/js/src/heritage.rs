@@ -11,7 +11,7 @@ use oxc_syntax::scope::ScopeFlags;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-const CLASS: u8 = 5;
+pub const CLASS: u8 = 5;
 const INTERFACE: u8 = 11;
 
 #[derive(Debug)]
