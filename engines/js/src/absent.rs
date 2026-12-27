@@ -59,6 +59,9 @@ fn is_of_a_platform(name: &str) -> bool {
 
 /// Whether an error stays, whatever is missing.
 fn is_sure(d: &Value) -> bool {
+    if d["data"]["certain"] == true {
+        return true;
+    }
     match d["code"].as_i64() {
         // Decorators, `satisfies`, and what is void.
         Some(1238 | 1240 | 1241 | 1268 | 1270 | 1345 | 1361 | 1362 | 1360 | 5097) => false,

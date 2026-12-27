@@ -38,6 +38,9 @@ pub fn is_guessed(config: &Path) -> bool {
 /// Whether a problem is one with any options: a name, a member or a file that isn't there. Not the
 /// names that test frameworks and runtimes bring along.
 pub fn is_certain(problem: &Value) -> bool {
+    if problem["data"]["certain"] == true {
+        return true;
+    }
     const GLOBALS: [&str; 21] = ["__DEV__", "__dirname", "__filename", "require", "module", "exports", "process", "Buffer", "Deno", "Bun", "expect", "vi", "jest", "beforeEach", "afterEach", "beforeAll", "afterAll", "before", "after", "assert", "cy"];
     let message = problem["message"].as_str().unwrap_or("");
     match problem["code"].as_i64() {

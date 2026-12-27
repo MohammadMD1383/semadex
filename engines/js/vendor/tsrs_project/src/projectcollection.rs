@@ -372,7 +372,9 @@ impl ProjectCollection {
             },
             |project: &Shared<Project>| {
                 if project.contains_file(path) {
-                    return (true, !project.is_source_from_project_reference(path));
+                    // semadex: see `is_only_imported`.
+                    let direct = !project.is_source_from_project_reference(path);
+                    return (true, direct && !is_only_imported(project, path));
                 }
                 (false, false)
             },
@@ -435,6 +437,14 @@ pub(crate) fn open_file_paths(overlays: &OverlayMap) -> Set<Path> {
     // pure set insert; Go ranges the map too
     open_files.m.extend(overlays.keys().map(std::clone::Clone::clone));
     open_files
+}
+
+// semadex: whether a file is in semadex's own config, for files that are in none, only because one of
+// those imports it. A config that includes it can be further away.
+pub(crate) fn is_only_imported(project: &Project, path: &Path) -> bool {
+    project.kind == crate::Kind::Configured
+        && project.config_file_path().0.ends_with("/tsconfig.semadex.json")
+        && !project.command_line.is_some_and(|c| c.file_names_by_path().contains_key(path))
 }
 
 // semadex: how much a project that has a file is the file's own one. It is when its config includes
