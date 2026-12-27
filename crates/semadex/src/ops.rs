@@ -1528,6 +1528,10 @@ impl Call<'_> {
         if !declaration.is_null() {
             self.refuse_foreign_uses(&s, &path, &declaration)?;
         }
+        // Calls that no engine knows for sure keep the old arguments. Known ones may be right as they are.
+        if start == end && a["title"].as_str().is_some_and(|t| t.starts_with("Change the parameters") || t.starts_with("Change") && t.contains("signature")) {
+            self.missed(self.lines_changed(&a["edit"]), "changed");
+        }
         let parts = a["data"]["java"].as_array().cloned().unwrap_or_default();
         if let (false, Some((reader, writer))) = (parts.is_empty(), self.ws.pair(&s)?) {
             let mut edit = Merged::default();
@@ -1541,10 +1545,6 @@ impl Call<'_> {
         plan.drop_unchanged();
         if plan.is_empty() && self.params["name"].is_null() && a["data"].get("newName").is_some() {
             return Err(Error::usage(format!("without a new name this changes nothing; say in `name` what you want ({})", a["title"].as_str().unwrap_or(""))));
-        }
-        // Calls that no engine knows for sure keep the old arguments. Known ones may be right as they are.
-        if start == end && a["title"].as_str().is_some_and(|t| t.starts_with("Change the parameters") || t.starts_with("Change") && t.contains("signature")) {
-            self.missed(self.lines_changed(&a["edit"]), "changed");
         }
         // What it makes may get a name that is taken.
         if let Some(name) = self.str("name").filter(|n| n.chars().all(|c| c.is_alphanumeric() || c == '_')) {
