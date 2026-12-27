@@ -80,7 +80,7 @@ impl<'a> Visit<'a> for Types {
 }
 
 fn types_in(uri: &str, source: &str) -> Vec<Type> {
-    let kind = SourceType::from_path(uri).unwrap_or_else(|_| SourceType::tsx());
+    let kind = if crate::flow::is_translated(source) { SourceType::tsx() } else { SourceType::from_path(uri).unwrap_or_else(|_| SourceType::tsx()) };
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, kind).parse();
     let mut types = Types::default();

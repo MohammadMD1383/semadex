@@ -128,8 +128,12 @@ fn leftmost<'b>(mut e: &'b Expression<'b>) -> &'b Expression<'b> {
 
 impl<'a> Module<'a> {
     pub fn read(allocator: &'a Allocator, path: &'a Path, text: &'a str) -> Option<Module<'a>> {
-        let kind = SourceType::from_path(path).unwrap_or_default();
-        let kind = if kind.is_typescript() { kind } else { kind.with_jsx(true).with_module(false).with_commonjs(true) };
+        let kind = if crate::flow::is_translated(text) {
+            SourceType::tsx()
+        } else {
+            let k = SourceType::from_path(path).unwrap_or_default();
+            if k.is_typescript() { k } else { k.with_jsx(true).with_module(false).with_commonjs(true) }
+        };
         let parsed = Parser::new(allocator, text, kind).parse();
         if parsed.fatal_error {
             return None;

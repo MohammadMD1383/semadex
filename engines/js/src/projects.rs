@@ -18,7 +18,7 @@ const EXTENSIONS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "c
 const CONFIGS: [&str; 2] = ["tsconfig.json", "jsconfig.json"];
 
 pub fn file_system() -> Arc<dyn FS> {
-    Arc::new(Configs(Arc::new(WithSources(Arc::new(WithAdded(disk()))))))
+    Arc::new(Configs(Arc::new(crate::flow::WithFlow(Arc::new(WithSources(Arc::new(WithAdded(disk()))))))))
 }
 
 /// The disk, with TypeScript's own declarations and the packages that Yarn keeps in archives.
@@ -116,16 +116,24 @@ fn nearest<'a>(f: &'a Path, owners: &'a [PathBuf]) -> impl Iterator<Item = &'a P
     owners.iter().filter(move |o| depth(o) == most)
 }
 
+fn read_source(file: &Path) -> std::io::Result<String> {
+    std::fs::read_to_string(crate::flow::ts_to_orig_path(file))
+}
+
 fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added, Vec<PathBuf>, Vec<String>) {
     let (mut files, mut configs, mut components) = (HashMap::new(), Vec::new(), Vec::new());
-    let (mut packages, mut denos) = (Vec::new(), Vec::new());
+    let (mut packages, mut denos, mut flows) = (Vec::new(), Vec::new(), Vec::new());
     let walk = ignore::WalkBuilder::new(root).hidden(false).require_git(false).filter_entry(|e| e.depth() == 0 || !is_no_source(e.path())).build();
     for e in walk.flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file())) {
         let p = e.into_path();
         if CONFIGS.iter().any(|c| p.ends_with(c)) {
             configs.push(p);
+        } else if p.ends_with(".flowconfig") {
+            flows.extend(p.parent().map(Path::to_owned));
         } else if p.extension().and_then(|x| x.to_str()).is_some_and(|x| EXTENSIONS.contains(&x)) {
             files.insert(p, Vec::new());
+        } else if crate::flow::is_flow_decl_path(&p) {
+            files.insert(crate::flow::orig_to_ts_path(&p), Vec::new());
         } else if crate::graph::is_mixed(&p) {
             components.push(p);
         } else if crate::deno::is_config(&p) {
@@ -151,7 +159,7 @@ fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added, Vec<PathBuf>, Ve
         configs.extend(config.references.iter().cloned());
         read.insert(c, config);
     }
-    let mut added = uncovered::add(root, &mut files, &read, read_config);
+    let mut added = uncovered::add(root, &mut files, &read, &flows, read_config);
     added.texts.extend(made.into_iter().map(|(p, t)| (p.to_string_lossy().into_owned(), t)));
     let name = |d: &PathBuf| serde_json::from_str::<Value>(&std::fs::read_to_string(d.join("package.json")).ok()?).ok()?["name"].as_str().map(str::to_owned);
     let names = packages.iter().filter_map(name).filter(|n| !n.is_empty()).collect();
@@ -250,7 +258,7 @@ impl Projects {
         // A config further up may have the file as well, but not know what its imports mean.
         let open = files.iter().filter(|(f, owners)| !nearest(f, owners).any(|o| self.loaded.contains(o)));
         let mut out: Vec<PathBuf> = open
-            .filter(|(f, _)| std::fs::read_to_string(f).is_ok_and(|t| mentions(&t, word, whole) && (alone || !self.is_alone(root, f, &t))))
+            .filter(|(f, _)| read_source(f).is_ok_and(|t| mentions(&t, word, whole) && (alone || !self.is_alone(root, f, &t))))
             .map(|(f, _)| f.clone())
             .collect();
         out.sort();
@@ -278,7 +286,7 @@ impl Projects {
     pub fn names_like(&mut self, root: &Path, words: &[String]) -> Vec<String> {
         self.known(root);
         let mut out = std::collections::BTreeSet::new();
-        for text in self.files.iter().flat_map(HashMap::keys).filter_map(|f| std::fs::read_to_string(f).ok()) {
+        for text in self.files.iter().flat_map(HashMap::keys).filter_map(|f| read_source(f).ok()) {
             let names = text.split(|c: char| !text::is_name_char(c)).filter(|n| !n.is_empty() && n.len() < 100);
             out.extend(names.filter(|n| !out.contains(*n) && crate::search::has_words(n, words)).map(str::to_owned).collect::<Vec<_>>());
         }
@@ -298,7 +306,7 @@ impl Projects {
             return Vec::new();
         }
         let texts = |want: &dyn Fn(&str) -> bool| {
-            let read = |f: &PathBuf| std::fs::read_to_string(f).ok().filter(|t| want(t)).map(|t| (f.clone(), t));
+            let read = |f: &PathBuf| read_source(f).ok().filter(|t| want(t)).map(|t| (f.clone(), t));
             files.keys().filter_map(read).collect::<Vec<_>>()
         };
         let others = renamed::others(root, word, &texts);
@@ -306,7 +314,7 @@ impl Projects {
             return Vec::new();
         }
         let known = |t: &str| others.names.iter().any(|n| mentions(t, n, true)) || renamed::imports(t, &others.modules);
-        let mut out: Vec<PathBuf> = open.into_iter().filter(|f| std::fs::read_to_string(f).is_ok_and(|t| known(&t) && !self.is_alone(root, f, &t))).cloned().collect();
+        let mut out: Vec<PathBuf> = open.into_iter().filter(|f| read_source(f).is_ok_and(|t| known(&t) && !self.is_alone(root, f, &t))).cloned().collect();
         out.sort();
         out
     }
@@ -314,7 +322,7 @@ impl Projects {
     /// Every source file that contains the name `word` and can have it from another file.
     pub fn connected(&mut self, root: &Path, word: &str) -> Vec<PathBuf> {
         let mut out = self.all_mentioning(root, word);
-        out.retain(|f| !std::fs::read_to_string(f).is_ok_and(|t| self.is_alone(root, f, &t)));
+        out.retain(|f| !read_source(f).is_ok_and(|t| self.is_alone(root, f, &t)));
         out
     }
 
@@ -322,7 +330,7 @@ impl Projects {
     pub fn all_mentioning(&mut self, root: &Path, word: &str) -> Vec<PathBuf> {
         let files = self.known(root);
         let mut out: Vec<PathBuf> =
-            files.keys().filter(|f| std::fs::read_to_string(f).is_ok_and(|t| mentions(&t, word, true))).cloned().collect();
+            files.keys().filter(|f| read_source(f).is_ok_and(|t| mentions(&t, word, true))).cloned().collect();
         out.sort();
         out
     }
@@ -391,8 +399,8 @@ impl Projects {
     /// Forgets what `didChangeWatchedFiles` may have made untrue.
     pub fn changed(&mut self, changes: &[Value]) -> bool {
         self.done.clear();
-        let json = |c: &Value| c["uri"].as_str().is_some_and(|u| u.ends_with(".json"));
-        if changes.iter().any(|c| c["type"] != 2 || json(c)) {
+        let config = |c: &Value| c["uri"].as_str().is_some_and(|u| u.ends_with(".json") || u.ends_with(".flowconfig"));
+        if changes.iter().any(|c| c["type"] != 2 || config(c)) {
             self.files = None;
             self.loaded.clear();
             self.problems.clear();

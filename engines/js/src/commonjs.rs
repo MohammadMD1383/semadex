@@ -296,7 +296,7 @@ impl<'a> Visit<'a> for Shorthands {
 
 /// Offsets of the names in patterns such as `{ a, b = 1 }`, which name a property and a variable.
 fn shorthand_bindings(uri: &str, source: &str) -> Vec<usize> {
-    let kind = SourceType::from_path(uri).unwrap_or_else(|_| SourceType::cjs());
+    let kind = if crate::flow::is_translated(source) { SourceType::tsx() } else { SourceType::from_path(uri).unwrap_or_else(|_| SourceType::cjs()) };
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, kind).parse();
     let mut found = Shorthands::default();

@@ -336,11 +336,17 @@ out, and so are test cases that the settings of ESLint or Prettier ignore and no
   paths in `tsconfig.json`, and imports in Vue, Svelte, Astro and MDX files. In `package.json`, CI files and other
   settings it corrects paths that lead to the file from there; a note says where else the old path is named.
   A file that leaves its SvelteKit app keeps its `$lib` imports.
-- `rename a.js a.ts` turns the file into TypeScript: types from JSDoc comments move into the code (with
-  `@typedef`, `@callback`, `@template`, `@overload`, `@import`, `@enum`, casts and `@implements`), what a class sets
+- `rename a.js a.ts` turns the file into TypeScript: types from JSDoc comments (with
+  `@typedef`, `@callback`, `@template`, `@overload`, `@import`, `@enum`, casts and `@implements`) or Flow
+  annotations move into the code, what a class sets
   on `this` is declared, and `require` and `module.exports` become `import` and `export`. Imports keep `./a.js`
   unless the project writes `.ts`. Parameters without
-  a comment get the type that calls pass, where all agree. A note says what stays and why; Flow types are not read.
+  a comment get the type that calls pass, where all agree. A note says what stays and why.
+- Files with Flow types (`// @flow`, `.flowconfig`, `.js.flow`, and Flow comment types `/*:: ... */`) are
+  checked and understood for `def`, `refs`, `doc`, `outline`, `search`, `rename`, `complete`, `callers`,
+  `callees`, `supers`, `subs`, and graph tasks (`unused`, `dependencies`, `affected-tests`). `.flowconfig`
+  `[ignore]`, `[untyped]`, `[libs]`, `all=true`, `module.name_mapper`, and `$FlowFixMe` / `$FlowExpectedError`
+  suppressions count, and `verify` runs `flow check` when Flow is installed.
 - `run typescript [PATH..]` does that for a folder or the whole project, each file after those it imports, and
   first turns functions that build objects (`A.prototype.b = ..`, `util.inherits(A, B)`) into classes. Without
   `--apply` it only lists them, with what is in the way: a call without `new`, or code that goes through the

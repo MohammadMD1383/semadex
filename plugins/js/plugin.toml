@@ -10,18 +10,18 @@ notes = [
   '''In Vue, Svelte, Astro and MDX files only imports are understood: types, members and their own functions are not checked.''',
   '''`callers` of a component are the places that show it.''',
   '''To change a signature, use `fixes` on the function's name, with the new parameters in `--name`: `semadex fixes src/cart.ts:12:total --pick 2 --name 'b, a, c: string = "x"'` swaps two and adds one, for which callers pass "x". For "Move to another file" it takes the path.''',
-  '''`semadex rename src/a.js src/a.ts` turns a file into TypeScript, with types from its JSDoc comments.''',
+  '''`semadex rename src/a.js src/a.ts` turns a JavaScript or Flow file into TypeScript, with types from JSDoc comments or Flow annotations.''',
   '''Pages are debugged with `semadex debug start --at src/App.tsx:27 -- browser http://localhost:5173`. Then `semadex debug eval 'document.querySelector("button").click()'` uses the page.''',
 ]
 
 [[engine]]
 id = "js"
 command = ["{plugin}/bin/js-engine"]
-languages = { ts = "typescript", mts = "typescript", cts = "typescript", tsx = "typescriptreact", js = "javascript", mjs = "javascript", cjs = "javascript", jsx = "javascriptreact", "package.json" = "json" }
-roots = ["package.json", "tsconfig.json", "jsconfig.json", "deno.json", "deno.jsonc"]
+languages = { ts = "typescript", mts = "typescript", cts = "typescript", tsx = "typescriptreact", js = "javascript", mjs = "javascript", cjs = "javascript", jsx = "javascriptreact", flow = "javascript", "package.json" = "json" }
+roots = ["package.json", "tsconfig.json", "jsconfig.json", "deno.json", "deno.jsonc", ".flowconfig"]
 whole = ["pnpm-workspace.yaml", 'package.json: "workspaces"', 'deno.json: "workspace"']
 # tsconfig files can have any name and extend each other; JSON can be imported too.
-watch = ["*.json", "*.jsonc", "deno.lock"]
+watch = ["*.json", "*.jsonc", "deno.lock", ".flowconfig"]
 check = "complete"
 
 [[debugger]]
@@ -65,7 +65,7 @@ about = "'PATTERN' 'NEW' [PATH..] [--where x=TYPE] [--at FILE] [--apply]: rewrit
 [[task]]
 name = "typescript"
 engine = "js"
-about = "[PATH..] [--apply]: turns the JavaScript of the project or a folder into TypeScript, with types from JSDoc comments and calls; functions that build objects become classes"
+about = "[PATH..] [--apply]: turns the JavaScript or Flow files of the project or a folder into TypeScript, with types from JSDoc comments, Flow annotations, and calls; functions that build objects become classes"
 
 [[task]]
 name = "verify"
@@ -90,6 +90,12 @@ name = "verify"
 when = "deno.jsonc"
 engine = "js"
 about = "runs `deno check`"
+
+[[task]]
+name = "verify"
+when = ".flowconfig"
+engine = "js"
+about = "runs `flow check`"
 
 [[task]]
 name = "verify"

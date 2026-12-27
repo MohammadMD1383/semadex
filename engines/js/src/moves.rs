@@ -312,8 +312,15 @@ fn paths_in(file: &Path, source: &str) -> Vec<(usize, usize)> {
         v.found
     };
     if !is_mixed(file) {
-        let kind = SourceType::from_path(file).unwrap_or_default();
-        let mut out = read(source, if kind.is_typescript() { kind } else { kind.with_jsx(true) });
+        let mut out = if let Some((ts, map)) = crate::flow::for_syntax(file, source) {
+            read(&ts, SourceType::tsx())
+                .into_iter()
+                .map(|(a, b)| (map.ts_to_orig_start(a), map.ts_to_orig_end(b)))
+                .collect()
+        } else {
+            let kind = SourceType::from_path(file).unwrap_or_default();
+            read(source, if kind.is_typescript() { kind } else { kind.with_jsx(true) })
+        };
         if let Some((_, start)) = source.find("@jsxImportSource ").map(|i| (i, i + 17)) {
             out.push((start, start + source[start..].find(|c: char| c.is_whitespace() || c == '*').unwrap_or(0)));
         }
@@ -364,6 +371,7 @@ pub fn rename_files(e: &Engine, p: &Value) -> Answer {
     if edit.is_null() {
         edit = json!({"documentChanges": []});
     }
+    crate::flow::map_workspace_edit_to_orig(&mut edit);
     // It reads configs as `compat` rewrites them, so the places are not those on the disk.
     if let Some(docs) = edit["documentChanges"].as_array_mut() {
         docs.retain(|d| !d["textDocument"]["uri"].as_str().is_some_and(|u| u.ends_with(".json")));
@@ -450,7 +458,7 @@ fn one_edit_each(e: &Engine, edit: &mut Value, names: &Names) {
         false
     });
     for (uri, edits) in all {
-        let (Some(file), Some(source)) = (text::path_of(&uri), e.text(&uri)) else { continue };
+        let (Some(file), Some(source)) = (text::path_of(&uri), e.orig_text(&uri)) else { continue };
         let mut kept: Vec<Value> = Vec::new();
         for mut new in edits {
             let at = |k: &str| text::offset(&source, &new["range"][k]);

@@ -18,6 +18,7 @@ mod debug;
 mod deno;
 mod dependencies;
 mod docs;
+mod flow;
 mod format;
 mod graph;
 mod heritage;
@@ -95,6 +96,8 @@ pub struct Engine {
     core: Mutex<std::io::Stdout>,
     /// Our own requests to tsrs, by id.
     pending: Mutex<HashMap<String, Sender<Answer>>>,
+    /// Core requests passed straight through to tsrs whose responses need Flow remapping.
+    pass_through: Mutex<HashMap<String, (String, Option<String>)>>,
     next: AtomicI64,
     /// The id of `initialize`, whose answer gets our capabilities added.
     initialize: OnceLock<Value>,
@@ -190,12 +193,27 @@ impl Engine {
         self.root.get().map_or(Path::new("/"), PathBuf::as_path)
     }
 
-    /// What the engine sees in a file: the open document, else the disk.
+    /// What tsrs sees in a file: the open document (translated if Flow), else the disk (translated if Flow).
     pub fn text(&self, uri: &str) -> Option<String> {
         if let Some(t) = self.docs.lock().unwrap().text(uri) {
             return Some(t.to_owned());
         }
-        std::fs::read_to_string(text::path_of(uri)?).ok()
+        let path = text::path_of(uri)?;
+        let orig_path = flow::ts_to_orig_path(&path);
+        let orig = std::fs::read_to_string(&orig_path).ok()?;
+        if let Some(entry) = flow::translate_file(&orig_path, &orig, self.root()) {
+            return Some(entry.ts_text.clone());
+        }
+        Some(orig)
+    }
+
+    /// The original source text as opened by the core or stored on disk, without Flow translation.
+    pub fn orig_text(&self, uri: &str) -> Option<String> {
+        if let Some(t) = self.docs.lock().unwrap().orig_text(uri) {
+            return Some(t.to_owned());
+        }
+        let path = flow::ts_to_orig_path(&text::path_of(uri)?);
+        std::fs::read_to_string(path).ok()
     }
 
     fn server_says(&self, mut m: Value) {
@@ -207,6 +225,12 @@ impl Engine {
                 });
                 return;
             }
+            if let Some(id_key) = m.get("id").map(Value::to_string)
+                && let Some((method, req_orig_uri)) = self.pass_through.lock().unwrap().remove(&id_key)
+                && m.get("result").is_some()
+            {
+                flow::map_response_to_orig(&method, &mut m["result"], req_orig_uri.as_deref());
+            }
             if self.initialize.get() == Some(&m["id"]) && m.get("result").is_some() {
                 m["result"]["capabilities"]["typeHierarchyProvider"] = json!(true);
                 m["result"]["capabilities"]["diagnosticProvider"]["workspaceDiagnostics"] = json!(true);
@@ -215,13 +239,14 @@ impl Engine {
         self.to_core(&m);
     }
 
-    fn core_says(self: &Arc<Self>, m: Value) {
-        let (method, p) = (m["method"].as_str().unwrap_or(""), &m["params"]);
-        match method {
+    fn core_says(self: &Arc<Self>, mut m: Value) {
+        let method = m["method"].as_str().unwrap_or("").to_owned();
+        match method.as_str() {
             "initialize" => {
                 let _ = self.initialize.set(m["id"].clone());
-                checks::client_can(&p["capabilities"]);
-                if let Some(root) = p["rootUri"].as_str().and_then(text::path_of) {
+                checks::client_can(&m["params"]["capabilities"]);
+                if let Some(root) = m["params"]["rootUri"].as_str().and_then(text::path_of) {
+                    flow::set_root(&root);
                     let _ = self.root.set(root);
                 }
                 self.to_server(&m);
@@ -241,12 +266,14 @@ impl Engine {
                 let mut docs = self.docs.lock().unwrap();
                 // tsrs would take it for a script.
                 let ours = m["params"]["textDocument"]["uri"].as_str().and_then(text::path_of).is_some_and(|p| manifests::is_manifest(&p));
-                if let Some(m) = docs.translate(m).filter(|_| !ours) {
-                    self.to_server(&m);
+                if !ours {
+                    for msg in docs.translate(m) {
+                        self.to_server(&msg);
+                    }
                 }
             }
             "workspace/didChangeWatchedFiles" => {
-                self.files_changed(p["changes"].as_array().map_or(&[][..], Vec::as_slice));
+                self.files_changed(m["params"]["changes"].as_array().map_or(&[][..], Vec::as_slice));
             }
             "workspace/symbol"
             | "textDocument/definition"
@@ -271,12 +298,16 @@ impl Engine {
                 let e = self.clone();
                 let run = move || {
                     e.look_at_projects();
-                    let method = m["method"].as_str().unwrap_or("");
+                    let method = m["method"].as_str().unwrap_or("").to_owned();
+                    let req_orig_uri = flow::map_request_to_ts(&method, &mut m["params"]);
                     // A bug must not leave the core waiting for an answer.
                     let answer = catch_unwind(AssertUnwindSafe(|| {
-                        let mut answer = e.answer(method, &m["params"]);
-                        if let Some(Ok(v)) = &mut answer && matches!(method, "textDocument/codeAction" | "codeAction/resolve" | "workspace/willRenameFiles") && pnp::has_deno() {
+                        let mut answer = e.answer(&method, &m["params"]);
+                        if let Some(Ok(v)) = &mut answer && matches!(method.as_str(), "textDocument/codeAction" | "codeAction/resolve" | "workspace/willRenameFiles") && pnp::has_deno() {
                             deno::name_endings(&m["params"], v);
+                        }
+                        if let Some(Ok(v)) = &mut answer {
+                            flow::map_response_to_orig(&method, v, req_orig_uri.as_deref());
                         }
                         answer
                     }));
@@ -289,14 +320,23 @@ impl Engine {
                         }
                         e.to_core(&reply);
                     } else {
+                        if let Some(id_key) = m.get("id").map(Value::to_string) {
+                            e.pass_through.lock().unwrap().insert(id_key, (method, req_orig_uri));
+                        }
                         e.to_server(&m);
                     }
                 };
                 std::thread::Builder::new().stack_size(STACK).spawn(run).expect("a thread can start");
             }
-            _ => match m.get("id").and_then(|_| manifests::ask::answer(self, method, p)) {
+            _ => match m.get("id").and_then(|_| manifests::ask::answer(self, &method, &m["params"])) {
                 Some(a) => self.to_core(&json!({"jsonrpc": "2.0", "id": m["id"], "result": a.unwrap_or(Value::Null)})),
-                None => self.to_server(&m),
+                None => {
+                    let req_orig_uri = flow::map_request_to_ts(&method, &mut m["params"]);
+                    if let Some(id_key) = m.get("id").map(Value::to_string) {
+                        self.pass_through.lock().unwrap().insert(id_key, (method, req_orig_uri));
+                    }
+                    self.to_server(&m);
+                }
             },
         }
     }
@@ -374,14 +414,30 @@ impl Engine {
 
     /// Takes note of files that are new, other or gone on the disk.
     pub fn files_changed(&self, changes: &[Value]) {
+        let mut mapped = Vec::with_capacity(changes.len());
+        for c in changes {
+            if let Some(u) = c["uri"].as_str() {
+                if let Some(p) = text::path_of(u) {
+                    flow::forget_path(&p);
+                }
+                let ts_u = flow::to_ts_uri(u);
+                if ts_u != u {
+                    let mut copy = c.clone();
+                    copy["uri"] = json!(ts_u);
+                    mapped.push(copy);
+                    continue;
+                }
+            }
+            mapped.push(c.clone());
+        }
         *self.words.lock().unwrap() = None;
         let mut docs = self.docs.lock().unwrap();
-        for update in docs.refresh(changes) {
+        for update in docs.refresh(&mapped) {
             self.to_server(&update);
         }
         drop(docs);
-        let forgotten = self.projects.lock().unwrap().changed(changes);
-        self.notify("workspace/didChangeWatchedFiles", json!({"changes": changes}));
+        let forgotten = self.projects.lock().unwrap().changed(&mapped);
+        self.notify("workspace/didChangeWatchedFiles", json!({"changes": mapped}));
         if forgotten {
             self.looked.store(false, Ordering::Release);
         }
@@ -629,10 +685,6 @@ impl Engine {
                 while let Some(f) = left_out.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let read = catch_unwind(AssertUnwindSafe(|| {
                         let text = self.text(&text::uri(f)).unwrap_or_default();
-                        if commonjs::is_js(&f.to_string_lossy()) && refactor::plain::is_flow(&text) {
-                            absent::leave_out_flow();
-                            return Vec::new();
-                        }
                         syntax::errors(f, &text)
                     }));
                     found.extend(read.ok().map(|items| report(f, items.into())));
@@ -702,13 +754,6 @@ impl Engine {
             // "Could not find name 'global'. Did you mean 'globals'?" was told as an error where it is one.
             items.retain(|d| !matches!(d["code"].as_i64(), Some(2568 | 2570)));
             refactor::plain::leave_out_used(self, uri, items);
-        }
-        // What Flow means by it, tsrs can't say. A slip in the syntax would be no different from a type.
-        let slips = |d: &Value| d["severity"] == 1 && d["code"].as_i64().is_some_and(|c| matches!(c, 1000..2000 | 8000..9000));
-        let marked = || self.text(uri).is_some_and(|t| refactor::plain::is_flow(&t));
-        if commonjs::is_js(uri) && (marked() || r["items"].as_array().is_some_and(|a| a.iter().any(slips)) && refactor::plain::has_flow(self.root())) {
-            r["items"] = json!([]);
-            absent::leave_out_flow();
         }
         let serious = |d: &Value| d["severity"].as_i64().unwrap_or(1) <= 2;
         let Some(items) = r["items"].as_array_mut().filter(|a| a.iter().any(serious)) else { return Ok(r) };
@@ -826,6 +871,7 @@ fn main() {
         server: Mutex::new(to_server),
         core: Mutex::new(std::io::stdout()),
         pending: Default::default(),
+        pass_through: Default::default(),
         next: AtomicI64::new(1),
         initialize: OnceLock::new(),
         root: OnceLock::new(),

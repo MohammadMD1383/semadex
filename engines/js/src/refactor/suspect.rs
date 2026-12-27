@@ -27,8 +27,12 @@ pub fn warnings(f: &mut File, root: &Path) -> Vec<Value> {
     let path = Path::new(f.file.file_name()).to_owned();
     let path = path.as_path();
     let allocator = Allocator::default();
-    let kind = SourceType::from_path(path).unwrap_or_default();
-    let kind = if kind.is_javascript() { kind.with_jsx(true).with_unambiguous(true) } else { kind };
+    let kind = if crate::flow::is_translated(f.text) {
+        SourceType::tsx()
+    } else {
+        let k = SourceType::from_path(path).unwrap_or_default();
+        if k.is_javascript() { k.with_jsx(true).with_unambiguous(true) } else { k }
+    };
     let read = Parser::new(&allocator, f.text, kind).parse();
     if !read.diagnostics.is_empty() {
         return Vec::new();
