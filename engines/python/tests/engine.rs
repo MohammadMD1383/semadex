@@ -1298,6 +1298,34 @@ fn projects_of_a_repository_know_each_other() {
     assert_eq!(now["libs/app/src/app/docs.py"], docs.replace("tools.make", "tools.build").replace("[`make`]", "[`build`]").replace("buildr", "maker"));
 }
 
+/// Each project has its own environment, with the same library in them, or one that is older.
+#[test]
+fn environments_of_a_repository_share_a_library() {
+    let lib = "class Meta(type): ...\nclass Model(metaclass=Meta): ...\n";
+    let app = "from core.tools import Tool\nfrom lib import Model\n\nclass Mine(Tool, Model): ...\n";
+    let main = |name: &str| (format!("libs/{name}/pyproject.toml"), format!("[project]\nname = \"{name}\"\nversion = \"1\"\n"));
+    let environment = |name: &str, version: &str| [
+        (format!("libs/{name}/.venv/pyvenv.cfg"), "home = /usr/bin\n".to_string()),
+        (format!("libs/{name}/.venv/lib/python3.12/site-packages/lib/__init__.py"), lib.to_string()),
+        (format!("libs/{name}/.venv/lib/python3.12/site-packages/lib-{version}.dist-info/METADATA"), format!("Name: lib\nVersion: {version}\n")),
+    ];
+    let mut files = vec![main("core"), ("libs/core/core/__init__.py".into(), String::new()), ("libs/core/core/tools.py".into(), "from lib import Model\n\nclass Tool(Model): ...\n".into())];
+    files.extend(environment("core", "1.0"));
+    for name in ["same", "older", "without"] {
+        files.push(main(name));
+        files.push((format!("libs/{name}/{name}/__init__.py"), app.to_string()));
+    }
+    files.extend(environment("same", "1.0"));
+    files.extend(environment("older", "0.9"));
+    let mut e = Engine::new("environments", &files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect::<Vec<_>>());
+    for (name, from) in [("same", "core"), ("older", "older"), ("without", "core")] {
+        let path = format!("libs/{name}/{name}/__init__.py");
+        assert_eq!(e.found(&[&path], 1), Vec::<String>::new(), "{path}");
+        let defined = e.at("textDocument/definition", &path, &app.replace("class Mine(Tool, Model)", "class Mine(Tool, |Model)"));
+        assert!(defined.to_string().contains(&format!("libs/{from}/.venv/")), "{name}: {defined}");
+    }
+}
+
 /// The tutorial of Flask, which is a project of its own below the one of Flask.
 #[test]
 fn a_module_of_an_example_moves_for_its_own_tests_and_the_documentation() {

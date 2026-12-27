@@ -1207,10 +1207,10 @@ index f7557da..05b0789 100644
  mod settings;
 diff --git a/crates/ty_module_resolver/src/packages.rs b/crates/ty_module_resolver/src/packages.rs
 new file mode 100644
-index 0000000..6ce6f8d
+index 0000000..08155d5
 --- /dev/null
 +++ b/crates/ty_module_resolver/src/packages.rs
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,111 @@
 +//! The Python projects of a repository that has several.
 +//!
 +//! They use each other, so all their code is of the first party. Many have modules of the same name,
@@ -1219,7 +1219,7 @@ index 0000000..6ce6f8d
 +use std::sync::OnceLock;
 +
 +use ruff_db::system::{System, SystemPath, SystemPathBuf};
-+use rustc_hash::FxHashMap;
++use rustc_hash::{FxHashMap, FxHashSet};
 +
 +use crate::SearchPath;
 +
@@ -1278,6 +1278,8 @@ index 0000000..6ce6f8d
 +        .roots
 +        .sort_by_key(|path| std::cmp::Reverse(path.components().count()));
 +    packages.roots.dedup();
++    let mut seen = FxHashSet::default();
++    packages.installed.retain(|path| seen.insert(path.clone()));
 +    let _ = PACKAGES.set(packages);
 +}
 +
@@ -1321,7 +1323,7 @@ index 0000000..6ce6f8d
 +        .flat_map(|package| &package.roots)
 +}
 diff --git a/crates/ty_module_resolver/src/resolve.rs b/crates/ty_module_resolver/src/resolve.rs
-index d3c44c8..9d22661 100644
+index d3c44c8..33b905e 100644
 --- a/crates/ty_module_resolver/src/resolve.rs
 +++ b/crates/ty_module_resolver/src/resolve.rs
 @@ -59,6 +59,7 @@ use crate::typeshed::{TypeshedVersions, vendored_typeshed_versions};
@@ -1362,7 +1364,7 @@ index d3c44c8..9d22661 100644
  }
  
  /// Selects typing or runtime module-resolution semantics.
-@@ -318,6 +316,94 @@ fn resolve_module_query<'db>(
+@@ -318,6 +316,167 @@ fn resolve_module_query<'db>(
          .map(|candidate| candidate.into_module(db, resolver_environment, name))
  }
  
@@ -1419,6 +1421,79 @@ index d3c44c8..9d22661 100644
 +        })
 +}
 +
++/// The first project that has installed the same version of what a module belongs to. Otherwise a class
++/// of a library would be another one for each environment, and take its memory once more.
++#[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]
++fn package_with_same<'db>(
++    db: &'db dyn Db,
++    module_name: ModuleNameIngredient<'db>,
++    package: u32,
++) -> u32 {
++    let name = module_name.name(db);
++    let Some(top) = name.components().next() else {
++        return package;
++    };
++    if name.components().count() > 1 {
++        let top = ModuleNameIngredient::new(
++            db,
++            ModuleName::new(top).unwrap_or_else(|| name.clone()),
++            module_name.mode(db),
++            module_name.resolver_environment(db),
++        );
++        return package_with_same(db, top, package);
++    }
++    let Some(own) = Installed::find(db, package, top) else {
++        return package;
++    };
++    (0..package)
++        .find(|other| Installed::find(db, *other, top).is_some_and(|other| own.is_same(db, &other)))
++        .unwrap_or(package)
++}
++
++/// A library in an environment.
++struct Installed {
++    /// `pydantic-2.11.0.dist-info`
++    version: Option<String>,
++    file: Option<File>,
++}
++
++impl Installed {
++    fn find(db: &dyn Db, package: u32, top: &str) -> Option<Self> {
++        let plain = |name: &str| name.replace(['-', '.'], "_").to_lowercase();
++        let single = format!("{top}.py");
++        packages::installed_of(package).iter().find_map(|path| {
++            let folder = path.as_system_path()?;
++            let listing = directory_listing(db, folder).ok()?;
++            let has = |name: &str| listing.iter().any(|(entry, _)| *entry == *name);
++            let file = if has(top) {
++                folder.join(top).join("__init__.py")
++            } else if has(&single) {
++                folder.join(&single)
++            } else {
++                return None;
++            };
++            let version = listing.iter().find_map(|(entry, _)| {
++                let (name, _) = entry.strip_suffix(".dist-info")?.split_once('-')?;
++                (plain(name) == plain(top)).then(|| entry.to_string())
++            });
++            Some(Self {
++                version,
++                file: system_path_to_file(db, &file).ok(),
++            })
++        })
++    }
++
++    fn is_same(&self, db: &dyn Db, other: &Self) -> bool {
++        if self.version.is_some() || other.version.is_some() {
++            return self.version == other.version;
++        }
++        let (Some(own), Some(other)) = (self.file, other.file) else {
++            return false;
++        };
++        own == other || source_text(db, own).as_str() == source_text(db, other).as_str()
++    }
++}
++
 +/// Resolves a module among those of one project of a repository, or those that it has installed.
 +#[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]
 +fn resolve_module_in_package<'db>(
@@ -1441,10 +1516,10 @@ index d3c44c8..9d22661 100644
 +    if let Some(module) = resolve(packages::roots_of(package)) {
 +        return Some(module);
 +    }
-+    let installed = packages::installed_of(package);
-+    if installed.is_empty() {
++    if packages::installed_of(package).is_empty() {
 +        return None;
 +    }
++    let installed = packages::installed_of(package_with_same(db, module_name, package));
 +    let anywhere = resolve_module_query(db, module_name);
 +    let is_installed = anywhere.is_none_or(|module| {
 +        module
