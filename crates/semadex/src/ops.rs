@@ -1533,7 +1533,7 @@ impl Call<'_> {
         }
         // What it makes may get a name that is taken.
         if let Some(name) = self.str("name").filter(|n| n.chars().all(|c| c.is_alphanumeric() || c == '_')) {
-            taken::refuse(self.ws, &s, &a["edit"], name)?;
+            taken::refuse(self.ws, &s, &a["edit"], name, false)?;
         }
         self.finish_checked(plan, std::slice::from_ref(&s), &path, &[])
     }
@@ -1949,7 +1949,7 @@ impl Call<'_> {
         };
         let mut edit = Merged::default();
         let own = ask(&s, &p, &to)?;
-        taken::refuse(self.ws, &s, &own, &to)?;
+        taken::refuse(self.ws, &s, &own, &to, true)?;
         // It is a second look: if it fails, what the engine says is the answer.
         let relatives = || {
             let (path, start) = self.declaration(&s, &p).ok()??;

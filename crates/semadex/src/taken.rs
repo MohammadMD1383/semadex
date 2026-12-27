@@ -84,8 +84,8 @@ fn at(p: &Value) -> At {
 }
 
 /// Refuses a rename to `to`, or something else that brings this name, if it would change what a name means. `edit` is
-/// what the engine wants to change.
-pub fn refuse(ws: &Workspace, s: &Session, edit: &Value, to: &str) -> Result<()> {
+/// what the engine wants to change. In a rename the changed places have to mean what they did, too.
+pub fn refuse(ws: &Workspace, s: &Session, edit: &Value, to: &str, renames: bool) -> Result<()> {
     let mut files: HashMap<PathBuf, Changes> = HashMap::new();
     let mut places: Vec<(PathBuf, At)> = Vec::new();
     let mut taken = false;
@@ -103,7 +103,8 @@ pub fn refuse(ws: &Workspace, s: &Session, edit: &Value, to: &str) -> Result<()>
         taken |= !there.is_empty();
         places.extend(there.into_iter().map(|p| (path.clone(), p)));
         let edits = edits.as_array().map_or(&[][..], Vec::as_slice);
-        places.extend(edits.iter().filter(|e| e["newText"].as_str().is_some_and(|n| n.trim_matches('`') == to)).map(|e| (path.clone(), at(&e["range"]["start"]))));
+        let renamed = |e: &&Value| renames && e["newText"].as_str().is_some_and(|n| n.trim_matches('`') == to);
+        places.extend(edits.iter().filter(renamed).map(|e| (path.clone(), at(&e["range"]["start"]))));
         files.insert(path, Changes::read(content, edits)?);
     }
     if !taken || places.len() > MOST_PLACES || !s.client.supports("definitionProvider") {
