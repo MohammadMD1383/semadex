@@ -403,7 +403,8 @@ out, and so are test cases that the settings of ESLint or Prettier ignore and no
 
 ## PHP
 
-PHP 7.4 to 8.6, with or without a `composer.json`.
+PHP 7.4 to 8.6, with or without a `composer.json`. Below a `composer.json`, files ending in `.phtml`, `.inc`,
+`.module`, `.install`, `.theme`, `.profile` and `.engine` count too.
 
 - `check` calls something an error only if PHP refuses the code or fails on that line. What
   depends on a value or on a type that only a docblock gives is a warning or an info. It knows the rules
@@ -446,6 +447,12 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
 - `run unused` lists classes, functions, methods, properties and constants that nothing uses, and those
   only tests use. What a library offers counts as used; `--public` lists that as well. What a string, a
   computed name, a template or a call on an object of unknown type may mean is only counted; `--json` names it.
+- `run tainted` tells where something that a visitor sends (`$_GET`, `$_POST`, `$_COOKIE`, `$_FILES`, headers, the body
+  of a request) gets unchecked into SQL, HTML, a command, `eval`, a file name, a redirect or `unserialize`, with
+  every step on the way. It follows calls, properties, closures and included files, and knows what makes a value
+  harmless: casts, `htmlspecialchars`, `basename`, a check with `in_array` or `is_numeric` and more. `--only sql,html`
+  keeps some kinds. What went through a property or a global variable may be another object's, so it is only counted;
+  `--kept` lists it. Frameworks are not known yet, and an empty list is no proof that the code is safe.
 - `run find 'count($a) === 0'` lists code by its shape, however it is laid out; every variable stands for any
   expression, `...$rest` for any number of arguments or statements, and `count` is the function that the code around
   means. `--type 'a=App\Cart'` keeps the places where `$a` is of that class. `run replace 'count($a) === 0' '$a === []'`
@@ -463,6 +470,8 @@ PHP 7.4 to 8.6, with or without a `composer.json`.
 - `fixes` on the name of a function or method changes its signature with all calls, or deletes it
   when nothing uses it; on the name of a class it also overrides inherited methods. They refuse,
   and name the place, where a call might be missed: a value of unknown type, a computed name.
+  Arguments are still computed in the order they were: `f(x(), y())` becomes `f(a: x(), b: y())`
+  when `$a` and `$b` change places.
 - A class named in a string, such as `'App\Mail\Mailer'` or `'App\Mail\Mailer::send'`, is a usage
   of it, and `rename` changes it. A name without a namespace is any word, so it is left alone.
 - `rename OLD_PATH NEW_PATH` moves a file or folder with its namespace, its class and every use, and

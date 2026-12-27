@@ -30,12 +30,23 @@ fn follow(b: &Backend, text: &str, at: usize, expression: &str, depth: usize) ->
     if e.to_ascii_lowercase().strip_prefix("static::").is_some_and(|n| !n.is_empty() && n.chars().all(is_name)) {
         return true;
     }
+    // `new $this->name()`: what is in the variable is a class or an object.
+    if e.strip_prefix("new").is_some_and(|r| r.trim_start().starts_with(['$', '('])) {
+        return true;
+    }
+    if let Some(copied) = e.strip_prefix("clone").filter(|r| r.starts_with([' ', '(', '\n'])) {
+        return follow(b, text, at, copied, depth + 1);
+    }
     let first = last_name(&e[..e.find(|c: char| !is_name(c)).unwrap_or(e.len())]).1.to_ascii_lowercase();
-    if depth > 5 || e.is_empty() || ["new", "clone", "fn", "function", "static", "match", "throw", "include", "require"].contains(&first.as_str()) {
+    if depth > 5 || e.is_empty() || ["new", "clone", "fn", "function", "static", "match", "throw", "include", "require"].contains(&first.as_str()) && !e[first.len()..].starts_with("::") {
         return false;
     }
     if e.ends_with(')') {
         let Some(open) = opening(e) else { return false };
+        // `(new $name())`
+        if open == 0 {
+            return follow(b, text, at, &e[1..e.len() - 1], depth + 1);
+        }
         let (before, name) = last_name(e[..open].trim_end());
         let given = || arguments(&e[open + 1..e.len() - 1]).iter().any(|a| follow(b, text, at, a, depth + 1));
         return !name.is_empty() && call(b, before.trim_end(), name, given);
@@ -178,6 +189,11 @@ fn variable(b: &Backend, text: &str, at: usize, name: &str, depth: usize) -> boo
         }
         let (before, after) = (text[..i].trim_end(), after.trim_start());
         let (rest, word) = last_name(before);
+        // `/** @var A $x */`, over an assignment or alone.
+        let line = text[..i].rsplit('\n').next().unwrap_or_default();
+        if line.contains("@var ") && !line.contains("*/") {
+            return true;
+        }
         if word.eq_ignore_ascii_case("as") || before.ends_with("=>") && in_a_loop(before) {
             return true;
         }
@@ -187,7 +203,9 @@ fn variable(b: &Backend, text: &str, at: usize, name: &str, depth: usize) -> boo
             let typed = before.trim_end_matches(['&', '.']).trim_end();
             return !typed.ends_with(|c: char| is_name(c) || c == ')');
         }
-        let Some(value) = after.strip_prefix('=').filter(|v| !v.starts_with(['=', '>', '&'])) else { continue };
+        let Some(value) = after.strip_prefix('=').filter(|v| !v.starts_with(['=', '>'])) else { continue };
+        // `$a = &$b`, `$a =& f()`
+        let value = value.trim_start().trim_start_matches('&');
         // `const A $x = 1` and `static $x = 1` are assignments too; `$a->$x = 1` is not.
         if rest.ends_with("->") && word.is_empty() {
             continue;
@@ -196,6 +214,9 @@ fn variable(b: &Backend, text: &str, at: usize, name: &str, depth: usize) -> boo
         // `$a = f($a)`, seen from the argument.
         if value.as_ptr() as usize + value.len() >= text.as_ptr() as usize + at {
             continue;
+        }
+        if word.is_empty() && before.strip_suffix("*/").is_some_and(|c| c[c.rfind("/*").unwrap_or(0)..].contains("@var ")) {
+            return true;
         }
         // The value may name the variable itself, as it was before.
         if follow(b, text, i, value, depth + 1) {
@@ -258,6 +279,8 @@ fn statement(text: &str) -> &str {
             (None, '(' | '[' | '{') => depth += 1,
             (None, ')' | ']' | '}') => depth -= 1,
             (None, ';' | ',') if depth == 0 => return true,
+            // `<?php $a = b() ?>`
+            (None, '?') if text[i..].starts_with("?>") => return true,
             _ => {}
         }
         depth < 0

@@ -146,6 +146,9 @@ impl<'arena> Checker<'_, 'arena> {
     /// The class of that name, unless it can be another one than this file means.
     fn class(&self, name: &str) -> Option<Arc<ClassInfo>> {
         let c = self.b.class_named(name.trim_start_matches('\\'))?;
+        if self.b.is_declared_twice(&c.fqn()) {
+            return None;
+        }
         match self.here.get(&c.fqn().to_lowercase()).map(Vec::as_slice) {
             None => Some(c),
             Some([at]) if *at == c.keyword_offset => Some(c),
@@ -251,8 +254,11 @@ impl<'arena> Checker<'_, 'arena> {
     fn without_parent(&mut self, own: &Own<'_, 'arena>) {
         let mut uses = Parents::default();
         for member in own.members {
-            if let ClassLikeMember::Method(m) = member {
-                uses.walk_method(m, &mut ());
+            match member {
+                ClassLikeMember::Method(m) => uses.walk_method(m, &mut ()),
+                ClassLikeMember::Constant(c) => uses.walk_class_like_constant(c, &mut ()),
+                ClassLikeMember::Property(p) => uses.walk_property(p, &mut ()),
+                _ => {}
             }
         }
         for at in uses.0 {
@@ -262,6 +268,11 @@ impl<'arena> Checker<'_, 'arena> {
 
     fn has_attribute(&self, lists: &Sequence<'arena, AttributeList<'arena>>, name: &str) -> Option<Span> {
         lists.iter().flat_map(|l| l.attributes.iter()).find(|a| self.full(&a.name).eq_ignore_ascii_case(name)).map(HasSpan::span)
+    }
+
+    /// The attribute asks PHP not to look where the others stand.
+    fn is_checked_later(&self, lists: &Sequence<'arena, AttributeList<'arena>>) -> bool {
+        self.has_attribute(lists, "DelayedTargetValidation").is_some()
     }
 
     fn overriding_attribute(&mut self, own: &Own<'_, 'arena>, lists: &Sequence<'arena, AttributeList<'arena>>, v: Option<&&DirectVariable<'arena>>, above: &Above) {
@@ -296,6 +307,12 @@ impl<'arena> Checker<'_, 'arena> {
         }
         if above.adapted.contains(&name.to_lowercase()) {
             return;
+        }
+        // The only private method that counts.
+        if name.eq_ignore_ascii_case("__construct")
+            && let Some((owner, _)) = above.parents.iter().find_map(|c| c.methods.iter().find(|t| t.name.eq_ignore_ascii_case("__construct")).map(|t| (c, t))).filter(|(_, t)| t.is_final && t.visibility == Visibility::Private)
+        {
+            return self.report(&m.name, format!("Cannot override final method {}::__construct()", owner.fqn()));
         }
         if let Some((owner, theirs)) = &parent {
             let there = format!("{}::{}()", owner.fqn(), theirs.name);
@@ -387,9 +404,14 @@ impl<'arena> Checker<'_, 'arena> {
         if mine.ampersand.is_none() && self.text(owner).get(..theirs.name_offset as usize).is_some_and(|t| t.trim_end().ends_with('&')) {
             return Some("it doesn't return a reference".into());
         }
+        let is_text = theirs.name.eq_ignore_ascii_case("__toString");
         let theirs = &theirs.native_return_type;
         let allowed = self.printed(&theirs.as_ref()?.to_string(), owner, above)?;
         let Some(r) = &mine.return_type_hint else {
+            // PHP adds the type itself.
+            if self.version >= (8, 0) && is_text {
+                return None;
+            }
             return Some(format!("it needs the return type {}", theirs.as_ref()?));
         };
         let new = self.hint(&r.hint, Some(own)).into_iter().find(|k| self.fits(k, &allowed, &own.full) == Some(false))?;
@@ -464,6 +486,9 @@ impl<'arena> Checker<'_, 'arena> {
     fn descends(&self, from: &str, to: &str) -> Option<bool> {
         // PHP adds these by itself.
         let implicit = ["stringable", "unitenum", "backedenum"].contains(&to);
+        // Asked for by its other name.
+        let named = self.class(to).map(|c| c.fqn().to_lowercase());
+        let to = named.as_deref().unwrap_or(to);
         let (mut todo, mut seen, mut unknown) = (vec![from.to_owned()], HashSet::new(), implicit || self.class(to).is_none());
         while let Some(n) = todo.pop() {
             if n.eq_ignore_ascii_case(to) {
@@ -601,6 +626,19 @@ impl<'arena> Checker<'_, 'arena> {
         if !self.is_from_a_file(&owner) {
             return;
         }
+        let set = modifiers.iter().find_map(|m| match m {
+            Modifier::PrivateSet(_) => Some(Visibility::Private),
+            Modifier::ProtectedSet(_) => Some(Visibility::Protected),
+            Modifier::PublicSet(_) => Some(Visibility::Public),
+            _ => None,
+        });
+        let their_set = theirs.set_visibility.unwrap_or(if theirs.is_readonly { Visibility::Protected } else { theirs.visibility });
+        if set.is_some_and(|mine| rank(mine) > rank(their_set)) && their_set != Visibility::Private && !self.has_hooks(&owner, name) {
+            return self.report(v, format!("Set access level of {shown_name} must be {}(set) or weaker, as in class {there}", shown(their_set)));
+        }
+        if theirs.set_visibility == Some(Visibility::Private) || self.is_final_property(&owner, name) {
+            return self.report(v, format!("Cannot override final property {there}::{shown_name}"));
+        }
         let is_static = modifiers.iter().any(|m| matches!(m, Modifier::Static(_)));
         if is_static != theirs.is_static {
             let (from, to) = if is_static { ("non static", "static") } else { ("static", "non static") };
@@ -646,6 +684,23 @@ impl<'arena> Checker<'_, 'arena> {
         text
     }
 
+    /// Whether `final` stands before the property, by the text of its class.
+    fn is_final_property(&self, owner: &ClassInfo, name: &str) -> bool {
+        let text = self.text(owner);
+        let declared = format!("${name}");
+        let body = text.get(owner.start_offset as usize..owner.end_offset as usize).unwrap_or_default();
+        body.match_indices(&declared).any(|(i, _)| {
+            let is_whole = !body[i + declared.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_');
+            let before = &body[..i];
+            let from = before.rfind([';', '{', '}', '/', '=', ']']).map_or(0, |i| i + 1);
+            // A comment can have the word too: `// the final $x`.
+            let in_comment = before[..from].ends_with('/') && !before[..from].ends_with("*/");
+            let is_modifier = |w: &str| ["final", "public", "protected", "private", "static", "readonly", "var"].contains(&w.to_ascii_lowercase().split('(').next().unwrap_or_default());
+            let mut modifiers = before[from..].split_whitespace().take_while(|w| is_modifier(w));
+            is_whole && !in_comment && modifiers.any(|w| w.eq_ignore_ascii_case("final"))
+        })
+    }
+
     /// Whether the class declares the property with hooks, by its text.
     fn has_hooks(&self, owner: &ClassInfo, name: &str) -> bool {
         let text = self.text(owner);
@@ -656,7 +711,7 @@ impl<'arena> Checker<'_, 'arena> {
 
     fn hooks(&mut self, own: &Own<'_, 'arena>, p: &HookedProperty<'arena>) {
         for h in &p.hook_list.hooks {
-            if let Some(at) = self.has_attribute(&h.attribute_lists, "NoDiscard") {
+            if let Some(at) = self.has_attribute(&h.attribute_lists, "NoDiscard").filter(|_| !self.is_checked_later(&h.attribute_lists)) {
                 self.report_since((8, 5), &at, "#[\\NoDiscard] is not supported for property hooks");
             }
             let Some(given) = h.parameter_list.as_ref().and_then(|l| l.parameters.first()) else { continue };
@@ -673,8 +728,14 @@ impl<'arena> Checker<'_, 'arena> {
     fn constant(&mut self, own: &Own<'_, 'arena>, c: &ClassLikeConstant<'arena>, above: &Above) {
         let is_private = c.modifiers.iter().any(|m| matches!(m, Modifier::Private(_)));
         let is_final = c.modifiers.iter().any(|m| matches!(m, Modifier::Final(_)));
+        let marked = self.has_attribute(&c.attribute_lists, "Override").filter(|_| self.version >= (8, 6) && above.whole && matches!(own.kind, ClassLikeKind::Class | ClassLikeKind::Interface));
         for item in &c.items {
             let name = text_of(item.name.value);
+            if let Some(at) = marked
+                && !above.parents.iter().chain(&above.interfaces).chain(&above.traits).any(|a| a.constants.iter().any(|t| *t.name == *name && t.visibility != Visibility::Private))
+            {
+                self.report(&at, format!("{}::{name} has #[\\Override] attribute, but no matching parent constant exists", own.name));
+            }
             if name.eq_ignore_ascii_case("class") {
                 self.report(&item.name, "A class constant must not be called 'class'; it is reserved for class name fetching");
                 continue;
@@ -720,6 +781,9 @@ impl<'arena> Checker<'_, 'arena> {
 
     /// What can't be an attribute class.
     fn as_attribute(&mut self, lists: &Sequence<'arena, AttributeList<'arena>>, kind: &str, name: &str) {
+        if self.is_checked_later(lists) {
+            return;
+        }
         if let Some(at) = self.has_attribute(lists, "Attribute") {
             self.report_since((8, 5), &at, format!("Cannot apply #[\\Attribute] to {kind} {name}"));
         }
@@ -834,8 +898,14 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Checker<'_, 'arena> {
         if c.modifiers.iter().any(|m| matches!(m, Modifier::Abstract(_))) {
             self.as_attribute(&c.attribute_lists, "abstract class", &own.name);
         }
-        if let Some(at) = self.has_attribute(&c.attribute_lists, "Deprecated") {
+        if let Some(at) = self.has_attribute(&c.attribute_lists, "Deprecated").filter(|_| !self.is_checked_later(&c.attribute_lists)) {
             self.report_since((8, 5), &at, format!("Cannot apply #[\\Deprecated] to class {}", own.name));
+        }
+        if let Some(id) = own.extends.first()
+            && let Some(parent) = self.class(&self.full(id))
+            && parent.kind == ClassLikeKind::Trait
+        {
+            self.report(*id, format!("Class {} cannot extend trait {}", own.name, parent.fqn()));
         }
         if let Some(id) = own.extends.first()
             && let Some(parent) = self.class(&self.full(id))
