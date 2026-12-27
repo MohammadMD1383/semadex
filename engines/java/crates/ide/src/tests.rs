@@ -7682,3 +7682,53 @@ class Main {
     assert!(after.status.success(), "{}", String::from_utf8_lossy(&after.stderr));
     assert_eq!(before.stdout, after.stdout);
 }
+
+#[test]
+fn inlining_statements_does_not_shadow_body_fields_with_generated_names() {
+    let source = r#"
+class Main {
+    private int result = 40;
+    private int a1 = 100;
+
+    private int $0compute() {
+        int a = 1;
+        return result + a + a1;
+    }
+
+    int caller(int a) {
+        return compute();
+    }
+}
+"#;
+    let after = inlined_statements(source).unwrap();
+    assert!(after.contains("int a2 = 1;"), "{after}");
+    assert!(after.contains("int result1 = result + a2 + a1;"), "{after}");
+    assert!(after.contains("return result1;"), "{after}");
+
+    use std::{fs, process::Command};
+    if !Command::new("java").arg("--version").output().is_ok_and(|out| out.status.success()) {
+        return;
+    }
+    let runnable = format!(
+        "{source}\nclass Runner {{ public static void main(String[] args) {{ System.out.println(new Main().caller(5)); }} }}\n"
+    );
+    let after_runnable = format!(
+        "{after}\nclass Runner {{ public static void main(String[] args) {{ System.out.println(new Main().caller(5)); }} }}\n"
+    );
+    let dir = std::env::temp_dir().join(format!("semadex-inline-fields-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let run = |text: &str| {
+        let file = dir.join("Runner.java");
+        fs::write(&file, text).unwrap();
+        let compile = Command::new("javac").arg(&file).output().unwrap();
+        assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+        Command::new("java").arg("-cp").arg(&dir).arg("Runner").output().unwrap()
+    };
+    let before_out = run(&runnable.replace("$0", ""));
+    let after_out = run(&after_runnable);
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(before_out.status.success(), "{}", String::from_utf8_lossy(&before_out.stderr));
+    assert!(after_out.status.success(), "{}", String::from_utf8_lossy(&after_out.stderr));
+    assert_eq!(String::from_utf8_lossy(&before_out.stdout).trim(), "141");
+    assert_eq!(before_out.stdout, after_out.stdout);
+}

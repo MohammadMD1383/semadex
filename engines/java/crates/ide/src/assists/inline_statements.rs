@@ -446,6 +446,14 @@ impl Inlined<'_> {
             .map(|token| token.text().to_owned())
             .chain(brought.iter().cloned())
             .collect();
+        // Do not introduce or rename a local to the name of an unqualified field
+        // (or its static class qualifier) referenced by the inlined body.
+        for (_, name, qualifier) in &self.fields {
+            taken.insert(name.clone());
+            if let Some(q) = qualifier.as_deref().filter(|q| *q != "this") {
+                taken.insert(q.to_owned());
+            }
+        }
         let mut hiding: FxHashSet<String> =
             local_names_around(ctx, call.syntax()).into_iter().collect();
         hiding.extend(brought.iter().cloned());
