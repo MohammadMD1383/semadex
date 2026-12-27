@@ -1659,6 +1659,8 @@ impl Call<'_> {
         match new {
             Some(new) => v["new_errors"] = json!(new),
             None if !compare && !files.is_empty() => v["notices"] = json!(["so many files changed that they weren't looked at for new errors; `check --all` does it"]),
+            // An engine that has to compile for it says it only if it knows how things were before.
+            None if !files.is_empty() => v["notices"] = json!(["not looked at for new errors, which takes a check before the change to compare with; `check --all` tells what is wrong now"]),
             None => {}
         }
         if !warnings.is_empty() {
