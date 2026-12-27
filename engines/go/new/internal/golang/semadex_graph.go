@@ -70,11 +70,33 @@ var wellKnown = strings.Fields(`String GoString Error Format Is As Unwrap Read W
 	MarshalXML UnmarshalXML MarshalXMLAttr UnmarshalXMLAttr MarshalYAML UnmarshalYAML MarshalTOML UnmarshalTOML GobEncode GobDecode
 	IsZero LogValue Set Type`)
 
-// SemadexUses builds the graph.
-func SemadexUses(ctx context.Context, snapshot *cache.Snapshot) (*SemadexGraph, error) {
+// SemadexUses builds the graph of the snapshots that each hands to add. Files below the roots that
+// are in none of them count too, as far as their text tells.
+func SemadexUses(ctx context.Context, roots []string, each func(add func(*cache.Snapshot) error) error) (*SemadexGraph, error) {
+	b := &usesBuilder{
+		SemadexGraph: &SemadexGraph{Dirs: make(map[string]*SemadexDir), byPlace: make(map[place]int), starts: make(map[string]bool)},
+		seen:         make(map[string]bool),
+		interfaces:   make(map[string]bool),
+		packages:     make(map[string]int),
+	}
+	for _, n := range wellKnown {
+		b.interfaces[n] = true
+	}
+	if err := each(func(snapshot *cache.Snapshot) error { return b.addAll(ctx, snapshot) }); err != nil {
+		return nil, err
+	}
+	b.outside = make(map[string]bool)
+	for _, root := range roots {
+		b.names(root)
+	}
+	b.link()
+	return b.SemadexGraph, nil
+}
+
+func (b *usesBuilder) addAll(ctx context.Context, snapshot *cache.Snapshot) error {
 	all, err := snapshot.WorkspaceMetadata(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// The variant for tests has all files of a package.
 	widest := make(map[metadata.PackagePath]*metadata.Package)
@@ -86,17 +108,11 @@ func SemadexUses(ctx context.Context, snapshot *cache.Snapshot) (*SemadexGraph, 
 			widest[mp.PkgPath] = mp
 		}
 	}
-	b := &usesBuilder{
-		SemadexGraph: &SemadexGraph{Dirs: make(map[string]*SemadexDir), byPlace: make(map[place]int), starts: make(map[string]bool)},
-		seen:         make(map[string]bool),
-		interfaces:   make(map[string]bool),
-		packages:     make(map[string]bool),
-	}
-	for _, n := range wellKnown {
-		b.interfaces[n] = true
-	}
 	var ids []metadata.PackageID
 	for _, mp := range widest {
+		if !slices.ContainsFunc(mp.CompiledGoFiles, func(uri protocol.DocumentURI) bool { return !b.seen[uri.Path()] }) {
+			continue // a module that another one brought
+		}
 		ids = append(ids, mp.ID)
 		dir := mp.CompiledGoFiles[0].DirPath()
 		if b.Dirs[dir] == nil {
@@ -105,14 +121,9 @@ func SemadexUses(ctx context.Context, snapshot *cache.Snapshot) (*SemadexGraph, 
 	}
 	slices.Sort(ids)
 	if err := snapshot.SemadexEach(ctx, ids, func(pkg *cache.Package) { b.collect(snapshot, pkg) }); err != nil {
-		return nil, err
+		return err
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	b.names(snapshot.View().Root().Path())
-	b.link()
-	return b.SemadexGraph, nil
+	return ctx.Err()
 }
 
 type usesBuilder struct {
@@ -120,7 +131,7 @@ type usesBuilder struct {
 	mu         sync.Mutex
 	seen       map[string]bool // files
 	interfaces map[string]bool // names of methods of interfaces
-	packages   map[string]bool // whose interfaces are known
+	packages   map[string]int  // how many names of it are known
 	pending    []use
 	receivers  []use
 	outside    map[string]bool // names in files that aren't Go or not in this build
@@ -298,12 +309,16 @@ func fromOutside(doc *ast.CommentGroup) bool {
 
 // interfacesOf learns the names of the methods of interfaces, in a package and all below it.
 func (b *usesBuilder) interfacesOf(pkg *types.Package, seen map[string]bool) {
-	if b.packages[pkg.Path()] || seen[pkg.Path()] {
+	if seen[pkg.Path()] {
 		return
 	}
 	seen[pkg.Path()] = true
 	// One that is only mentioned by another has just what that needs, until it is imported itself.
-	b.packages[pkg.Path()] = pkg.Complete() && pkg.Scope().Len() > 0
+	if n := pkg.Scope().Len(); n > b.packages[pkg.Path()] {
+		b.packages[pkg.Path()] = n
+	} else {
+		return
+	}
 	for _, name := range pkg.Scope().Names() {
 		if t, ok := pkg.Scope().Lookup(name).(*types.TypeName); ok {
 			if i, ok := t.Type().Underlying().(*types.Interface); ok {
@@ -342,7 +357,6 @@ func (b *usesBuilder) template(text string) {
 // names reads the names in files that the type checker doesn't see: Go files of other builds,
 // assembler, and templates.
 func (b *usesBuilder) names(root string) {
-	b.outside = make(map[string]bool)
 	filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil

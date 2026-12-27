@@ -634,7 +634,7 @@ func (c *changeSet) introduceParameter(f *changeFile, start, end token.Pos, name
 		return nil, err
 	}
 	f.replace(e.Pos(), e.End(), name)
-	return c.changeSignature(loc, text)
+	return c.changeSignature(loc, text, nil)
 }
 
 // encapsulated returns the field that is declared at a name, and its type, if methods could stand for it.
@@ -648,7 +648,51 @@ func encapsulated(f *changeFile, cur inspector.Cursor, id *ast.Ident) (*types.Va
 		return nil, nil, false
 	}
 	spec := s.Parent().Node().(*ast.TypeSpec)
-	return v, spec, !spec.Assign.IsValid()
+	return v, spec, !spec.Assign.IsValid() && !holdsLock(v.Type(), nil)
+}
+
+// tagBeside returns the first tag in the struct of a field, "" if there is none.
+func tagBeside(cur inspector.Cursor) string {
+	for _, fl := range cur.Parent().Parent().Node().(*ast.FieldList).List {
+		if fl.Tag != nil {
+			return fl.Tag.Value
+		}
+	}
+	return ""
+}
+
+// holdsLock reports whether a value may not be copied, since it is or contains something with a Lock
+// method for its pointer, such as sync.Mutex, sync.Once and the types of sync/atomic.
+func holdsLock(t types.Type, seen map[types.Type]bool) bool {
+	if seen[t] {
+		return false
+	}
+	if seen == nil {
+		seen = make(map[types.Type]bool)
+	}
+	seen[t] = true
+	switch u := t.Underlying().(type) {
+	case *types.Array:
+		return holdsLock(u.Elem(), seen)
+	case *types.Struct:
+		has := func(t types.Type, name string) bool {
+			for sel := range types.NewMethodSet(t).Methods() {
+				if sel.Obj().Name() == name && sel.Obj().(*types.Func).Signature().Params().Len() == 0 {
+					return true
+				}
+			}
+			return false
+		}
+		if p := types.NewPointer(t); has(p, "Lock") && has(p, "Unlock") && !has(t, "Lock") {
+			return true
+		}
+		for f := range u.Fields() {
+			if holdsLock(f.Type(), seen) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // encapsulate gives a field a method to read it and one to set it. An exported field is no longer
@@ -656,7 +700,7 @@ func encapsulated(f *changeFile, cur inspector.Cursor, id *ast.Ident) (*types.Va
 func (c *changeSet) encapsulate(f *changeFile, cur inspector.Cursor, id *ast.Ident, param string) ([]protocol.DocumentChange, error) {
 	v, spec, ok := encapsulated(f, cur, id)
 	if !ok {
-		return nil, fmt.Errorf("`%s` is not a field of a struct type with a name", id.Name)
+		return nil, fmt.Errorf("`%s` is not a field that methods could stand for", id.Name)
 	}
 	get, set, _ := strings.Cut(param, ",")
 	get, set = strings.TrimSpace(get), strings.TrimSpace(set)
@@ -685,9 +729,9 @@ func (c *changeSet) encapsulate(f *changeFile, cur inspector.Cursor, id *ast.Ide
 	if get == field {
 		return nil, fmt.Errorf("the method can't have the name of the field, `%s`", field)
 	}
-	if fl := cur.Parent().Node().(*ast.Field); id.IsExported() {
-		if fl.Tag != nil {
-			return nil, fmt.Errorf("`%s` has the tag %s, and encoders see only exported fields", id.Name, fl.Tag.Value)
+	if id.IsExported() {
+		if tag := tagBeside(cur); tag != "" {
+			return nil, fmt.Errorf("`%s` has the tag %s, and encoders see only exported fields", spec.Name.Name, tag)
 		}
 		loc, err := f.pgf.NodeLocation(id)
 		if err != nil {
