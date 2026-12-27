@@ -1343,6 +1343,35 @@ fn what_a_stub_leaves_out_is_found_in_its_module() {
 }
 
 #[test]
+fn a_rename_reaches_stubs_and_metaclasses() {
+    let stub = ("m.pyi", "from typing import overload\n\n@overload\ndef f(size: int) -> int: ...\n@overload\ndef f(size: str) -> str: ...\n\nclass A:\n    def go(self, size: int) -> int: ...\n");
+    let of = ("m.py", "def f(size): return size\n\nclass A:\n    def go(self, size): return size\n");
+    let user = ("b.py", "from m import A, f\n\nf(size=1)\nA().go(size=2)\n");
+    let now = renamed("s_stub", &[stub, user, (of.0, &of.1.replace("f(size", "f(|size"))], "width").unwrap();
+    assert_eq!(now["m.pyi"], stub.1.replacen("size", "width", 2));
+    assert_eq!(now["b.py"], user.1.replacen("size", "width", 1));
+    let now = refactored("s_sig", &[("pyproject.toml", PROJECT), stub, user, (of.0, &of.1.replace("def go", "def |go"))], "signature", "size, x=1").unwrap();
+    assert_eq!(now["m.pyi"], stub.1.replace("self, size: int", "self, size: int, x=1"));
+    let mut e = Engine::new("s_refs", &[("pyproject.toml", PROJECT), stub, user, ("m.py", of.1)]);
+    for at in ["def |f(", "def |go("] {
+        let marked = of.1.replacen(&at.replace('|', ""), at, 1);
+        let items = e.at("textDocument/prepareCallHierarchy", "m.py", &marked);
+        assert_eq!(e.ask("callHierarchy/incomingCalls", json!({"item": items[0]})).as_array().unwrap().len(), 1, "{at}");
+        let (offset, line) = (marked.find('|').unwrap(), marked[..marked.find('|').unwrap()].matches('\n').count());
+        let character = offset - marked[..offset].rfind('\n').map_or(0, |i| i + 1);
+        let refs = e.ask("textDocument/references", json!({"textDocument": {"uri": e.uri("m.py")}, "position": {"line": line, "character": character}, "context": {"includeDeclaration": false}}));
+        assert!(refs.as_array().unwrap().iter().any(|r| r["uri"].as_str().unwrap().ends_with("b.py")), "{at} {refs}");
+    }
+    // An override that has the new parameter already.
+    let a = "class A:\n    def |go(self): ...\n\nclass B(A):\n    def go(self, x=1): ...\n";
+    let why = refactored("s_twice", &[("pyproject.toml", PROJECT), ("a.py", a)], "signature", "x=1").unwrap_err();
+    assert!(why.contains("a.py:5: `x` is a parameter there already"), "{why}");
+    let a = "class Meta(type):\n    def __init__(cls, *a):\n        cls.hooks = 1\n\nclass A(metaclass=Meta):\n    |hooks: int\n    def go(self): return self.hooks\n";
+    let now = renamed("s_meta", &[("a.py", a)], "ways").unwrap();
+    assert_eq!(now["a.py"], a.replace('|', "").replace("hooks", "ways"));
+}
+
+#[test]
 fn a_class_whose_decorator_is_unknown_is_still_a_class() {
     let a = "import nothere\n\n@nothere.mark()\nclass |Base:\n    def go(self): ...\n\nclass Child(Base): ...\n";
     let b = "import a\nfrom a import Base as B\n\nclass X(a.Base): ...\n\nclass Y(B):\n    def go(self): ...\n";
@@ -1477,6 +1506,22 @@ fn says_which_name_was_meant() {
     assert_eq!(all, [Some("`OrderedDict`?"), Some("`path`?"), Some("`total`?"), Some("`price`?"), Some("`count`?"), Some("`append`?"), None, None], "{found:?}");
     let fix = actions(&mut e, "a.py", "quickfix").into_iter().find(|a| a["title"] == "Change to `price`").unwrap();
     assert_eq!(applied(&e, "a.py", &fix["edit"]), code.replace("prcie", "price"));
+}
+
+#[test]
+fn what_hasattr_denies_is_still_run() {
+    let code = "class A:\n    def |go(self): ...\n\n    @property\n    def pin(self):\n        if not hasattr(self, \"_pin\"):\n            self._pin = self.go()\n        return self._pin\n";
+    let now = renamed("denied", &[("a.py", code)], "run").unwrap();
+    assert_eq!(now["a.py"], code.replace('|', "").replace("go(", "run("));
+}
+
+#[test]
+fn a_name_without_a_value_yet_was_not_meant() {
+    let code = "def f():\n    with Client() as client: ...\n    for field in list(fielsd): ...\n    while f:\n        print(totl)\n        total = 1\n\n\ndef g(client):\n    with Client() as client: ...\n\n\nclass Stream(Streams): ...\n";
+    let mut e = Engine::new("not_meant", &[("pyproject.toml", PROJECT), ("a.py", code)]);
+    let found = e.found(&["a.py"], 1);
+    let meant: Vec<_> = found.iter().map(|f| f.split_once("Did you mean ").map(|(_, m)| m)).collect();
+    assert_eq!(meant, [Some("`client`?"), None, None, None, Some("`total`?")], "{found:#?}");
 }
 
 #[test]

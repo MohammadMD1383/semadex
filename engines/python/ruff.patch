@@ -399,7 +399,7 @@ index 29cb91a..629f530 100644
      pub fn deprecated(&self) -> bool {
          self.member.as_ref().is_some_and(|member| member.deprecated)
 diff --git a/crates/ty_ide/src/call_hierarchy/incoming_calls.rs b/crates/ty_ide/src/call_hierarchy/incoming_calls.rs
-index e3cb9d2..6431b60 100644
+index e3cb9d2..18952fb 100644
 --- a/crates/ty_ide/src/call_hierarchy/incoming_calls.rs
 +++ b/crates/ty_ide/src/call_hierarchy/incoming_calls.rs
 @@ -1,3 +1,4 @@
@@ -476,7 +476,16 @@ index e3cb9d2..6431b60 100644
      let module = parsed_module(db, file.python_file(db)).load(db);
      let source_file = file.file(db);
      let model = SemanticModel::new(db, file);
-@@ -76,7 +130,7 @@ pub fn incoming_calls(db: &dyn Db, file: ProgramFile<'_>, offset: TextSize) -> V
+@@ -45,6 +99,8 @@ pub fn incoming_calls(db: &dyn Db, file: ProgramFile<'_>, offset: TextSize) -> V
+     let Some(target_definitions) = target_definitions.goto_declaration(&model, &goto_target) else {
+         return Vec::new();
+     };
++    let target_definitions =
++        Definitions::new(crate::references::with_twins(db, target_definitions.iter().cloned()));
+     let Some(target_text) = goto_target.to_string() else {
+         return Vec::new();
+     };
+@@ -76,7 +132,7 @@ pub fn incoming_calls(db: &dyn Db, file: ProgramFile<'_>, offset: TextSize) -> V
      if is_externally_visible {
          let program = model.program();
          let files = db.project().files(db);
@@ -800,7 +809,7 @@ index c46e14c..f7dd54d 100644
      TypeHierarchyItem, prepare_type_hierarchy, type_hierarchy_subtypes, type_hierarchy_supertypes,
  };
 diff --git a/crates/ty_ide/src/references.rs b/crates/ty_ide/src/references.rs
-index 3b93c30..e74377d 100644
+index 3b93c30..ed5d844 100644
 --- a/crates/ty_ide/src/references.rs
 +++ b/crates/ty_ide/src/references.rs
 @@ -10,7 +10,7 @@
@@ -821,10 +830,32 @@ index 3b93c30..e74377d 100644
  use rustc_hash::{FxHashMap, FxHashSet};
  use smallvec::SmallVec;
  use ty_project::parallel::{ParallelIteratorExt, minimum_parallel_job_len};
-@@ -141,6 +141,59 @@ pub(crate) fn references(
+@@ -127,7 +127,7 @@ pub(crate) fn references(
+     let search = LocalReferenceSearch {
+         target_text: &target_text,
+         matcher: NameMatcher::new(&target_text),
+-        target_definitions: target_definitions.iter().cloned().collect(),
++        target_definitions: with_twins(db, target_definitions.iter().cloned()),
+         import_alias_resolution,
+         fixture_resolution,
+     };
+@@ -141,6 +141,72 @@ pub(crate) fn references(
      )
  }
  
++/// A stub `a.pyi` and `a.py` say the same twice: who uses one uses the other.
++pub(crate) fn with_twins<'db, C: FromIterator<ResolvedDefinition<'db>>>(
++    db: &'db dyn Db,
++    definitions: impl Iterator<Item = ResolvedDefinition<'db>>,
++) -> C {
++    definitions
++        .flat_map(|definition| {
++            let twins = ty_python_semantic::twins_of_definition(db, &definition);
++            std::iter::once(definition).chain(twins)
++        })
++        .collect()
++}
++
 +/// Finds in one search what refers to any of several definitions of the same name.
 +pub(crate) fn references_of_all(
 +    db: &dyn Db,
@@ -863,7 +894,7 @@ index 3b93c30..e74377d 100644
 +    let search = LocalReferenceSearch {
 +        target_text: &target_text,
 +        matcher: NameMatcher::new(&target_text),
-+        target_definitions,
++        target_definitions: with_twins(db, target_definitions.into_iter()),
 +        import_alias_resolution: mode.to_import_alias_resolution(),
 +        fixture_resolution: None,
 +    };
@@ -881,7 +912,7 @@ index 3b93c30..e74377d 100644
  fn references_for_search(
      db: &dyn Db,
      file: ProgramFile<'_>,
-@@ -185,7 +238,13 @@ fn references_for_search(
+@@ -185,7 +251,13 @@ fn references_for_search(
                  .filter(|other| *other != source_file)
                  .collect()
          };
@@ -895,7 +926,7 @@ index 3b93c30..e74377d 100644
          let other_references = files
              .into_par_iter()
              .with_min_len(minimum_job_len)
-@@ -198,7 +257,7 @@ fn references_for_search(
+@@ -198,7 +270,7 @@ fn references_for_search(
                  let other_file = ProgramFile::new(db, other_file, program);
                  // A parameter's declaration and body uses must also be searched when the
                  // request starts from a keyword argument in another file.
@@ -904,7 +935,7 @@ index 3b93c30..e74377d 100644
                      || is_externally_visible_symbol
                      || search.target_definitions.iter().any(|resolved| {
                          resolved
-@@ -211,7 +270,11 @@ fn references_for_search(
+@@ -211,7 +283,11 @@ fn references_for_search(
                      // Outside their defining files, parameters can be referenced via keyword
                      // argument labels (e.g. `f(param=...)`). Only consider keyword arguments here.
                      references_for_keyword_arguments_in_file(db, other_file, search, mode)
@@ -916,7 +947,7 @@ index 3b93c30..e74377d 100644
              })
              .flat_map_iter(|references| references)
              .collect::<Vec<_>>();
-@@ -1081,6 +1144,19 @@ impl<'a> LocalReferencesFinder<'a> {
+@@ -1081,6 +1157,19 @@ impl<'a> LocalReferencesFinder<'a> {
  
          let file = local_definition.file(db);
          let module = ruff_db::parsed::parsed_module(db, local_definition.python_file(db)).load(db);
@@ -1773,7 +1804,7 @@ index abaa3b4..9da63ee 100644
  strum = { workspace = true }
  strum_macros = { workspace = true }
 diff --git a/crates/ty_python_semantic/src/lib.rs b/crates/ty_python_semantic/src/lib.rs
-index 468d46c..61df8d2 100644
+index 468d46c..75f3f20 100644
 --- a/crates/ty_python_semantic/src/lib.rs
 +++ b/crates/ty_python_semantic/src/lib.rs
 @@ -46,7 +46,7 @@ pub use ty_site_packages::{
@@ -1781,7 +1812,7 @@ index 468d46c..61df8d2 100644
      ImplementationsFinder, ImportAliasResolution, ResolvedDefinition, TypeHierarchyClass,
      definitions_for_attribute, definitions_for_bin_op, definitions_for_imported_symbol,
 -    definitions_for_name, definitions_for_unary_op, map_stub_definition, type_hierarchy_prepare,
-+    definitions_for_name, definitions_for_unary_op, decorated_class_at, is_hierarchy_class, map_stub_definition, type_hierarchy_prepare,
++    definitions_for_name, definitions_for_unary_op, decorated_class_at, is_hierarchy_class, map_stub_definition, twins_of_definition, type_hierarchy_prepare,
      type_hierarchy_subtypes, type_hierarchy_supertypes,
  };
  pub use types::{
@@ -3606,7 +3637,7 @@ index 0000000..13d915c
 +    })
 +}
 diff --git a/crates/ty_python_semantic/src/types/ide_support.rs b/crates/ty_python_semantic/src/types/ide_support.rs
-index 87479ef..4e1345b 100644
+index 87479ef..9419c90 100644
 --- a/crates/ty_python_semantic/src/types/ide_support.rs
 +++ b/crates/ty_python_semantic/src/types/ide_support.rs
 @@ -17,11 +17,12 @@ use crate::types::{
@@ -3624,7 +3655,67 @@ index 87479ef..4e1345b 100644
  use rustc_hash::FxHashSet;
  use ty_module_resolver::{ImportingFile, Module, ResolverFile};
  use ty_python_core::definition::{Definition, DefinitionKind};
-@@ -1915,10 +1916,8 @@ pub fn type_hierarchy_supertypes<'db>(
+@@ -33,7 +34,7 @@ mod unused_binding_support;
+ 
+ use crate::types::definition_resolution::{self, user_visible_definitions};
+ pub use crate::types::definition_resolution::{ImportAliasResolution, ResolvedDefinition};
+-pub use stub_mapping::map_stub_definition;
++pub use stub_mapping::{map_stub_definition, twins_of_definition};
+ pub use unreachable_code::{UnreachableKind, UnreachableRange, unreachable_ranges};
+ pub use unused_binding_support::{UnusedBinding, unused_bindings};
+ 
+@@ -1805,7 +1806,40 @@ mod stub_mapping {
+             }
+         };
+ 
+-        // Walk down the lexical name path in the real file.
++        definitions_at_path(db, &env, real_parse_file, &path)
++    }
++
++    /// What says the same in the file next to it: `a.pyi` for `a.py`, and the other way around.
++    pub fn twins_of_definition<'db>(
++        db: &'db dyn Db,
++        def: &ResolvedDefinition<'db>,
++    ) -> Vec<ResolvedDefinition<'db>> {
++        let twins = || {
++            let ResolvedDefinition::Definition(definition) = *def else {
++                return None;
++            };
++            let program_file = def.program_file(db)?;
++            let own = program_file.file(db).path(db).as_system_path()?;
++            let other = match own.extension()? {
++                "pyi" => own.with_extension("py"),
++                "py" => own.with_extension("pyi"),
++                _ => return None,
++            };
++            let other = ruff_db::files::system_path_to_file(db, &other).ok()?;
++            let env = ProgramEnvironment::from_file(program_file);
++            let path = lexical_name_path_for_definition(db, definition)?;
++            definitions_at_path(db, &env, ProgramFile::new(db, other, env.program(db)), &path)
++        };
++        twins().unwrap_or_default()
++    }
++
++    /// Walks down the lexical name path in a file.
++    fn definitions_at_path<'db>(
++        db: &'db dyn Db,
++        env: &ProgramEnvironment<'db>,
++        real_parse_file: ProgramFile<'db>,
++        path: &[ruff_python_ast::name::Name],
++    ) -> Option<Vec<ResolvedDefinition<'db>>> {
+         let mut definitions = Vec::new();
+         let index = semantic_index(db, real_parse_file);
+         let global_scope = global_scope(db, real_parse_file);
+@@ -1829,7 +1863,7 @@ mod stub_mapping {
+                             .flat_map(|definition| {
+                                 resolve_definition(
+                                     db,
+-                                    &env,
++                                    env,
+                                     definition,
+                                     Some(component.as_str()),
+                                     ImportAliasResolution::ResolveAliases,
+@@ -1915,10 +1949,8 @@ pub fn type_hierarchy_supertypes<'db>(
          return vec![];
      }
  
@@ -3636,7 +3727,7 @@ index 87479ef..4e1345b 100644
          .map(|class_literal| class_literal_to_hierarchy_info(db, class_literal))
          .collect();
      // Every class implicitly inherits from `object` when no explicit
-@@ -2006,17 +2005,14 @@ fn direct_subtypes<'db>(
+@@ -2006,17 +2038,14 @@ fn direct_subtypes<'db>(
          let _ast_guard =
              parsed_module(db, program_file.python_file(db)).load_then_clear_on_drop(db);
          for &class_ty in reachable_class_literals_in_file(db, program_file) {
@@ -3657,7 +3748,7 @@ index 87479ef..4e1345b 100644
              };
              if is_subtype {
                  subtypes.push(class_literal_to_hierarchy_info(db, class_ty));
-@@ -2056,7 +2052,7 @@ fn reachable_class_literals_in_file<'db>(
+@@ -2056,7 +2085,7 @@ fn reachable_class_literals_in_file<'db>(
          }
  
          // Convert the definition's type into a ClassLiteral, dropping anything that doesn't produce a usable class object.
@@ -3666,7 +3757,7 @@ index 87479ef..4e1345b 100644
              classes.push(class);
          }
      }
-@@ -2064,6 +2060,111 @@ fn reachable_class_literals_in_file<'db>(
+@@ -2064,6 +2093,111 @@ fn reachable_class_literals_in_file<'db>(
      classes.into_boxed_slice()
  }
  
@@ -3778,7 +3869,7 @@ index 87479ef..4e1345b 100644
  /// Extract a `ClassLiteral` from a `Type`, handling various type forms.
  fn extract_class_literal<'db>(
      db: &'db dyn Db,
-@@ -2180,7 +2281,19 @@ fn class_literal_to_hierarchy_info<'db>(
+@@ -2180,7 +2314,19 @@ fn class_literal_to_hierarchy_info<'db>(
  }
  
  pub fn constructor_signature(model: &SemanticModel, call_expr: &ast::ExprCall) -> Option<String> {
@@ -3799,7 +3890,7 @@ index 87479ef..4e1345b 100644
      let db = model.db();
      let class_name = function_ty.as_class_literal()?.name(db);
      let env = &model.program_environment();
-@@ -2208,15 +2321,21 @@ pub fn constructor_signature(model: &SemanticModel, call_expr: &ast::ExprCall) -
+@@ -2208,15 +2354,21 @@ pub fn constructor_signature(model: &SemanticModel, call_expr: &ast::ExprCall) -
              .map(|overload| display_sig(&overload.signature));
      }
  
@@ -3933,6 +4024,31 @@ index 050b197..5d714a8 100644
              | Type::TypeIs(_)
              | Type::TypeGuard(_) => match ty.to_meta_type(db, env) {
                  Type::ClassLiteral(class_literal) => {
+diff --git a/crates/ty_python_semantic/src/types/narrow.rs b/crates/ty_python_semantic/src/types/narrow.rs
+index 4d14336..0e876d0 100644
+--- a/crates/ty_python_semantic/src/types/narrow.rs
++++ b/crates/ty_python_semantic/src/types/narrow.rs
+@@ -4717,6 +4717,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
+                 let [first_arg, second_arg] = &*expr_call.arguments.args else {
+                     return None;
+                 };
++                let first_type = inference.expression_type(first_arg);
+                 let first_arg = PlaceExpr::try_from_expr(first_arg)?;
+                 let function = function_type.known(db)?;
+                 let place = self.expect_place(&first_arg);
+@@ -4739,6 +4740,12 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
+                         [(attr, Type::object())],
+                     );
+ 
++                    // `if not hasattr(self, "_cache"): self._cache = {}` runs, although the class
++                    // says somewhere that it has the attribute.
++                    if !is_positive && first_type.is_subtype_of(db, &self.env, constraint) {
++                        return None;
++                    }
++
+                     return Some(NarrowingConstraints::from_iter([(
+                         place,
+                         NarrowingConstraint::intersection(constraint.negate_if(
 diff --git a/crates/ty_python_semantic/src/types/written.rs b/crates/ty_python_semantic/src/types/written.rs
 new file mode 100644
 index 0000000..eee2327

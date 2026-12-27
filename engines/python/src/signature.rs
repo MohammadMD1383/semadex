@@ -411,6 +411,29 @@ fn is_of_project(db: &ProjectDatabase, file: File) -> bool {
     ty_project::Db::project(db).files(db).contains(file)
 }
 
+/// What a stub `a.pyi` next to `a.py` says about the same function, or the function that a stub is about.
+pub fn twins(db: &ProjectDatabase, at: &Place) -> Vec<Place> {
+    let other = || {
+        let path = text::disk_path(db, at.file)?;
+        let other = match path.extension()? {
+            "pyi" => path.with_extension("py"),
+            "py" => path.with_extension("pyi"),
+            _ => return None,
+        };
+        ruff_db::files::system_path_to_file(db, &other).ok()
+    };
+    let Some(other) = other() else { return vec![] };
+    let s = Source::new(db, at.file);
+    let Some(f) = function_at(s.body(), at.name) else { return vec![] };
+    let there = Source::new(db, other);
+    let body = match f.class {
+        Some(c) if s.body().iter().any(|b| b.range() == c.range()) => there.body().iter().filter_map(|b| b.as_class_def_stmt()).find(|x| x.name.as_str() == c.name.as_str()).map_or(&[][..], |c| &c.body),
+        None if s.body().iter().any(|b| b.range() == f.function.range()) => there.body(),
+        _ => return vec![],
+    };
+    body.iter().filter_map(|b| b.as_function_def_stmt()).filter(|x| x.name.as_str() == f.function.name.as_str()).map(|x| Place { file: other, name: x.name.range() }).collect()
+}
+
 /// The method of this name in the class itself.
 fn method_of(db: &ProjectDatabase, class: &Place, name: &str) -> Result<Option<Place>, String> {
     let s = Source::new(db, class.file);
@@ -443,7 +466,18 @@ pub fn done(db: &ProjectDatabase, file: File, range: TextRange, wanted: &str) ->
     let name = f.function.name.to_string();
     let mut wish = wish(wanted)?;
     let first = plan_of(&s, &f, &mut wish, None)?;
-    let family = family(db, &s, &f)?;
+    let mut family = family(db, &s, &f)?;
+    for m in family.members.clone() {
+        let twins = twins(db, &m);
+        if twins.len() > 1 {
+            return Err(format!("{}: `{name}` is defined more than once there", Source::new(db, twins[1].file).place(twins[1].name.start())));
+        }
+        for t in twins {
+            if !family.members.iter().any(|x| same_place(x, &t)) {
+                family.members.push(t);
+            }
+        }
+    }
     let is_easy = is_compatible(&first.old, &first.new);
     let mut change = Change::default();
     let mut plans: Vec<(Place, Plan)> = Vec::new();
@@ -458,6 +492,9 @@ pub fn done(db: &ProjectDatabase, file: File, range: TextRange, wanted: &str) ->
             for n in &mut plan.new {
                 n.now.annotation = None;
             }
+        }
+        if let Some(n) = plan.new.iter().find(|n| plan.new.iter().filter(|x| x.now.name == n.now.name).count() > 1) {
+            return Err(format!("{}: `{}` is a parameter there already", s.place(m.name.start()), n.now.name));
         }
         // `def f(self, *args, **kwargs)` hands on whatever it gets.
         if !is_first && plan.old.iter().skip(usize::from(plan.has_receiver)).all(|p| matches!(p.kind, Kind::Rest | Kind::Keywords)) {
@@ -563,6 +600,9 @@ pub fn done(db: &ProjectDatabase, file: File, range: TextRange, wanted: &str) ->
     let mut notes = Vec::new();
     if !unsure.is_empty() {
         notes.push(format!("not changed, because the type before `.{name}(` is unknown there: {}", listed(&unsure)));
+    }
+    if name == "__call__" && !is_easy {
+        notes.push("calls of its objects where their type is unknown are not changed and can't be listed, such as `self.validator(…)`".to_string());
     }
     let together = if is_easy { vec![] } else { put_together(db, &name) };
     if !together.is_empty() {

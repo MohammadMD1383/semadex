@@ -325,7 +325,12 @@ impl Rename<'_> {
             return Ok(());
         }
         let old = self.old.clone();
-        let line = relatives(self.db, work, |c| !given_at(self.db, c, &old).is_empty());
+        let has = |c: &Place| !given_at(self.db, c, &old).is_empty();
+        let mut line = relatives(self.db, work, has);
+        let tied = by_metaclass(self.db, &line, &old);
+        if !tied.is_empty() {
+            line = relatives(self.db, line.classes.into_iter().chain(tied).collect(), has);
+        }
         if let Some(title) = line.outside {
             return Err(format!("`{title}.{old}`, which it overrides, is not part of the project"));
         }
@@ -397,6 +402,17 @@ impl Rename<'_> {
             }
             self.follow_all(&more);
         }
+        let mut more = Vec::new();
+        for (f, r) in self.places() {
+            let s = Source::new(self.db, f);
+            let Kind::Parameter(function) = kind_at(&s, r) else { continue };
+            for t in signature::twins(self.db, &Place { file: f, name: function.name.range() }) {
+                let there = Source::new(self.db, t.file);
+                let Some(x) = signature::function_at(there.body(), t.name) else { continue };
+                more.extend(x.function.parameters.iter().filter(|p| p.name().as_str() == self.old && !self.found.contains(&(t.file, p.name().range()))).map(|p| (t.file, p.name().start())));
+            }
+        }
+        self.follow_all(&more);
         let mut functions: Vec<(File, TextRange)> = Vec::new();
         for (f, r) in self.places() {
             let s = Source::new(self.db, f);
@@ -602,7 +618,7 @@ impl Rename<'_> {
             let mut classes = Classes(vec![]);
             s.body().iter().for_each(|b| classes.visit_stmt(b));
             let all = classes.0.into_iter().filter_map(|c| {
-                let names: FxHashSet<String> = scopes::bound(&c.body).into_iter().map(|(n, _)| n).filter(|n| !n.starts_with("__")).collect();
+                let names = members_of(c);
                 names.contains(old).then(|| (Place { file, name: c.name.range() }, names, ty_python_semantic::types::written::is_protocol(&s.model, c), format!("`{}` {}", c.name, s.place(c.name.start()))))
             });
             all.collect::<Vec<_>>()
@@ -610,8 +626,22 @@ impl Rename<'_> {
         let all: Vec<_> = found.into_iter().flatten().collect();
         let is_own = |p: &Place| self.classes.iter().chain(&self.heirs).any(|c| is_same(c, p));
         let (own, others): (Vec<_>, Vec<_>) = all.iter().partition(|(p, ..)| is_own(p));
-        let fits = |class: &FxHashSet<String>, protocol: &FxHashSet<String>| protocol.is_subset(class);
-        let is_told = |(_, names, is_protocol, _): &&&(Place, FxHashSet<String>, bool, String)| own.iter().any(|(_, mine, am_protocol, _)| (*is_protocol && fits(mine, names)) || (*am_protocol && fits(names, mine)));
+        // Members come from classes above as well, and those below have all of them.
+        let with_above = |p: &Place| {
+            let (mut names, mut work, mut seen) = (FxHashSet::default(), vec![p.clone()], FxHashSet::default());
+            while let Some(p) = work.pop() {
+                if seen.insert((p.file, p.name)) && members::is_ours(self.db, p.file) {
+                    let s = Source::new(self.db, p.file);
+                    names.extend(members::class_at(&s, p.name).map(members_of).into_iter().flatten());
+                    work.extend(members::above(self.db, &p).into_iter().map(|(_, p)| p));
+                }
+            }
+            names
+        };
+        let mine: FxHashSet<String> = if others.iter().any(|(.., is_protocol, _)| *is_protocol) { self.classes.iter().chain(&self.heirs).take(50).flat_map(with_above).collect() } else { FxHashSet::default() };
+        let is_told = |(p, names, is_protocol, _): &&&(Place, FxHashSet<String>, bool, String)| {
+            *is_protocol && names.is_subset(&mine) || own.iter().any(|(_, theirs, am_protocol, _)| *am_protocol && (theirs.is_subset(names) || theirs.is_subset(&with_above(p))))
+        };
         others.iter().filter(is_told).map(|(.., place)| place.clone()).collect()
     }
 
@@ -1415,6 +1445,75 @@ pub fn given_at(db: &ProjectDatabase, class: &Place, name: &str) -> Vec<TextRang
         let mut finder = Finder(first.name().as_str(), name, vec![]);
         f.body.iter().for_each(|b| finder.visit_stmt(b));
         out.append(&mut finder.2);
+    }
+    out
+}
+
+/// What a class says of its members, those that `self.x = …` sets included.
+fn members_of(c: &ast::StmtClassDef) -> FxHashSet<String> {
+    struct Set<'a>(&'a str, FxHashSet<String>);
+    impl<'n> SourceOrderVisitor<'n> for Set<'_> {
+        fn enter_node(&mut self, node: AnyNodeRef<'n>) -> TraversalSignal {
+            match node {
+                AnyNodeRef::StmtClassDef(_) => return TraversalSignal::Skip,
+                AnyNodeRef::ExprAttribute(a) if a.ctx.is_store() && matches!(&*a.value, Expr::Name(n) if n.id == self.0) => _ = self.1.insert(a.attr.to_string()),
+                _ => {}
+            }
+            TraversalSignal::Traverse
+        }
+    }
+    let mut names: FxHashSet<String> = scopes::bound(&c.body).into_iter().map(|(n, _)| n).collect();
+    for f in c.body.iter().filter_map(|b| b.as_function_def_stmt()) {
+        if let Some(first) = f.parameters.iter().next() {
+            let mut set = Set(first.name().as_str(), std::mem::take(&mut names));
+            f.body.iter().for_each(|b| set.visit_stmt(b));
+            names = set.1;
+        }
+    }
+    names.retain(|n| !n.starts_with("__"));
+    names
+}
+
+/// `cls.name = …` in a metaclass gives its classes the attribute: the one for the others.
+fn by_metaclass(db: &ProjectDatabase, line: &Line, name: &str) -> Vec<Place> {
+    struct Finder<'n>(Vec<(&'n ast::StmtClassDef, &'n Expr)>);
+    impl<'n> SourceOrderVisitor<'n> for Finder<'n> {
+        fn enter_node(&mut self, node: AnyNodeRef<'n>) -> TraversalSignal {
+            if let AnyNodeRef::StmtClassDef(c) = node
+                && let Some(m) = c.arguments.as_ref().and_then(|a| a.find_keyword("metaclass"))
+            {
+                self.0.push((c, &m.value));
+            }
+            TraversalSignal::Traverse
+        }
+    }
+    if line.classes.is_empty() {
+        return vec![];
+    }
+    let files: Vec<File> = db.project_files().filter(|f| source_text(db, *f).as_str().contains("metaclass=")).collect();
+    let pairs = in_each(db, files, |db, file| {
+        let s = Source::new(db, file);
+        let mut all = Finder(vec![]);
+        s.body().iter().for_each(|b| all.visit_stmt(b));
+        let mut out = Vec::new();
+        for (c, m) in all.0 {
+            let found = salsa::attach(db, || ty_ide::goto_definition(db, db.program_file(file), m.end() - text::size(1)).into_iter().flat_map(|t| t.value.into_iter()).map(|t| Place { file: t.file(), name: t.focus_range() }).collect::<Vec<_>>());
+            out.extend(found.into_iter().map(|m| (Place { file, name: c.name.range() }, m)));
+        }
+        out
+    });
+    let has = |all: &[Place], p: &Place| all.iter().any(|x| is_same(x, p));
+    let mut out = Vec::new();
+    for (class, meta) in pairs.into_iter().flatten().filter(|(_, m)| members::is_ours(db, m.file)) {
+        let (ours, theirs) = (has(&line.classes, &class), has(&line.classes, &meta));
+        if ours == theirs {
+            continue;
+        }
+        let s = Source::new(db, meta.file);
+        let sets = given_at(db, &meta, name).iter().any(|r| matches!(kind_at(&s, *r), Kind::Attribute(_)));
+        if sets && !given_at(db, &class, name).is_empty() {
+            out.push(if ours { meta } else { class });
+        }
     }
     out
 }

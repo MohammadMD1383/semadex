@@ -316,6 +316,10 @@ pub fn offers(db: &ProjectDatabase, file: File, range: TextRange) -> Vec<Offer> 
     let s = Source::new(db, file);
     let Some(found) = missing(db, &s, range) else { return out };
     let mut offer = |what, title: String, new_name: Option<&str>| out.push(Offer { what, title, kind: "quickfix", new_name: new_name.map(str::to_string), refused: None });
+    // `x.` without a name.
+    if matches!(&found, Missing::Member { name, .. } if name.is_empty()) || crate::meant::is_in_broken_line(&s, range) {
+        return out;
+    }
     let shown = |file: File| text::disk_path(db, file).and_then(|p| p.file_name()).unwrap_or("").to_string();
     match &found {
         Missing::Name(n) => {
@@ -346,7 +350,8 @@ pub fn offers(db: &ProjectDatabase, file: File, range: TextRange) -> Vec<Offer> 
                 } else {
                     offer(VARIABLE, format!("Create the variable `{name}`, with this value"), Some("None"));
                 }
-                if is_inside && !is_constant_name(name) && a.is_some_and(|a| !a.in_lambda) {
+                let can_take = || nodes(&s, n.range()).iter().find_map(|x| x.as_stmt_function_def()).is_some_and(|f| crate::signature::offer(db, file, f.name.range()).is_some());
+                if is_inside && !is_constant_name(name) && a.is_some_and(|a| !a.in_lambda) && can_take() {
                     offer(PARAMETER, format!("Make `{name}` a parameter of the function: `{name}: type = value`, where the value is what calls give"), Some(&format!("{name}=None")));
                 }
             }
