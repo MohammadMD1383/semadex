@@ -515,6 +515,23 @@ fn a_variable_is_found_without_its_dollar_sign() {
 }
 
 #[test]
+fn usages_that_the_engine_does_not_know_are_told() {
+    let p = Project::new();
+    p.write("a.toy", "def method1\ndef plain1\ndef method2\n");
+    p.write("b.toy", "use method1\nany.method1\nany.plain1\n// any.method1\nimport any.method1\n");
+    let note = "because the type before `.method1` is unknown there: b.toy:2\n";
+    let refs = p.ok(&["refs", "a.toy:1:method1"]);
+    assert!(refs.contains("1:5  use method1\n") && refs.ends_with(&format!("note: not counted, {note}")), "{refs}");
+    let renamed = p.ok(&["rename", "a.toy:1:method1", "other"]);
+    assert!(renamed.contains(&format!("note: not changed, {note}")), "{renamed}");
+    // It has no dot in front where it is used, or nobody says its name.
+    for name in ["2:plain1", "3:method2"] {
+        let (_, out, err) = p.run(&["refs", &format!("a.toy:{name}")]);
+        assert!(!(out + &err).contains("unknown there"));
+    }
+}
+
+#[test]
 fn another_worktree_inside_the_project_is_left_alone() {
     let p = Project::new();
     p.write("a.toy", "def one\n");

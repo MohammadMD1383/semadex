@@ -50,7 +50,9 @@ pub fn look(ws: &Workspace, file: &Path, start: (u64, u64), name: &str, known: &
     }
     let engine = ws.session_for(file)?;
     let id = &engine.spec.id;
-    let files: Vec<PathBuf> = ws.source_files().into_iter().filter(|f| ws.engine_of(f).is_some_and(|(e, _)| e == *id)).collect();
+    // What scripts of Gradle call is the build's, whose types most engines don't know.
+    let script = |f: &Path| f.to_string_lossy().ends_with(".gradle.kts");
+    let files: Vec<PathBuf> = ws.source_files().into_iter().filter(|f| !script(f) && ws.engine_of(f).is_some_and(|(e, _)| e == *id)).collect();
     if files.len() > MOST_FILES {
         return Ok(missed);
     }
@@ -125,6 +127,10 @@ fn behind_dots(files: &[PathBuf], name: &str, begin: Instant) -> Vec<(PathBuf, u
                     continue;
                 }
                 let line = t[..w[1].start].rfind('\n').map_or(0, |n| n + 1);
+                // The name of a package there, or something that is used below.
+                if ["import ", "package ", "use ", "from "].iter().any(|w| t[line..].trim_start().starts_with(w)) {
+                    continue;
+                }
                 let column = t[line..w[1].start].encode_utf16().count() as u64;
                 out.push((f.clone(), u64::from(w[1].line) - 1, column));
             }
@@ -147,7 +153,7 @@ mod tests {
     fn names_behind_a_dot_are_found_but_not_those_in_texts_and_comments() {
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("a.kt");
-        std::fs::write(&f, "// x.go()\nval go = \"x.go\"\né.go(); y?.go; go()\nEl::go\n1..go\n").unwrap();
+        std::fs::write(&f, "import a.go // x.go()\nval go = \"x.go\"\né.go(); y?.go; go()\nEl::go\n1..go\n").unwrap();
         let found = behind_dots(std::slice::from_ref(&f), "go", Instant::now());
         assert_eq!(found.iter().map(|(_, l, c)| (*l, *c)).collect::<Vec<_>>(), [(2, 2), (2, 11), (3, 4)]);
     }
