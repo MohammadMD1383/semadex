@@ -598,7 +598,7 @@ func (c *changeSet) introduceParameter(f *changeFile, start, end token.Pos, name
 		return nil, local
 	}
 	t := types.Default(info.TypeOf(e))
-	if err := f.writable(t); err != nil {
+	if err := f.writable(t, false); err != nil {
 		return nil, err
 	}
 	for id, o := range info.Defs {

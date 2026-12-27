@@ -916,7 +916,7 @@ index 29217d2..632477d 100644
  
  	// Handles case where selection is within struct.
 diff --git a/internal/golang/extract.go b/internal/golang/extract.go
-index d359a1d..4432d07 100644
+index d359a1d..f17b842 100644
 --- a/internal/golang/extract.go
 +++ b/internal/golang/extract.go
 @@ -170,6 +170,11 @@ Outer:
@@ -941,17 +941,34 @@ index d359a1d..4432d07 100644
  
  	// Narrow (start, end) to the located nodes.
  	start, end = curStart.Node().Pos(), curEnd.Node().End()
-@@ -749,6 +757,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+@@ -749,6 +757,10 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
  	// variable in the extracted function. Determine the outcome(s) for each variable
  	// based on whether it is free, altered within the selected block, and used outside
  	// of the selected block.
++	var consts []string                                              // semadex: constants without a type, which no parameter can be
 +	sel := newSelected(pgf, info, curFuncDecl, curStart, start, end) // semadex
 +	keeps := make(map[ast.Expr]bool)                                 // semadex: types of what is given back also when the new function returns early
 +	early := make(map[ast.Expr]bool)
  	for _, v := range variables {
  		if _, ok := seenVars[v.obj]; ok {
  			continue
-@@ -772,7 +783,19 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+@@ -757,6 +769,15 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 			// The blank identifier is always a local variable
+ 			continue
+ 		}
++		if _, ok := v.obj.(*types.TypeName); ok && v.free {
++			continue // semadex: a type parameter, or else a local type, for which there is no way
++		}
++		if text := semadexConst(v.obj); text != "" && v.free {
++			if !slices.Contains(consts, text) {
++				consts = append(consts, text)
++			}
++			continue
++		}
+ 		typ := typesinternal.TypeExpr(v.obj.Type(), qual)
+ 		seenVars[v.obj] = typ
+ 		identifier := ast.NewIdent(v.obj.Name())
+@@ -772,7 +793,19 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
  			continue
  		}
  		isUsed, firstUseAfter := objUsed(info, end, vscope.End(), v.obj)
@@ -972,7 +989,7 @@ index d359a1d..4432d07 100644
  			returnTypes = append(returnTypes, &ast.Field{Type: typ})
  			returns = append(returns, identifier)
  			if !v.free {
-@@ -938,7 +961,7 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+@@ -938,7 +971,7 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
  			// signature of the extracted function as described above. Adjust all of
  			// the return statements in the extracted function to reflect this change in
  			// signature.
@@ -981,7 +998,7 @@ index d359a1d..4432d07 100644
  				return nil, nil, err
  			}
  		}
-@@ -950,6 +973,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+@@ -950,6 +983,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
  		if err != nil {
  			return nil, nil, err
  		}
@@ -991,7 +1008,7 @@ index d359a1d..4432d07 100644
  	}
  
  	// If the extracted block contains free branch statements, we add another
-@@ -1025,6 +1051,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+@@ -1025,6 +1061,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
  			for obj, typ := range seenVars {
  				if typ == returnType.Type {
  					val, isValid = typesinternal.ZeroExpr(obj.Type(), qual)
@@ -1001,7 +1018,7 @@ index d359a1d..4432d07 100644
  					break
  				}
  			}
-@@ -1059,7 +1088,7 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+@@ -1059,7 +1098,7 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
  	hasReturnValues := len(returns)+len(retVars) > 0
  	if hasReturnValues && !hasNonNestedReturn {
  		extractedBlock.List = append(extractedBlock.List, &ast.ReturnStmt{
@@ -1010,25 +1027,47 @@ index d359a1d..4432d07 100644
  		})
  	}
  
-@@ -1081,7 +1110,7 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+@@ -1080,8 +1119,10 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 	} else {
  		funName, _ = freshName(info, file, start, "newFunction", 0)
  	}
++	// semadex: the type parameters of the function that this comes from, as far as they are used
++	typeParams, typeArgs := semadexTypeParams(info, qual, outer, isMethod, paramTypes, slices.Concat(returnTypes, getDecls(retVars)), extractedBlock)
  	extractedFunCall := generateFuncCall(hasNonNestedReturn, hasReturnValues, params,
 -		append(returns, getNames(retVars)...), funName, sym, receiverName)
-+		slices.Concat(returns, getNames(retVars)), funName, sym, receiverName)
++		slices.Concat(returns, getNames(retVars)), funName+typeArgs, sym, receiverName)
  
  	// Create variable declarations for any identifiers that need to be initialized prior to
  	// calling the extracted function. We do not manually initialize variables if every return
-@@ -1127,7 +1156,7 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+@@ -1126,8 +1167,9 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 	newFunc := &ast.FuncDecl{
  		Name: ast.NewIdent(funName),
  		Type: &ast.FuncType{
- 			Params:  &ast.FieldList{List: paramTypes},
+-			Params:  &ast.FieldList{List: paramTypes},
 -			Results: &ast.FieldList{List: append(returnTypes, getDecls(retVars)...)},
-+			Results: &ast.FieldList{List: slices.Concat(returnTypes, getDecls(retVars))},
++			TypeParams: typeParams,
++			Params:     &ast.FieldList{List: paramTypes},
++			Results:    &ast.FieldList{List: slices.Concat(returnTypes, getDecls(retVars))},
  		},
  		// Body handled separately -- see above.
  	}
-@@ -1191,7 +1220,21 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+@@ -1154,9 +1196,15 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
+ 		Node:     extractedBlock,
+ 		Comments: extractedComments,
+ 	}
++	bodyStart := newFuncBuf.Len() + len("{")
+ 	if err := format.Node(&newFuncBuf, fset, commentedNode); err != nil {
+ 		return nil, nil, err
+ 	}
++	if len(consts) > 0 {
++		body := strings.TrimPrefix(newFuncBuf.String()[bodyStart:], "\n")
++		newFuncBuf.Truncate(bodyStart)
++		newFuncBuf.WriteString("\n\t" + strings.Join(consts, "\n\t") + "\n" + body)
++	}
+ 
+ 	// We're going to replace the whole enclosing function,
+ 	// so preserve the text before and after the selected block.
+@@ -1191,7 +1239,21 @@ func extractFunctionMethod(cpkg *cache.Package, pgf *parsego.File, start, end to
  	}
  
  	// Add the switch statement for free branch statements after the new function call.
@@ -1051,7 +1090,7 @@ index d359a1d..4432d07 100644
  		fmt.Fprintf(&fullReplacement, "%[1]sswitch %[2]s {%[1]s", newLineIndent, ctrlVar)
  		for i, br := range freeBranches {
  			// Preserve spacing at the beginning of the line containing the branch statement.
-@@ -1738,7 +1781,7 @@ func varNameForType(t types.Type) (string, bool) {
+@@ -1738,7 +1800,7 @@ func varNameForType(t types.Type) (string, bool) {
  
  // adjustReturnStatements adds "zero values" of the given types to each return
  // statement in the given AST node.
@@ -1060,7 +1099,7 @@ index d359a1d..4432d07 100644
  	var zeroVals []ast.Expr
  	// Create "zero values" for each type.
  	for _, returnType := range returnTypes {
-@@ -1747,6 +1790,9 @@ func adjustReturnStatements(returnTypes []*ast.Field, seenVars map[types.Object]
+@@ -1747,6 +1809,9 @@ func adjustReturnStatements(returnTypes []*ast.Field, seenVars map[types.Object]
  		for obj, typ := range seenVars {
  			if typ == returnType.Type {
  				val, isValid = typesinternal.ZeroExpr(obj.Type(), qual)
