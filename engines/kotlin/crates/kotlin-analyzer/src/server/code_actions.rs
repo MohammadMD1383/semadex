@@ -302,6 +302,9 @@ fn selected(
 
 const MOVE: &str = "move";
 
+/// semadex: the refactorings that change what uses a declaration.
+const CHANGES_USES: [&str; 4] = ["signature", "parameter.object", "invert", "inline"];
+
 /// semadex: a path as someone writes it who works on `from`: a name is in the same folder,
 /// and `src/main/kotlin/a/B.kt` is below the folder that has a `src`.
 fn path_near(from: &std::path::Path, written: &str) -> std::path::PathBuf {
@@ -352,6 +355,9 @@ fn resolve_assist(snapshot: &Snapshot, action: &mut CodeAction, id: &str) -> Can
     };
     match change {
         Ok((change, in_java)) => {
+            if CHANGES_USES.contains(&id) {
+                super::notes::unsure(snapshot, file, range.start as usize, "not changed")?;
+            }
             action.edit = Some(super::editing::workspace_edit(snapshot, change)?);
             if !in_java.is_empty() {
                 let mut data = data;
@@ -436,7 +442,10 @@ fn follow_java(snapshot: &Snapshot, action: &mut CodeAction, data: &Value) -> Ca
         .collect();
     let analysis = &snapshot.analysis;
     match analysis.follow_java_signature(file, offset, &old, &new)? {
-        Ok(change) => action.edit = Some(super::editing::workspace_edit(snapshot, change)?),
+        Ok(change) => {
+            super::notes::unsure(snapshot, file, offset, "not changed")?;
+            action.edit = Some(super::editing::workspace_edit(snapshot, change)?);
+        }
         Err(reason) => action.disabled = Some(lsp_types::CodeActionDisabled { reason }),
     }
     Ok(())

@@ -3,8 +3,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crossbeam_channel::Sender;
 use ide::{Analysis, Cancellable, NavigationFile, NavigationTarget, SymbolKind};
-use lsp_server::{ErrorCode, Request, Response};
+use lsp_server::{ErrorCode, Message, Request, Response};
 use lsp_types::request::{
     CodeActionRequest, CodeActionResolveRequest, DocumentDiagnosticRequest, DocumentLinkRequest,
     DocumentLinkResolve, DocumentSymbolRequest, GotoDeclaration, GotoDefinition,
@@ -47,6 +48,9 @@ pub(super) struct Snapshot {
     pub(super) report_basis: Arc<std::sync::Mutex<super::pull_diagnostics::ReportBasis>>,
     /// The semantic tokens last sent per file, for deltas.
     pub(super) sent_tokens: Arc<super::semantic_tokens::SentTokens>,
+    /// The folder of the project, and the way to the client for what isn't an answer.
+    pub(super) root: PathBuf,
+    pub(super) sender: Sender<Message>,
 }
 
 impl Snapshot {
@@ -75,6 +79,8 @@ impl Snapshot {
             encoding: self.encoding,
             revision: self.revision,
             report_basis: self.report_basis.clone(),
+            root: self.root.clone(),
+            sender: self.sender.clone(),
         }
     }
 }

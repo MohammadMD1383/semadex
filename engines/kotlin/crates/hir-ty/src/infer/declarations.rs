@@ -53,6 +53,11 @@ pub(super) enum ScopeKind {
     ConstructorParameters,
     /// A function's (or accessor's) own scope.
     Function,
+    /// semadex: the primary constructor's parameters of a class in a body:
+    /// its functions see those that are properties.
+    LocalConstructorParameters,
+    /// semadex: what a class in a body, or an anonymous object, declares.
+    LocalMembers,
 }
 
 /// A value members can be used on without naming it: `this` of a class or
@@ -66,6 +71,11 @@ pub(super) struct ImplicitReceiver {
     /// How many local scopes were open when it came into scope: locals of
     /// those are outside it, and its members hide them.
     pub(super) scope_depth: usize,
+    /// semadex: whether it is a class in a body or an anonymous object. Its
+    /// type isn't known, but what it has is: its own members are in a scope,
+    /// and what it inherits is a receiver of its own before it. Where the class
+    /// starts.
+    pub(super) of_local_class: Option<u32>,
 }
 
 /// What `super` means where a receiver is in scope.
@@ -76,9 +86,19 @@ pub(super) enum SuperOf {
     /// An object literal's body: its supertype, which is its receiver's
     /// type.
     ObjectLiteral,
+    /// semadex: a class in a body, or an anonymous object with members of its own: the
+    /// `inherited` receivers before it.
+    LocalClass { inherited: usize },
     /// No `super` of its own: an extension's or a lambda's receiver, a
     /// companion's, a smart-cast `this`.
     Nothing,
+}
+
+/// semadex: a local function whose body isn't walked yet.
+#[derive(Clone)]
+struct DeclaredFunction {
+    local: LocalId,
+    has_known_result: bool,
 }
 
 pub(crate) struct Inferrer<'db> {
@@ -95,6 +115,12 @@ pub(crate) struct Inferrer<'db> {
     /// semadex: the classes declared in function bodies so far, and where
     /// their names mean them.
     local_classes: Vec<(Name, TextRange)>,
+    pub(super) builders: Vec<super::builders::Builder>,
+    /// semadex: what the bodies of those and of anonymous objects declare,
+    /// by the start of the class.
+    local_class_members: FxHashMap<u32, Vec<(Name, LocalId)>>,
+    /// semadex: the names of theirs that can't be told from what they inherit.
+    unclear_members: FxHashSet<(u32, Name)>,
     /// How many scopes of unknown shape enclose the walk.
     uncertain_scopes: u32,
     /// semadex: what the plain `return`s of the function around gave.
@@ -203,6 +229,9 @@ impl<'db> Inferrer<'db> {
             static_scopes: Vec::new(),
             returned: Vec::new(),
             local_classes: Vec::new(),
+            builders: Vec::new(),
+            local_class_members: FxHashMap::default(),
+            unclear_members: FxHashSet::default(),
             uncertain_scopes: u32::from(is_whole_file && is_script_of_a_tool(db, file, parse)),
             probe: None,
             return_targets: Vec::new(),
@@ -741,6 +770,25 @@ impl<'db> Inferrer<'db> {
         accepts: impl Fn(LocalKind) -> bool,
     ) -> Option<LocalId> {
         let (local, depth, kind) = self.innermost_local(name, &accepts)?;
+        // semadex: a lambda in the class with a receiver of its own.
+        if matches!(
+            kind,
+            ScopeKind::LocalMembers | ScopeKind::LocalConstructorParameters
+        ) {
+            let hidden = self
+                .receivers
+                .iter()
+                .enumerate()
+                .filter(|(_, receiver)| receiver.scope_depth > depth + 1)
+                .any(|(index, receiver)| {
+                    let ty = self.receiver_type(index);
+                    match ty {
+                        Ty::Unknown => receiver.of_local_class.is_none(),
+                        _ => !self.types.members_named(&ty, name).is_empty(),
+                    }
+                });
+            return (!hidden).then_some(local);
+        }
         if kind != ScopeKind::ConstructorParameters {
             return Some(local);
         }
@@ -800,7 +848,9 @@ impl<'db> Inferrer<'db> {
             let hidden = inside_function && scope.kind == ScopeKind::ConstructorParameters;
             if !hidden
                 && let Some((_, id)) = scope.names.iter().rev().find(|(declared, id)| {
-                    *declared == name && accepts(self.result.locals[id.0 as usize].kind)
+                    *declared == name
+                        && accepts(self.result.locals[id.0 as usize].kind)
+                        && !(inside_function && self.is_only_for_initializers(scope, *id))
                 })
             {
                 return Some((*id, depth, scope.kind));
@@ -808,6 +858,13 @@ impl<'db> Inferrer<'db> {
             inside_function |= scope.kind == ScopeKind::Function;
         }
         None
+    }
+
+    /// semadex: a parameter of a local class's constructor that is no
+    /// property: its functions don't see it.
+    fn is_only_for_initializers(&self, scope: &Scope, local: LocalId) -> bool {
+        scope.kind == ScopeKind::LocalConstructorParameters
+            && self.local_kind(local) != LocalKind::PropertyParameter
     }
 
     pub(super) fn local_declaration(&self, local: LocalId) -> &Local {
@@ -823,7 +880,8 @@ impl<'db> Inferrer<'db> {
             let hidden = inside_function && scope.kind == ScopeKind::ConstructorParameters;
             if !hidden {
                 for (name, id) in scope.names.iter().rev() {
-                    if !seen.contains(name) {
+                    let is_out = inside_function && self.is_only_for_initializers(scope, *id);
+                    if !is_out && !seen.contains(name) {
                         seen.push(*name);
                         visible.push(*id);
                     }
@@ -1098,6 +1156,7 @@ impl<'db> Inferrer<'db> {
             label,
             super_of: SuperOf::Nothing,
             scope_depth: self.scopes.len(),
+            of_local_class: None,
         });
     }
 
@@ -1109,6 +1168,7 @@ impl<'db> Inferrer<'db> {
             label,
             super_of,
             scope_depth: self.scopes.len(),
+            of_local_class: None,
         });
     }
 
@@ -1443,7 +1503,11 @@ impl<'db> Inferrer<'db> {
             self.remember_local_class(node);
             self.enter_uncertain_scope();
         }
-        self.push_scope_of(ScopeKind::ConstructorParameters);
+        let outer_receivers = self.receivers.len();
+        self.push_scope_of(match is_local {
+            true => ScopeKind::LocalConstructorParameters,
+            false => ScopeKind::ConstructorParameters,
+        });
         for child in named_children(node) {
             match child.kind() {
                 "primary_constructor" => self.constructor_parameters(child),
@@ -1455,9 +1519,20 @@ impl<'db> Inferrer<'db> {
                     self.delegation(child);
                     self.receivers.extend(this);
                 }
+                "class_body" if is_local => {
+                    let supertypes = self.supertypes_written_in(node);
+                    let depth = self.scopes.len() - 1;
+                    self.push_local_class_receivers(node, &supertypes, depth);
+                    self.remember_members(node);
+                    self.local_class_body(node, child, &supertypes);
+                    self.receivers.truncate(outer_receivers);
+                }
                 "class_body" | "enum_class_body" => self.class_body(child),
                 _ => {}
             }
+        }
+        if is_local {
+            self.remember_members(node);
         }
         self.pop_scope();
         if is_local {
@@ -1466,6 +1541,332 @@ impl<'db> Inferrer<'db> {
         }
         for _ in 0..pushed {
             self.pop_receiver();
+        }
+    }
+
+    fn supertypes_written_in(&self, class: SyntaxNode<'_>) -> Vec<Ty> {
+        named_children(class)
+            .filter(|child| child.kind().starts_with("delegation_specifier"))
+            .flat_map(|child| match child.kind() {
+                "delegation_specifiers" => named_children(child).collect(),
+                _ => vec![child],
+            })
+            .filter_map(|specifier| {
+                syntax::descendants(specifier).find(|part| part.kind() == "user_type")
+            })
+            .map(|written| self.written_type(written))
+            .collect()
+    }
+
+    pub(super) fn scope_count(&self) -> usize {
+        self.scopes.len()
+    }
+
+    /// semadex: what a class in a body, or an anonymous object, inherits, and then
+    /// its own `this`, as of the scope at `depth`.
+    pub(super) fn push_local_class_receivers(
+        &mut self,
+        class: SyntaxNode<'_>,
+        supertypes: &[Ty],
+        depth: usize,
+    ) {
+        let first = self.receivers.len();
+        for supertype in supertypes {
+            let Ty::Class(inherited) = supertype else {
+                continue;
+            };
+            for above in self.types.all_supertypes(inherited).iter().rev() {
+                if let Some(companion) = self.types.companion(above.class) {
+                    let ty = Ty::Class(self.types.self_type(companion));
+                    self.push_receiver(ty, None);
+                }
+            }
+        }
+        for supertype in supertypes {
+            self.push_receiver(supertype.clone(), None);
+        }
+        let label = named_children(class)
+            .find(|child| child.kind() == "type_identifier")
+            .map(|name| self.name(name));
+        let inherited = supertypes.len();
+        self.push_body_receiver(Ty::Unknown, label, SuperOf::LocalClass { inherited });
+        for receiver in &mut self.receivers[first..] {
+            receiver.scope_depth = depth;
+            receiver.of_local_class = Some(class.start_byte() as u32);
+        }
+    }
+
+    /// semadex: the body of a class in a body or of an anonymous object, whose members have
+    /// no items: they are locals of a scope around it. Left out is what
+    /// can't be told apart by its name, and what overrides: that is the
+    /// member it overrides.
+    pub(super) fn local_class_body(
+        &mut self,
+        class: SyntaxNode<'_>,
+        body: SyntaxNode<'_>,
+        supertypes: &[Ty],
+    ) {
+        let members: Vec<SyntaxNode<'_>> = named_children(body).collect();
+        let mut named: Vec<(Name, SyntaxNode<'_>)> = Vec::new();
+        for member in &members {
+            let declares = match member.kind() {
+                "function_declaration" => Some(*member),
+                "property_declaration" => {
+                    named_children(*member).find(|child| child.kind() == "variable_declaration")
+                }
+                _ => None,
+            };
+            let name = declares.and_then(|declares| {
+                named_children(declares).find(|child| child.kind() == "simple_identifier")
+            });
+            if let Some(name) = name {
+                named.push((self.name(name), *member));
+            }
+        }
+        let is_own = |(name, member): &(Name, SyntaxNode<'_>)| {
+            let is_property = member.kind() == "property_declaration";
+            let extends = is_property
+                && PropertyDeclaration::new_unchecked(*member)
+                    .receiver()
+                    .is_some();
+            let is_one = named.iter().filter(|(other, _)| other == name).count() == 1;
+            is_one
+                && !extends
+                && !self.says_modifier(*member, "override")
+                && supertypes
+                    .iter()
+                    .flat_map(|supertype| self.types.members_named(supertype, *name))
+                    .all(|inherited| {
+                        let kind = self.item_kind(inherited.location);
+                        is_property == (kind == ItemKind::Function)
+                    })
+        };
+        let own: Vec<SyntaxNode<'_>> = named
+            .iter()
+            .filter(|named| is_own(named))
+            .map(|(_, member)| *member)
+            .collect();
+        let start = class.start_byte() as u32;
+        for (name, member) in &named {
+            if !own.contains(member) && !self.says_modifier(*member, "override") {
+                self.unclear_members.insert((start, *name));
+            }
+        }
+        self.push_scope_of(ScopeKind::LocalMembers);
+        let mut functions = Vec::new();
+        for member in &own {
+            if member.kind() == "function_declaration" {
+                functions.push((*member, self.declare_local_function(*member)));
+            }
+        }
+        // Properties and initializers go in the order they are in, and see
+        // what comes before them; functions see all.
+        for member in &members {
+            match member.kind() {
+                "function_declaration" | "secondary_constructor" => {}
+                "property_declaration" => {
+                    let ty = self.member_property(*member);
+                    if own.contains(member) {
+                        self.declare_local_member(*member, &ty);
+                    }
+                }
+                _ => self.declaration(*member),
+            }
+        }
+        // Its own functions may be given others of the class.
+        self.remember_members(class);
+        // Those whose type is that of their value go first, for the others that call them.
+        let has_known_result = |member: &SyntaxNode<'_>| {
+            let declared = functions.iter().find(|(function, _)| function == member);
+            declared
+                .is_none_or(|(_, declared)| declared.as_ref().is_some_and(|it| it.has_known_result))
+        };
+        let (known, inferred): (Vec<&SyntaxNode<'_>>, Vec<&SyntaxNode<'_>>) =
+            members.iter().partition(|member| has_known_result(member));
+        for member in inferred.into_iter().chain(known) {
+            let declared = functions.iter().find(|(function, _)| function == member);
+            match (member.kind(), declared) {
+                ("function_declaration", Some((_, Some(declared)))) => {
+                    self.local_function_body(*member, declared.clone());
+                }
+                ("function_declaration" | "secondary_constructor", _) => self.declaration(*member),
+                _ => {}
+            }
+        }
+        self.pop_scope();
+    }
+
+    fn says_modifier(&self, declaration: SyntaxNode<'_>, modifier: &str) -> bool {
+        named_children(declaration)
+            .filter(|part| part.kind() == "modifiers")
+            .any(|modifiers| syntax::descendants(modifiers).any(|part| self.text(part) == modifier))
+    }
+
+    fn declare_local_member(&mut self, property: SyntaxNode<'_>, ty: &Ty) {
+        let name = named_children(property)
+            .find(|child| child.kind() == "variable_declaration")
+            .and_then(|variable| {
+                named_children(variable).find(|child| child.kind() == "simple_identifier")
+            });
+        let Some(name) = name else { return };
+        let is_var = named_children(property)
+            .find(|child| child.kind() == "binding_pattern_kind")
+            .is_some_and(|kind| has_token(kind, "var"));
+        let may_change = is_var
+            || !accessors(property).is_empty()
+            || named_children(property).any(|part| part.kind() == "property_delegate")
+            || self.says_modifier(property, "open");
+        let kind = match may_change {
+            true => LocalKind::MemberVariable,
+            false => LocalKind::Value,
+        };
+        let is_written = named_children(property)
+            .find(|child| child.kind() == "variable_declaration")
+            .is_some_and(|variable| self.type_child(variable).is_some());
+        let certain = is_written
+            || initializer_of(property).is_some_and(|initializer| self.examinable(initializer));
+        let local = self.declare_node(name, ty.clone(), kind);
+        if certain {
+            self.mark_certain_if_known(local, ty);
+        }
+    }
+
+    /// semadex: `name` of the class in a body, or the anonymous object, that
+    /// `receiver` is a value of.
+    pub(super) fn local_member_of(&self, receiver: SyntaxNode<'_>, name: Name) -> Option<LocalId> {
+        if receiver.kind() != "this_expression" {
+            let class = self.local_class_of(receiver)?;
+            let members = self.local_class_members.get(&(class.start_byte() as u32))?;
+            return find_named(members, name);
+        }
+        let around = &self.receivers[self.this_receiver(receiver)?];
+        if around.of_local_class.is_none() {
+            return None;
+        }
+        // The parameters of the constructor, and in them the members.
+        let within = self.scopes.get(around.scope_depth..)?;
+        within
+            .iter()
+            .take(2)
+            .find_map(|scope| find_named(&self.own_members(scope), name))
+    }
+
+    /// semadex: of what the class that `receiver` is a value of inherits, the one type
+    /// that has `member`.
+    pub(super) fn inherited_by_local(&self, receiver: SyntaxNode<'_>, member: Name) -> Ty {
+        let found = match receiver.kind() {
+            "this_expression" => self.this_receiver(receiver).and_then(|index| {
+                let class = self.receivers[index].of_local_class?;
+                Some((class, self.supertypes_of_local(index)))
+            }),
+            _ => self
+                .local_class_of(receiver)
+                .map(|class| (class.start_byte() as u32, self.supertypes_written_in(class))),
+        };
+        let Some((class, supertypes)) = found else {
+            return Ty::Unknown;
+        };
+        if supertypes.contains(&Ty::Unknown) || self.unclear_members.contains(&(class, member)) {
+            return Ty::Unknown;
+        }
+        let mut having = supertypes
+            .into_iter()
+            .filter(|supertype| !self.types.members_named(supertype, member).is_empty());
+        match (having.next(), having.next()) {
+            (Some(only), None) => only,
+            _ => Ty::Unknown,
+        }
+    }
+
+    /// semadex: whether code gives a class in a body, or an anonymous object, that has
+    /// members of its own.
+    pub(super) fn is_of_local_class(&self, value: SyntaxNode<'_>) -> bool {
+        match value.kind() {
+            "this_expression" => self
+                .this_receiver(value)
+                .is_some_and(|index| self.receivers[index].of_local_class.is_some()),
+            _ => self.local_class_of(value).is_some_and(|class| {
+                self.local_class_members
+                    .contains_key(&(class.start_byte() as u32))
+            }),
+        }
+    }
+
+    pub(super) fn supertypes_of_local(&self, receiver: usize) -> Vec<Ty> {
+        match self.receivers[receiver].super_of {
+            SuperOf::LocalClass { inherited } => self.receivers[receiver - inherited..receiver]
+                .iter()
+                .map(|receiver| receiver.ty.clone())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// semadex: what a class has of `scope`, one of the two that its body is in.
+    fn own_members(&self, scope: &Scope) -> Vec<(Name, LocalId)> {
+        let is_member = |local: LocalId| match scope.kind {
+            ScopeKind::LocalMembers => true,
+            ScopeKind::LocalConstructorParameters => !self.is_only_for_initializers(scope, local),
+            _ => false,
+        };
+        let named = scope.names.iter().copied();
+        named.filter(|(_, local)| is_member(*local)).collect()
+    }
+
+    fn remember_members(&mut self, class: SyntaxNode<'_>) {
+        let members = self.scopes.last().map(|scope| self.own_members(scope));
+        let known = self
+            .local_class_members
+            .entry(class.start_byte() as u32)
+            .or_default();
+        for member in members.unwrap_or_default() {
+            if !known.contains(&member) {
+                known.push(member);
+            }
+        }
+    }
+
+    /// semadex: the class in a body, or the anonymous object, that code gives a
+    /// value of: `L()`, a local that is one from the start, or says so.
+    fn local_class_of<'tree>(&self, value: SyntaxNode<'tree>) -> Option<SyntaxNode<'tree>>
+    where
+        'db: 'tree,
+    {
+        let root = self.parse.root();
+        let declared_as = |name: Name| {
+            let local = self.lookup_local(name)?;
+            let range = self.local_range(local);
+            let declared = root
+                .named_descendant_for_byte_range(range.start as usize, range.end as usize)?
+                .parent()?;
+            Some((self.local_kind(local), declared))
+        };
+        let class_named = |name: Name| match declared_as(name)? {
+            (LocalKind::Class, class) => Some(class),
+            _ => None,
+        };
+        match value.kind() {
+            "object_literal" => Some(value),
+            "parenthesized_expression" => self.local_class_of(named_children(value).next()?),
+            "call_expression" => {
+                let callee = named_children(value).next()?;
+                let is_name = callee.kind() == "simple_identifier";
+                class_named(self.name(is_name.then_some(callee)?))
+            }
+            "simple_identifier" => {
+                let (kind, declared) = declared_as(self.name(value))?;
+                if let Some(written) = self.type_child(declared) {
+                    let written = match written.kind() {
+                        "nullable_type" => named_children(written).next()?,
+                        _ => written,
+                    };
+                    return class_named(Name::new(self.text(written)));
+                }
+                let is_property = kind == LocalKind::Value || kind == LocalKind::MemberVariable;
+                let property = declared.parent().filter(|_| is_property)?;
+                self.local_class_of(initializer_of(property)?)
+            }
+            _ => None,
         }
     }
 
@@ -2054,12 +2455,13 @@ impl<'db> Inferrer<'db> {
                 self.types.builtin("Unit")
             }
             "class_declaration" | "object_declaration" => {
-                self.class(node);
+                // semadex: first, because the class may name itself.
                 if let Some(name) =
                     named_children(node).find(|child| child.kind() == "type_identifier")
                 {
                     self.declare_node(name, Ty::Unknown, LocalKind::Class);
                 }
+                self.class(node);
                 self.types.builtin("Unit")
             }
             "label" | "line_comment" | "multiline_comment" => self.types.builtin("Unit"),
@@ -2194,10 +2596,13 @@ impl<'db> Inferrer<'db> {
     }
 
     fn local_function(&mut self, node: SyntaxNode<'_>) {
-        let Some(name) = named_children(node).find(|child| child.kind() == "simple_identifier")
-        else {
-            return;
-        };
+        if let Some(declared) = self.declare_local_function(node) {
+            self.local_function_body(node, declared);
+        }
+    }
+
+    fn declare_local_function(&mut self, node: SyntaxNode<'_>) -> Option<DeclaredFunction> {
+        let name = named_children(node).find(|child| child.kind() == "simple_identifier")?;
         // Declared first: a local function may call itself.
         let parameters: Vec<Ty> = named_children(node)
             .find(|child| child.kind() == "function_value_parameters")
@@ -2238,10 +2643,16 @@ impl<'db> Inferrer<'db> {
             })),
             LocalKind::Function,
         );
+        Some(DeclaredFunction {
+            local: id,
+            has_known_result: written_result.is_some() || has_block_body,
+        })
+    }
+
+    fn local_function_body(&mut self, node: SyntaxNode<'_>, declared: DeclaredFunction) {
         let result = self.function(node);
-        if written_result.is_none()
-            && !has_block_body
-            && let Ty::Function(function) = &mut self.result.locals[id.0 as usize].ty
+        if !declared.has_known_result
+            && let Ty::Function(function) = &mut self.result.locals[declared.local.0 as usize].ty
         {
             function.result = result;
         }
@@ -2380,6 +2791,11 @@ fn function_result(node: SyntaxNode<'_>) -> FunctionResult<'_> {
         Some(_) => FunctionResult::Expression,
         None => FunctionResult::Missing,
     }
+}
+
+fn find_named(members: &[(Name, LocalId)], name: Name) -> Option<LocalId> {
+    let found = members.iter().find(|(declared, _)| *declared == name);
+    found.map(|(_, local)| *local)
 }
 
 /// A property's initializer: the expression after its name (not a

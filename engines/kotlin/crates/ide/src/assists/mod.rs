@@ -518,9 +518,12 @@ fn is_reassigned(context: &Context<'_>, node: SyntaxNode<'_>) -> bool {
         return false;
     }
     // `list += 1` for a `val list` changes the list.
-    let is_val = context
-        .local(node)
-        .is_some_and(|(_, local)| local.kind != hir::LocalKind::Variable);
+    let is_val = context.local(node).is_some_and(|(_, local)| {
+        !matches!(
+            local.kind,
+            hir::LocalKind::Variable | hir::LocalKind::MemberVariable
+        )
+    });
     let assignment = ancestors(node).find(|n| n.kind() == "assignment");
     !is_val || assignment.is_none_or(|it| syntax::has_token(it, "="))
 }

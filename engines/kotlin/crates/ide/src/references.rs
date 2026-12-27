@@ -4,7 +4,7 @@
 
 use hir::{FileId, ItemKind, ItemLocation, Language, LocalKind, RootDatabase, SourceDatabase};
 use rayon::prelude::*;
-use syntax::TextRange;
+use syntax::{SyntaxNode, TextRange};
 
 use crate::diagnostics::TextEdit;
 use crate::goto_definition::{NameTarget, name_at};
@@ -39,6 +39,8 @@ pub enum RenameError {
         name: String,
         line: String,
     },
+    /// semadex: this line may use it: what has the name there isn't known.
+    MayBeUsed(String),
 }
 
 impl std::fmt::Display for RenameError {
@@ -55,6 +57,10 @@ impl std::fmt::Display for RenameError {
             RenameError::InvalidName(name) => {
                 write!(formatter, "`{name}` isn't a valid Kotlin name")
             }
+            RenameError::MayBeUsed(line) => write!(
+                formatter,
+                "This may be used in `{line}` too, where what is before the name has a type that isn't known"
+            ),
             RenameError::CalledBySign { name, line } => write!(
                 formatter,
                 "`{name}` can't have another name: it is called without it, as in `{line}`"
@@ -79,6 +85,21 @@ enum Target {
 }
 
 impl Target {
+    /// semadex: as [`Self::at`], also what `this@Outer` and `return@function` name.
+    fn of_label_or_at(
+        db: &RootDatabase,
+        file: FileId,
+        offset: usize,
+    ) -> Option<(Target, TextRange)> {
+        match crate::labels::of(db, file, offset) {
+            Some((range, named)) => {
+                let (target, _) = Target::at(db, file, named)?;
+                Some((target, range))
+            }
+            None => Target::at(db, file, offset),
+        }
+    }
+
     fn at(db: &RootDatabase, file: FileId, offset: usize) -> Option<(Target, TextRange)> {
         let name = name_at(db, file, offset)?;
         // semadex: the name of a member of `object : Base { … }` itself.
@@ -267,12 +288,17 @@ pub(crate) fn references(
     offset: usize,
     include_declaration: bool,
 ) -> Vec<FileRange> {
-    let Some((target, range)) = Target::at(db, file, offset) else {
+    let Some((target, range)) = Target::of_label_or_at(db, file, offset) else {
         return Vec::new();
     };
     let target = target.with_counterparts(db);
     let names = searched_names(db, file, &target, written_name(db, file, range));
     let mut found = target_references(db, &target, &names, include_declaration);
+    found.extend(label_occurrences(
+        db,
+        &target,
+        &written_name(db, file, range),
+    ));
     if let Target::Declarations(declarations) = &target {
         let functions: Vec<ItemLocation> = declarations
             .iter()
@@ -400,7 +426,7 @@ pub enum Access {
 
 /// The occurrences in `file` of what the name at `offset` means.
 pub(crate) fn highlights(db: &RootDatabase, file: FileId, offset: usize) -> Vec<Highlight> {
-    let Some((target, range)) = Target::at(db, file, offset) else {
+    let Some((target, range)) = Target::of_label_or_at(db, file, offset) else {
         return Vec::new();
     };
     let target = target.with_counterparts(db);
@@ -559,7 +585,8 @@ pub(crate) fn prepare_rename(
     file: FileId,
     offset: usize,
 ) -> Result<TextRange, RenameError> {
-    let (target, range) = Target::at(db, file, offset).ok_or(RenameError::NothingToRename)?;
+    let at = Target::of_label_or_at(db, file, offset);
+    let (target, range) = at.ok_or(RenameError::NothingToRename)?;
     if written_name(db, file, range) == "constructor" && target.is_constructor(db) {
         return Err(RenameError::NothingToRename);
     }
@@ -573,7 +600,8 @@ pub(crate) fn rename(
     offset: usize,
     new_name: &str,
 ) -> Result<SourceChange, RenameError> {
-    let (target, range) = Target::at(db, file, offset).ok_or(RenameError::NothingToRename)?;
+    let at = Target::of_label_or_at(db, file, offset);
+    let (target, range) = at.ok_or(RenameError::NothingToRename)?;
     if written_name(db, file, range) == "constructor" && target.is_constructor(db) {
         return Err(RenameError::NothingToRename);
     }
@@ -590,7 +618,8 @@ pub(crate) fn rename(
     if new_name != name {
         not_called_by_sign(db, &target, &name)?;
     }
-    let occurrences = target_references(db, &target, std::slice::from_ref(&name), true);
+    let mut occurrences = target_references(db, &target, std::slice::from_ref(&name), true);
+    occurrences.extend(label_occurrences(db, &target, &name));
     for occurrence in &occurrences {
         let edit = match import_of_others_too(db, &target, *occurrence) {
             Some(import) => {
@@ -641,14 +670,9 @@ fn not_called_by_sign(db: &RootDatabase, target: &Target, name: &str) -> Result<
     let Some(used) = implicit_uses(db, &functions).into_iter().min() else {
         return Ok(());
     };
-    let line = db.source_file(used.file).map(|source| {
-        let text = source.text(db);
-        let start = text[..used.range.start as usize]
-            .rfind('\n')
-            .map_or(0, |at| at + 1);
-        let line = text[start..].lines().next().unwrap_or_default().trim();
-        line.chars().take(80).collect()
-    });
+    let line = db
+        .source_file(used.file)
+        .map(|source| line_at(source.text(db), used.range.start as usize));
     Err(RenameError::CalledBySign {
         name: name.to_owned(),
         line: line.unwrap_or_default(),
@@ -698,7 +722,7 @@ fn check_renameable(db: &RootDatabase, target: &Target) -> Result<(), RenameErro
         Target::Local { kind, .. } if !kind.is_written() || !kind.uses_are_all_recorded() => {
             Err(RenameError::NothingToRename)
         }
-        Target::Local { .. } => Ok(()),
+        Target::Local { file, declared, .. } => check_member_of_a_body(db, *file, *declared),
         Target::Declarations(declarations) => {
             // semadex: Java classes of the workspace may override it, or have what it
             // overrides. Their engine renames those.
@@ -717,6 +741,184 @@ fn check_renameable(db: &RootDatabase, target: &Target) -> Result<(), RenameErro
             }
         }
     }
+}
+
+/// semadex: whether every use of a member of a class in a body, or of an
+/// anonymous object, is known: their types aren't, so one of `o` in `o.name`
+/// may be missed.
+fn check_member_of_a_body(
+    db: &RootDatabase,
+    file: FileId,
+    declared: TextRange,
+) -> Result<(), RenameError> {
+    let Some(source) = db.source_file(file) else {
+        return Ok(());
+    };
+    let parse = hir::parse(db, source);
+    let root = parse.root();
+    let at = |range: TextRange| {
+        root.named_descendant_for_byte_range(range.start as usize, range.end as usize)
+    };
+    if !at(declared).is_some_and(names_a_member) {
+        return Ok(());
+    }
+    let name = written_name(db, file, declared);
+    let unknown = syntax::descendants(root).find(|node| {
+        let is_qualified = || {
+            node.parent().is_some_and(|parent| {
+                parent.kind() == "navigation_suffix"
+                    || parent.kind() == "value_argument"
+                        && syntax::has_token(parent, "=")
+                        && syntax::named_children(parent).next() == Some(*node)
+            })
+        };
+        node.kind() == "simple_identifier"
+            && parse.text_of(*node) == name
+            && is_qualified()
+            && Target::at(db, file, node.start_byte()).is_none()
+    });
+    match unknown {
+        Some(node) => Err(RenameError::MayBeUsed(line_at(
+            parse.text(),
+            node.start_byte(),
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// semadex: whether `name` is where a class declares it.
+pub(crate) fn names_a_member(name: SyntaxNode<'_>) -> bool {
+    let declaration = name.parent().map(|parent| match parent.kind() {
+        "variable_declaration" => parent.parent().unwrap_or(parent),
+        _ => parent,
+    });
+    declaration.is_some_and(|declaration| {
+        declaration.kind() == "class_parameter"
+            || declaration
+                .parent()
+                .is_some_and(|around| around.kind() == "class_body")
+    })
+}
+
+/// semadex: where the member at `offset` may be used too: its name is after a value
+/// whose type isn't known.
+pub(crate) fn unsure_uses(db: &RootDatabase, file: FileId, offset: usize) -> Vec<FileRange> {
+    let Some((target, range)) = Target::at(db, file, offset) else {
+        return Vec::new();
+    };
+    // How many arguments a function takes, if that is all it is.
+    let mut takes = None;
+    let is_member = match &target {
+        Target::Local { file, declared, .. } => db.source_file(*file).is_some_and(|source| {
+            let parse = hir::parse(db, source);
+            let (start, end) = (declared.start as usize, declared.end as usize);
+            let name = parse.root().named_descendant_for_byte_range(start, end);
+            name.is_some_and(names_a_member)
+        }),
+        Target::Declarations(all) => {
+            let Some(source) = db.source_file(file) else {
+                return Vec::new();
+            };
+            let types = hir::Types::new(db, source);
+            let signatures: Vec<_> = all
+                .iter()
+                .filter(|it| {
+                    hir::item_tree(db, it.container).item(it.item).kind == ItemKind::Function
+                })
+                .filter_map(|it| types.signature(hir::Callable::Function(*it)))
+                .collect();
+            let has_vararg = signatures
+                .iter()
+                .any(|it| it.parameters.iter().any(|parameter| parameter.vararg));
+            if signatures.len() == all.len() && !has_vararg {
+                takes = signatures.iter().map(|it| it.parameters.len()).max();
+            }
+            let is_extension = signatures.iter().any(|it| it.receiver.is_some());
+            is_extension
+                || all.iter().any(|it| {
+                    let tree = hir::item_tree(db, it.container);
+                    let item = tree.item(it.item);
+                    let is_named =
+                        matches!(item.kind, ItemKind::Function | ItemKind::Property { .. });
+                    is_named && item.parent.is_some()
+                })
+        }
+    };
+    if !is_member {
+        return Vec::new();
+    }
+    let name = written_name(db, file, range);
+    let files = files_that_may_name(db, &target, &name);
+    in_parallel(db, files, |db, file| {
+        unsure_uses_in(db, &target, &name, takes, file)
+    })
+}
+
+fn unsure_uses_in(
+    db: &RootDatabase,
+    target: &Target,
+    name: &str,
+    takes: Option<usize>,
+    file: FileId,
+) -> Vec<FileRange> {
+    let Some(source) = db.source_file(file) else {
+        return Vec::new();
+    };
+    let parse = hir::parse(db, source);
+    let inference = hir::infer_file(db, source);
+    let is_none_there = |range: TextRange| {
+        let mut unresolved = inference.unresolved().iter();
+        unresolved.any(|it| it.range == range && matches!(it.site, hir::NameSite::Member(_)))
+    };
+    word_occurrences(parse.text(), name)
+        .into_iter()
+        .filter_map(|start| {
+            let node = parse
+                .root()
+                .named_descendant_for_byte_range(start, start + name.len())?;
+            let suffix = node.parent()?;
+            let is_after_a_value =
+                node.kind() == "simple_identifier" && suffix.kind() == "navigation_suffix";
+            if !is_after_a_value || Target::at(db, file, start).is_some() {
+                return None;
+            }
+            let range = TextRange::of(node);
+            let may_be = may_be_called(suffix.parent()?, takes) && !is_none_there(range);
+            may_be.then_some(FileRange { file, range })
+        })
+        .filter(|_| !matches!(target, Target::Declarations(all) if all.is_empty()))
+        .collect()
+}
+
+/// semadex: whether `callee` is given no more arguments than what `takes` so many.
+fn may_be_called(callee: SyntaxNode<'_>, takes: Option<usize>) -> bool {
+    let Some(takes) = takes else { return true };
+    if callee.kind() == "callable_reference" || syntax::has_token(callee, "::") {
+        return true;
+    }
+    let call = callee.parent().filter(|call| {
+        call.kind() == "call_expression" && syntax::named_children(*call).next() == Some(callee)
+    });
+    let Some(call) = call else { return false };
+    let given: usize = syntax::named_children(call)
+        .skip(1)
+        .flat_map(syntax::named_children)
+        .map(|part| match part.kind() {
+            "value_arguments" => syntax::named_children(part)
+                .filter(|argument| argument.kind() == "value_argument")
+                .count(),
+            "annotated_lambda" | "lambda_literal" => 1,
+            _ => 0,
+        })
+        .sum();
+    given <= takes
+}
+
+/// semadex: the line that `offset` is in, not all of a long one.
+fn line_at(text: &str, offset: usize) -> String {
+    let start = text[..offset].rfind('\n').map_or(0, |at| at + 1);
+    let line = text[start..].lines().next().unwrap_or_default().trim();
+    line.chars().take(80).collect()
 }
 
 /// The name of the class that a member is in.
@@ -757,7 +959,38 @@ fn declaration_ranges(db: &RootDatabase, target: &Target) -> Vec<FileRange> {
 /// Every occurrence of `name` that means the target: in its file for a
 /// local, in every Kotlin file spelling the name otherwise.
 fn occurrences(db: &RootDatabase, target: &Target, name: &str) -> Vec<FileRange> {
-    let files: Vec<FileId> = match target {
+    let files = files_that_may_name(db, target, name);
+    in_parallel(db, files, |db, file| occurrences_in(db, target, name, file))
+}
+
+/// semadex: `this@name`, `return@name` where it means the target.
+fn label_occurrences(db: &RootDatabase, target: &Target, name: &str) -> Vec<FileRange> {
+    let label = format!("@{name}");
+    let mut files = files_that_may_name(db, target, name);
+    files.retain(|file| {
+        db.source_file(*file)
+            .is_some_and(|source| source.text(db).contains(&label))
+    });
+    in_parallel(db, files, |db, file| {
+        let Some(source) = db.source_file(file) else {
+            return Vec::new();
+        };
+        let text = source.text(db).clone();
+        word_occurrences(&text, name)
+            .into_iter()
+            .filter(|start| text[..*start].ends_with('@'))
+            .filter_map(|start| crate::labels::of(db, file, start))
+            .filter(|(_, named)| {
+                let named = Target::at(db, file, *named);
+                named.is_some_and(|(meaning, _)| target.includes(db, &meaning))
+            })
+            .map(|(range, _)| FileRange { file, range })
+            .collect()
+    })
+}
+
+fn files_that_may_name(db: &RootDatabase, target: &Target, name: &str) -> Vec<FileId> {
+    match target {
         // semadex: other files name it before the arguments of calls.
         Target::Local {
             file,
@@ -780,9 +1013,16 @@ fn occurrences(db: &RootDatabase, target: &Target, name: &str) -> Vec<FileRange>
             .filter(|file| file.text(db).contains(name))
             .map(|file| file.file_id(db))
             .collect(),
-    };
-    // Resolving an occurrence infers its file: the files are shared out
-    // among threads, each with its own snapshot of the database.
+    }
+}
+
+/// Resolving an occurrence infers its file: the files are shared out
+/// among threads, each with its own snapshot of the database.
+fn in_parallel(
+    db: &RootDatabase,
+    files: Vec<FileId>,
+    find: impl Fn(&RootDatabase, FileId) -> Vec<FileRange> + Sync,
+) -> Vec<FileRange> {
     let per_thread = files
         .len()
         .div_ceil(rayon::current_num_threads().max(1))
@@ -795,7 +1035,7 @@ fn occurrences(db: &RootDatabase, target: &Target, name: &str) -> Vec<FileRange>
         .flat_map(|(snapshot, chunk)| {
             chunk
                 .into_iter()
-                .flat_map(|file| occurrences_in(&snapshot, target, name, file))
+                .flat_map(|file| find(&snapshot, file))
                 .collect::<Vec<FileRange>>()
         })
         .collect()

@@ -68,7 +68,7 @@ fn local_signature(db: &RootDatabase, local: &Local) -> String {
     let ty = hir::display_type(db, &local.ty);
     match local.kind {
         LocalKind::Value => format!("val {}: {ty}", local.name),
-        LocalKind::Variable => format!("var {}: {ty}", local.name),
+        LocalKind::Variable | LocalKind::MemberVariable => format!("var {}: {ty}", local.name),
         LocalKind::Parameter
         | LocalKind::PropertyParameter
         | LocalKind::LambdaParameter
@@ -76,6 +76,7 @@ fn local_signature(db: &RootDatabase, local: &Local) -> String {
         | LocalKind::BackingField => format!("{}: {ty}", local.name),
         LocalKind::Function => format!("fun {}: {ty}", local.name),
         LocalKind::Class => format!("class {}", local.name),
+        LocalKind::TypeParameter => format!("<{}>", local.name),
     }
 }
 

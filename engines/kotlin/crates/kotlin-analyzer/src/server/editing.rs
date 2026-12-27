@@ -269,6 +269,7 @@ fn references(
     {
         locations.extend(location(snapshot, found)?);
     }
+    super::notes::unsure(snapshot, file, offset, "not listed")?;
     Ok(serde_json::to_value(locations).unwrap_or_default())
 }
 
@@ -335,6 +336,7 @@ fn rename(snapshot: &Snapshot, params: lsp_types::RenameParams) -> Answer {
             Ok(change) => change,
             Err(error) => return Ok(Err(error.to_string())),
         };
+        super::notes::unsure(snapshot, file, offset, "not changed")?;
         let edit = workspace_edit(snapshot, change)?;
         Ok(Ok(serde_json::to_value(edit).unwrap_or_default()))
     })();

@@ -23,6 +23,7 @@ mod declarations;
 mod exhaustiveness;
 mod expressions;
 pub(crate) use declarations::initializer_of;
+mod builders;
 pub(crate) mod fit;
 mod flow;
 mod implicit_calls;
@@ -73,6 +74,10 @@ pub struct Local {
 pub enum LocalKind {
     Value,
     Variable,
+    /// semadex: a property of a class in a body, or of an anonymous object, that may
+    /// have another value each time it is read. One that has only one is a
+    /// `Value`.
+    MemberVariable,
     Parameter,
     /// A `val`/`var` parameter of a primary constructor: one declaration
     /// that is the parameter in the class's initializers and defaults, and
@@ -88,6 +93,8 @@ pub enum LocalKind {
     /// name as a value (`Case(…)`, `::Case`) means it, not a namesake
     /// outside. Its members aren't modelled.
     Class,
+    /// semadex: `T` of `<T>`: never one of inference's, the `ide` crate finds them.
+    TypeParameter,
 }
 
 impl LocalKind {

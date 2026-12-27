@@ -23,6 +23,7 @@ mod jdk_download;
 pub(crate) mod library_sources;
 mod maven_export;
 mod model_export;
+mod notes;
 mod progress;
 mod pull_diagnostics;
 mod semantic_tokens;
@@ -1987,6 +1988,8 @@ impl GlobalState {
             encoding: self.encoding,
             revision: self.revision,
             report_basis: self.report_basis.clone(),
+            root: self.root.clone(),
+            sender: self.sender.clone(),
         }
     }
 

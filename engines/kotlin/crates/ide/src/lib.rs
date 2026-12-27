@@ -24,6 +24,7 @@ mod implicit_uses;
 mod inlay_hints;
 mod inline_values;
 mod java_stubs;
+mod labels;
 mod navigation_target;
 mod near_names;
 mod on_type;
@@ -35,6 +36,7 @@ mod signature_help;
 mod source_actions;
 mod statistics;
 mod stored_memory;
+mod type_parameters;
 mod uses;
 mod workspace_symbols;
 
@@ -231,6 +233,11 @@ impl Analysis {
         include_declaration: bool,
     ) -> Cancellable<Vec<FileRange>> {
         self.with_db(|db| references::references_of_family(db, file, offset, include_declaration))
+    }
+
+    /// semadex: where it may be used too, after a value whose type isn't known.
+    pub fn unsure_uses(&self, file: FileId, offset: usize) -> Cancellable<Vec<FileRange>> {
+        self.with_db(|db| references::unsure_uses(db, file, offset))
     }
 
     /// The occurrences in `file` of what the name at `offset` means, writes

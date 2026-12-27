@@ -655,6 +655,14 @@ impl Inferrer<'_> {
         let receiver_node = reassociation::chain_operand(receiver_node).unwrap_or(receiver_node);
         let name_node = named_children(suffix).find(|child| child.kind() == "simple_identifier");
         let member = name_node.map(|name| self.name(name));
+        if let (Some(name_node), Some(member), false) = (name_node, member, has_token(suffix, "::"))
+            && let Some(local) = self.local_member_of(receiver_node, member)
+        {
+            self.expression(receiver_node, None);
+            let ty = self.local_type(local);
+            self.record(name_node, Reference::Local(local), ty.clone());
+            return Typed::Value(ty);
+        }
         let receiver = self.member_receiver(receiver_node, member);
         let safe = has_token(suffix, "?.");
         self.check_safe_call(receiver_node, &receiver, suffix);
@@ -883,9 +891,11 @@ impl Inferrer<'_> {
     }
 
     fn this(&mut self, node: SyntaxNode<'_>) -> Ty {
-        self.this_receiver(node)
-            .map(|index| self.receiver_type(index))
-            .unwrap_or(Ty::Unknown)
+        let Some(index) = self.this_receiver(node) else {
+            return Ty::Unknown;
+        };
+        self.builder_is_used(node, index);
+        self.receiver_type(index)
     }
 
     /// Which implicit receiver `this` (or `this@label`) is: its depth.
@@ -931,12 +941,13 @@ impl Inferrer<'_> {
         let label = named_children(node)
             .find(|child| child.kind() == "type_identifier" || child.kind() == "simple_identifier")
             .map(|label| self.name(label));
-        let Some(body) = self.receivers.iter().rev().find(|receiver| {
+        let Some(index) = self.receivers.iter().rposition(|receiver| {
             let has_super = receiver.super_of != SuperOf::Nothing;
             has_super && (label.is_none() || receiver.label == label)
         }) else {
             return Vec::new();
         };
+        let body = &self.receivers[index];
         let candidates: Vec<Ty> = match body.super_of {
             SuperOf::Class(class) => self
                 .types
@@ -945,6 +956,7 @@ impl Inferrer<'_> {
                 .map(Ty::Class)
                 .collect(),
             SuperOf::ObjectLiteral => vec![body.ty.clone()],
+            SuperOf::LocalClass { .. } => self.supertypes_of_local(index),
             SuperOf::Nothing => Vec::new(),
         };
         let Some(qualifier) = named_children(node).find(|child| child.kind() == "user_type") else {
@@ -974,6 +986,13 @@ impl Inferrer<'_> {
             ("super_expression", Some(member)) => {
                 Typed::Value(self.super_with_member(receiver, member))
             }
+            // semadex: what a class in a body, or an anonymous object, inherits.
+            (_, Some(member)) => match self.typed(receiver, None) {
+                Typed::Value(Ty::Unknown) => {
+                    Typed::Value(self.inherited_by_local(receiver, member))
+                }
+                known => known,
+            },
             _ => self.typed(receiver, None),
         }
     }
@@ -1257,6 +1276,9 @@ impl Inferrer<'_> {
         if is_plain {
             self.narrow_assigned(target, &ty);
         }
+        if let Some(indexed) = &indexed {
+            self.note_builder_element(target, is_plain, &indexed.indices, &ty);
+        }
         if indexed.is_some() || !is_plain {
             self.record_assignment_calls(node, &target_type, indexed, &ty);
         }
@@ -1429,6 +1451,16 @@ impl Inferrer<'_> {
             [] => self.expression(suffix, None),
             // semadex: more than one suffix, as in `a.b[0].c = 1`.
             [first, steps @ ..] if suffix.kind() == "navigation_suffix" => {
+                let named =
+                    named_children(suffix).find(|child| child.kind() == "simple_identifier");
+                if let (Some(named), []) = (named, steps)
+                    && let Some(local) = self.local_member_of(*first, self.name(named))
+                {
+                    self.expression(*first, None);
+                    let ty = self.local_type(local);
+                    self.record(named, Reference::Local(local), ty.clone());
+                    return ty;
+                }
                 let mut receiver_type = self.typed(*first, None);
                 for step in steps {
                     receiver_type = self.assignable_step(receiver_type, *step);
@@ -2644,7 +2676,13 @@ impl Inferrer<'_> {
             [only] if !adds_members => only.clone(),
             _ => Ty::Unknown,
         };
-        if let Some(body) = body {
+        if let Some(body) = body.filter(|_| ty.is_unknown()) {
+            let outer = self.receivers.len();
+            let depth = self.scope_count();
+            self.push_local_class_receivers(node, &supertypes, depth);
+            self.local_class_body(node, body, &supertypes);
+            self.receivers.truncate(outer);
+        } else if let Some(body) = body {
             self.push_body_receiver(ty.clone(), None, SuperOf::ObjectLiteral);
             for declaration in named_children(body) {
                 self.declaration(declaration);

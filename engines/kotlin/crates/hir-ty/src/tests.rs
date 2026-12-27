@@ -1624,6 +1624,7 @@ fun use(flag: Boolean, outer: Outer) {
             Inner@21 -> app.Outer.Inner: Outer.Inner
             shout@23 -> local shout@22: String
             counter@25 -> local counter@24: {unknown}
+            count@25 -> local count@24: Int
             plain@27 -> local plain@26: Pet
             feed@27 -> app.Pet.feed: Unit
             pet@28 -> local pet@20: Pet

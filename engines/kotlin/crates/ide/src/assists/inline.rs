@@ -41,6 +41,17 @@ pub(super) fn inline(context: &Context<'_>) -> Option<Offer> {
             "class_parameter" | "class_declaration" | "object_declaration"
         )
     })?;
+    // semadex: a class in a body has no item, so not all uses of its members are known.
+    let is_local = matches!(
+        crate::goto_definition::name_at(context.db, context.file(), name.start_byte())?.target,
+        crate::goto_definition::NameTarget::Local { .. }
+    );
+    let in_class = declaration
+        .parent()
+        .is_some_and(|around| around.kind() == "class_body");
+    if is_local && in_class {
+        return None;
+    }
     let change = || match declaration.kind() {
         "property_declaration" => property(there, declaration, node),
         "function_declaration" => function(there, declaration, node),
@@ -61,7 +72,7 @@ fn declared_at(
     use crate::goto_definition::{NameTarget, name_at};
     match name_at(context.db, context.file(), name.start_byte())?.target {
         NameTarget::Local { local, .. } => match local.kind {
-            LocalKind::Value | LocalKind::Variable => {
+            LocalKind::Value | LocalKind::Variable | LocalKind::MemberVariable => {
                 Some((local.name_range, context.file(), "Inline the variable"))
             }
             LocalKind::Function => Some((local.name_range, context.file(), "Inline the function")),
@@ -460,7 +471,7 @@ fn property(context: &Context<'_>, declaration: SyntaxNode<'_>, name: SyntaxNode
             continue;
         };
         let root = context.parse.root();
-        let changed = local.kind == LocalKind::Variable
+        let changed = matches!(local.kind, LocalKind::Variable | LocalKind::MemberVariable)
             && names(root).any(|n| {
                 n.start_byte() > declaration.end_byte()
                     && context.local(n).is_some_and(|(used, _)| used == id)

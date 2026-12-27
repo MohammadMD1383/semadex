@@ -8272,3 +8272,189 @@ fun use(cart: Cart, name: String): Int {
         [unresolved-reference] 10: Unresolved reference `nothing`"#]],
     );
 }
+
+/// The lines that `rename` of the name at `$0` to `renamed` changes, as they are then.
+fn lines_after_rename(fixture: &str) -> String {
+    let marked = Fixture::with_mini_stdlib(fixture);
+    let (file, offset) = marked.cursor();
+    let change = match analysis(&marked).rename(file, offset, "renamed").unwrap() {
+        Ok(change) => change,
+        Err(error) => return error.to_string(),
+    };
+    let mut lines = Vec::new();
+    for (file, mut edits) in change.edits {
+        let mut text = marked.vfs.contents(file).unwrap().to_string();
+        edits.sort_by_key(|edit| std::cmp::Reverse(edit.range.start));
+        for edit in edits {
+            let range = edit.range.start as usize..edit.range.end as usize;
+            text.replace_range(range, &edit.new_text);
+        }
+        lines.extend(
+            text.lines()
+                .filter(|line| line.contains("renamed"))
+                .map(str::to_owned),
+        );
+    }
+    lines.join("\n")
+}
+
+#[test]
+fn labels_go_with_what_they_name() {
+    let class = r#"
+//- /A.kt
+class La$0b(val size: Int) {
+    fun f() = run { this@Lab.size }
+    inner class In { fun g() = this@Lab.size }
+}
+fun <T> run(block: () -> T): T = block()
+"#;
+    expect![[r#"
+        class renamed(val size: Int) {
+            fun f() = run { this@renamed.size }
+            inner class In { fun g() = this@renamed.size }"#]]
+    .assert_eq(&lines_after_rename(class));
+    let function = r#"
+//- /A.kt
+inline fun mine(f: () -> Unit) = f()
+fun String.own() = this@own.length
+fun use(a: Boolean): Int {
+    mine { if (a) return@mi$0ne }
+    mine mine@{ if (a) return@mine }
+    return 2
+}
+"#;
+    expect![[r#"
+        inline fun renamed(f: () -> Unit) = f()
+            renamed { if (a) return@renamed }
+            renamed mine@{ if (a) return@mine }"#]]
+    .assert_eq(&lines_after_rename(function));
+}
+
+#[test]
+fn an_alias_is_renamed_where_its_class_is_made() {
+    let fixture = r#"
+//- /A.kt
+class Real(val a: Int)
+typealias Ali$0as = Real
+val made: Alias = Alias(1)
+"#;
+    expect![[r#"
+        typealias renamed = Real
+        val made: renamed = renamed(1)"#]]
+    .assert_eq(&lines_after_rename(fixture));
+}
+
+#[test]
+fn type_parameters_are_renamed_where_they_are_seen() {
+    let of_class = r#"
+//- /A.kt
+class En<T$0 : Comparable<T>>(val type: List<T>) where T : Any {
+    fun <K : T> a(k: K): T { return k as T }
+    inner class In { fun x(t: T): T = t }
+    class Nested<T>(val t: T)
+    companion object { fun <T> make(t: T) = Nested<T>(t) }
+}
+"#;
+    expect![[r#"
+        class En<renamed : Comparable<renamed>>(val type: List<renamed>) where renamed : Any {
+            fun <K : renamed> a(k: K): renamed { return k as renamed }
+            inner class In { fun x(t: renamed): renamed = t }"#]]
+    .assert_eq(&lines_after_rename(of_class));
+    let reified = r#"
+//- /A.kt
+inline fun <reified R$0 : Any> kind(r: R?): Any { println(r); return R::class }
+"#;
+    expect!["inline fun <reified renamed : Any> kind(r: renamed?): Any { println(r); return renamed::class }"]
+        .assert_eq(&lines_after_rename(reified));
+}
+
+#[test]
+fn members_of_local_classes_and_anonymous_objects_are_known() {
+    let fixture = r#"
+//- /A.kt
+class El { fun g$0o(a: Int): Int = a }
+abstract class Abs(val given: El) { abstract fun a(): Int; fun based(): El = given }
+private val one = object : Abs(El()) {
+    private val d: El = El()
+    private var late: El? = null
+    override fun a(): Int = d.go(1) + based().go(2) + this.d.go(3)
+    fun twice(): Int {
+        late = El()
+        reset()
+        if (late == null) return 1
+        return helper(late ?: d).go(4)
+    }
+    private fun reset() { late = null }
+    private fun helper(e: El) = e
+}
+fun local() {
+    class L(val p: El, q: El, private val o: El? = null) {
+        val d = El()
+        val r = q.go(5)
+        fun x() = d.go(6) + p.go(7)
+        fun y(): Int { if (o != null) return o.go(8); return 0 }
+        fun z(other: L) = other.d.go(9) + this@L.d.go(10)
+    }
+    L(El(), El()).d.go(11)
+    val o = object { val q = El() }
+    o.q.go(12)
+}
+"#;
+    let marked = Fixture::with_mini_stdlib(fixture);
+    let (file, offset) = marked.cursor();
+    let found = analysis(&marked).references(file, offset, false).unwrap();
+    assert_eq!(found.len(), 12, "{found:?}");
+    assert_eq!(analysis(&marked).unsure_uses(file, offset).unwrap(), []);
+    expect!["This may be used in `return o.q + unknown.q` too, where what is before the name has a type that isn't known"].assert_eq(&lines_after_rename(
+        r#"
+//- /A.kt
+fun use(unknown: Missing): Int {
+    val o = object { val q$0 = 1 }
+    return o.q + unknown.q
+}
+"#,
+    ));
+}
+
+#[test]
+fn what_a_builder_makes_is_known_from_what_it_is_given() {
+    let fixture = r#"
+//- /A.kt
+interface Sink<in T> { fun yield(value: T); fun all(values: List<T>) }
+class Bag<E> { fun add(element: E): Boolean = true; fun size(): Int = 0 }
+fun <E> bag(fill: Bag<E>.() -> Unit): List<E> = TODO()
+fun <T> flow(fill: Sink<T>.() -> Unit): List<T> = TODO()
+fun <E> pass(bag: Bag<E>) {}
+class El { fun g$0o(a: Int): Int = a }
+val one = bag { add(El()) }
+val two = flow { yield(El()) }
+val every = flow { all(one) }
+val nested = bag { add(bag { add(El()) }) }
+val nullable = bag { add(null); this.add(El()) }
+val given = bag { add(El()); pass(this) }
+fun use(missing: Missing) {
+    one.first().go(1)
+    two.first().go(2)
+    every.first().go(3)
+    nested.first().first().go(4)
+    nullable.first()?.go(5)
+    given.first().go(6)
+    missing.go(7)
+    missing.go(7, 8)
+    "a".go(9)
+}
+fun <T> List<T>.first(): T = TODO()
+"#;
+    let marked = Fixture::with_mini_stdlib(fixture);
+    let (file, offset) = marked.cursor();
+    let lines = |found: Vec<crate::FileRange>| -> Vec<usize> {
+        let text = marked.vfs.contents(file).unwrap();
+        let line = |start: u32| text[..start as usize].matches('\n').count() + 1;
+        found.iter().map(|found| line(found.range.start)).collect()
+    };
+    let known = analysis(&marked).references(file, offset, false).unwrap();
+    assert_eq!(lines(known), [14, 15, 16, 17, 18]);
+    // What `pass` puts in isn't known, and `missing` isn't at all.
+    let unsure = analysis(&marked).unsure_uses(file, offset).unwrap();
+    assert_eq!(lines(unsure), [19, 20]);
+}
