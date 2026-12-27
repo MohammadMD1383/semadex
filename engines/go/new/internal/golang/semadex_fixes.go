@@ -22,6 +22,7 @@ import (
 	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/cache/parsego"
+	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/util/safetoken"
 	"golang.org/x/tools/gopls/internal/util/typesutil"
 	"golang.org/x/tools/internal/cursorutil"
@@ -29,6 +30,24 @@ import (
 	"golang.org/x/tools/internal/typesinternal"
 	"golang.org/x/tools/internal/versions"
 )
+
+// semadexPackageName offers the name of the package that the other files of a folder are in.
+func semadexPackageName(req *codeActionsRequest) {
+	for _, d := range req.diagnostics {
+		msg, _ := d.Message.Value.(string)
+		_, want, ok := strings.Cut(msg, "; expected package ")
+		if !ok || d.Code != "MismatchedPkgName" {
+			continue
+		}
+		name := req.pgf.File.Name
+		if strings.HasSuffix(name.Name, "_test") {
+			want += "_test"
+		}
+		if rng, err := req.pgf.NodeRange(name); err == nil && token.IsIdentifier(want) {
+			req.addEditAction("Change package to "+want, []protocol.Diagnostic{d}, protocol.DocumentChangeEdit(req.fh, []protocol.TextEdit{{Range: rng, NewText: want}}))
+		}
+	}
+}
 
 // semadexFixes adds quick fixes for type errors that gopls has none for.
 func semadexFixes(ctx context.Context, req *codeActionsRequest, terr types.Error, start, end token.Pos) {

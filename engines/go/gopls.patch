@@ -566,7 +566,7 @@ index 117190f..fb4678b 100644
  				}
  			}
 diff --git a/internal/cache/snapshot.go b/internal/cache/snapshot.go
-index 2394bd2..499cbd3 100644
+index 2394bd2..30ff679 100644
 --- a/internal/cache/snapshot.go
 +++ b/internal/cache/snapshot.go
 @@ -861,7 +861,7 @@ func (s *Snapshot) fileWatchingGlobPatterns() set.Set[protocol.RelativePattern]
@@ -589,7 +589,15 @@ index 2394bd2..499cbd3 100644
  
  		// contentChanged reports whether the content of
  		// the file changed, including by creation or deletion.
-@@ -2215,6 +2219,7 @@ func extractMagicComments(f *ast.File) []string {
+@@ -2154,6 +2158,7 @@ func metadataChanges(ctx context.Context, lockedSnapshot *Snapshot, oldFH, newFH
+ 		newFulls, newErr := lockedSnapshot.view.parseCache.parseFiles(ctx, fset, parsego.Full, false, newFH)
+ 		if oldErr == nil && newErr == nil {
+ 			invalidate = magicCommentsChanged(origFulls[0].File, newFulls[0].File)
++			pkgFileChanged = invalidate // semadex: a file can enter or leave the build
+ 		} else {
+ 			// At this point, we shouldn't ever fail to produce a parsego.File, as
+ 			// we're already past header parsing.
+@@ -2215,6 +2220,7 @@ func extractMagicComments(f *ast.File) []string {
  			}
  		}
  	}
@@ -830,10 +838,19 @@ index 6fb8afc..d1845ba 100644
  	if err != nil {
  		return nil, bug.Errorf("parsing modified signature: %v", err)
 diff --git a/internal/golang/codeaction.go b/internal/golang/codeaction.go
-index 29217d2..32567ca 100644
+index 29217d2..632477d 100644
 --- a/internal/golang/codeaction.go
 +++ b/internal/golang/codeaction.go
-@@ -323,6 +323,8 @@ func quickFix(ctx context.Context, req *codeActionsRequest) error {
+@@ -310,6 +310,8 @@ func quickFix(ctx context.Context, req *codeActionsRequest) error {
+ 		}
+ 	}
+ 
++	semadexPackageName(req)
++
+ 	// Quick fixes for type errors.
+ 	info := req.pkg.TypesInfo()
+ 	for _, typeError := range req.pkg.TypeErrors() {
+@@ -323,6 +325,8 @@ func quickFix(ctx context.Context, req *codeActionsRequest) error {
  			continue
  		}
  
@@ -842,7 +859,7 @@ index 29217d2..32567ca 100644
  		msg := typeError.Msg
  		switch {
  		// "cannot convert x (variable of type int) to type string:
-@@ -362,7 +364,7 @@ func quickFix(ctx context.Context, req *codeActionsRequest) error {
+@@ -362,7 +366,7 @@ func quickFix(ctx context.Context, req *codeActionsRequest) error {
  			strings.HasPrefix(msg, "cannot convert"),
  			strings.Contains(msg, "not implement"):
  			si := stubmethods.GetIfaceStubInfo(req.pkg.FileSet(), info, req.pgf, start, end)
@@ -851,7 +868,7 @@ index 29217d2..32567ca 100644
  				qual := typesinternal.FileQualifier(req.pgf.File, si.Concrete.Obj().Pkg())
  				iface := types.TypeString(si.Interface, qual)
  				msg := fmt.Sprintf("Declare missing methods of %s", iface)
-@@ -374,7 +376,7 @@ func quickFix(ctx context.Context, req *codeActionsRequest) error {
+@@ -374,7 +378,7 @@ func quickFix(ctx context.Context, req *codeActionsRequest) error {
  		// See [stubMissingCalledFunctionFixer] for command implementation.
  		case strings.Contains(msg, "has no field or method"):
  			si := stubmethods.GetCallStubInfo(req.pkg.FileSet(), info, req.pgf, start, end)
@@ -860,7 +877,7 @@ index 29217d2..32567ca 100644
  				msg := fmt.Sprintf("Declare missing method %s.%s", si.Receiver.Obj().Name(), si.MethodName)
  				req.addApplyFixAction(msg, fixMissingCalledFunction, req.loc)
  			}
-@@ -386,7 +388,7 @@ func quickFix(ctx context.Context, req *codeActionsRequest) error {
+@@ -386,7 +390,7 @@ func quickFix(ctx context.Context, req *codeActionsRequest) error {
  			strings.HasPrefix(msg, "undefined: "):
  			cur, _ := req.pgf.Cursor().FindByPos(start, end)
  			title := undeclaredFixTitle(cur, msg)
@@ -869,7 +886,7 @@ index 29217d2..32567ca 100644
  				req.addApplyFixAction(title, fixCreateUndeclared, req.loc)
  			}
  		}
-@@ -511,7 +513,7 @@ func goDoc(ctx context.Context, req *codeActionsRequest) error {
+@@ -511,7 +515,7 @@ func goDoc(ctx context.Context, req *codeActionsRequest) error {
  // refactorExtractFunction produces "Extract function" code actions.
  // See [extractFunction] for command implementation.
  func refactorExtractFunction(ctx context.Context, req *codeActionsRequest) error {
@@ -878,7 +895,7 @@ index 29217d2..32567ca 100644
  		req.addApplyFixAction("Extract function", fixExtractFunction, req.loc)
  	}
  	return nil
-@@ -520,7 +522,7 @@ func refactorExtractFunction(ctx context.Context, req *codeActionsRequest) error
+@@ -520,7 +524,7 @@ func refactorExtractFunction(ctx context.Context, req *codeActionsRequest) error
  // refactorExtractMethod produces "Extract method" code actions.
  // See [extractMethod] for command implementation.
  func refactorExtractMethod(ctx context.Context, req *codeActionsRequest) error {
@@ -887,7 +904,7 @@ index 29217d2..32567ca 100644
  		req.addApplyFixAction("Extract method", fixExtractMethod, req.loc)
  	}
  	return nil
-@@ -892,8 +894,8 @@ func selectionContainsStruct(cursor inspector.Cursor, start, end token.Pos, remo
+@@ -892,8 +896,8 @@ func selectionContainsStruct(cursor inspector.Cursor, start, end token.Pos, remo
  	if !ok {
  		return false
  	}
