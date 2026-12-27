@@ -82,15 +82,74 @@ fn in_line(text: &str, start: usize, col: usize) -> usize {
     start + l.len()
 }
 
-/// 1-based column of `name` as a whole word on a line.
+/// 1-based column of `name` as a whole word on a line. The one in code, if it also stands in a text or a comment
+/// before, as in `log("total", total)` or `@get:JvmName("total") val total = 0`.
 pub fn find_word(line: &str, name: &str) -> Option<usize> {
     let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    line.match_indices(name)
-        .find(|(i, _)| {
+    let mut all = line
+        .match_indices(name)
+        .map(|(i, _)| i)
+        .filter(|i| {
             !line[..*i].chars().next_back().is_some_and(word)
                 && !line[i + name.len()..].chars().next().is_some_and(word)
         })
-        .map(|(i, _)| line[..i].chars().count() + 1)
+        .peekable();
+    let first = *all.peek()?;
+    let quoted = quoted(line);
+    let i = all.find(|i| !quoted.iter().any(|q| q.contains(i))).unwrap_or(first);
+    Some(line[..i].chars().count() + 1)
+}
+
+/// The parts of a line in quotes, in `/* */`, or after `//`, in any language. A quote that nothing closes is none,
+/// such as the one of a lifetime.
+fn quoted(line: &str) -> Vec<std::ops::Range<usize>> {
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut before = ' ';
+    let mut rest = line.char_indices();
+    while let Some((i, c)) = rest.next() {
+        let after = i + c.len_utf8();
+        let end = match c {
+            '"' => {
+                let mut escaped = false;
+                let close = line[after..].char_indices().find(|&(_, k)| {
+                    let closes = k == '"' && !escaped;
+                    escaped = k == '\\' && !escaped;
+                    closes
+                });
+                close.map(|(n, _)| after + n + 1)
+            }
+            '\'' if !before.is_alphanumeric() => {
+                let is_lifetime = matches!(before, '<' | '&')
+                    && line[after..].starts_with(|k: char| k.is_alphabetic() || k == '_')
+                    && !line[after..].trim_start_matches(|k: char| k.is_alphanumeric() || k == '_').starts_with('\'');
+                if is_lifetime {
+                    None
+                } else {
+                    let mut escaped = false;
+                    let close = line[after..].char_indices().find(|&(_, k)| {
+                        let closes = k == '\'' && !escaped;
+                        escaped = k == '\\' && !escaped;
+                        closes
+                    });
+                    close
+                        .map(|(n, _)| after + n + 1)
+                        .filter(|&end| !line[end..].starts_with(|k: char| k.is_alphanumeric() || k == '_'))
+                }
+            }
+            '/' if line[after..].starts_with('*') => line[after + 1..].find("*/").map(|n| after + 1 + n + 2),
+            '/' if line[after..].starts_with('/') => Some(line.len()),
+            _ => None,
+        };
+        before = c;
+        if let Some(end) = end {
+            out.push(i..end);
+            while rest.offset() < end {
+                rest.next();
+            }
+            before = ' ';
+        }
+    }
+    out
 }
 
 /// Stands for the byte `0x80`, and those after it for the others that are not part of UTF-8. Reserved for private use.
@@ -346,6 +405,17 @@ mod tests {
     fn words_are_whole() {
         assert_eq!(find_word("getName(); name", "name"), Some(12));
         assert_eq!(find_word("rename", "name"), None);
+        assert_eq!(find_word(r#"log("a \" name", name)"#, "name"), Some(18));
+        assert_eq!(find_word("@get:JvmName(\"name\") val name = 0", "name"), Some(26));
+        assert_eq!(find_word("log('é', 'name', /* name */ name)", "name"), Some(29));
+        assert_eq!(find_word("fn f<'a>(name: &'a str) { name }", "name"), Some(10));
+        assert_eq!(find_word("fn f<'a, 'b>(name: &'a str, other: &'b str) { name }", "name"), Some(14));
+        assert_eq!(find_word("fn f<'a>(s: &'a str, name: char) { let c = ' '; }", "name"), Some(22));
+        assert_eq!(find_word("don't(name, 'x', name)", "name"), Some(7));
+        assert_eq!(find_word("import name from \"name\"", "name"), Some(8));
+        assert_eq!(find_word("log(\"name\")", "name"), Some(6));
+        assert_eq!(find_word("log(\"name\") // name", "name"), Some(6));
+        assert_eq!(find_word("x = \"https://name\" + name", "name"), Some(22));
     }
 
     #[test]

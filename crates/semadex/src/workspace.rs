@@ -510,10 +510,19 @@ impl Workspace {
         all
     }
 
+    /// Engines that belong to a task. Tasks that semadex does itself work with every engine of their plugin.
+    fn task_engines<'a>(&'a self, t: &'a TaskSpec) -> impl Iterator<Item = &'a EngineSpec> {
+        self.specs().filter(move |e| {
+            t.engine.as_deref() == Some(e.id.as_str())
+                || (t.core.is_some()
+                    && self.plugins.iter().any(|p| p.id == t.plugin && p.engines.iter().any(|o| o.id == e.id)))
+        })
+    }
+
     /// Whether there is anything here that a task's engine could look at.
     fn can_do(&self, t: &TaskSpec) -> bool {
-        let Some(engine) = &t.engine else { return true };
-        let handled = |f: &Path| self.specs().any(|e| e.id == *engine && (self.handles(e, f) || e.roots.iter().any(|r| f.ends_with(r))));
+        let Some(_) = &t.engine else { return true };
+        let handled = |f: &Path| self.task_engines(t).any(|e| self.handles(e, f) || e.roots.iter().any(|r| f.ends_with(r)));
         t.anywhere || self.is_here(t) || !session::walk(&self.root, handled).is_empty()
     }
 
@@ -645,7 +654,7 @@ impl Workspace {
             // PHP and the themes of WordPress, the one with the most files.
             [first, _, ..] if !self.is_here(&all[first]) => {
                 let counted = |i: usize| {
-                    let specs: Vec<&EngineSpec> = self.specs().filter(|e| all[i].engine.as_ref() == Some(&e.id)).collect();
+                    let specs: Vec<&EngineSpec> = self.task_engines(&all[i]).collect();
                     let root = |f: &Path| specs.iter().flat_map(|e| &e.roots).any(|r| f.file_name().is_some_and(|n| n == r.as_str()));
                     let found = session::walk(&self.root, |f| root(f) || specs.iter().any(|e| self.handles(e, f)));
                     (found.iter().any(|f| root(f)), found.len())
@@ -657,7 +666,7 @@ impl Workspace {
         };
         // The one of the language whose project the asker is in goes before both.
         let around = cwd.ancestors().take_while(|d| *d != self.root && d.starts_with(&self.root)).find_map(|dir| {
-            same.iter().copied().find(|&i| self.specs().any(|e| all[i].engine.as_ref() == Some(&e.id) && e.roots.iter().any(|r| dir.join(r).exists())))
+            same.iter().copied().find(|&i| self.task_engines(&all[i]).any(|e| e.roots.iter().any(|r| dir.join(r).exists())))
         });
         let at = around.or(at);
         if let Some(i) = at {
@@ -1621,5 +1630,28 @@ mod tests {
         assert!(p("f()", "(): void"));
         assert!(!p("f(int)", "(int a, int b)"));
         assert!(!p("f(CharRange)", "(final char ch): boolean"));
+    }
+
+    #[test]
+    fn core_tasks_find_files_of_every_engine_of_their_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("A.kt"), "fun main() {}\n").unwrap();
+        let mut ws = Workspace::new(root.clone(), None);
+        let plugins_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        ws.plugins = ["jvm", "python"]
+            .into_iter()
+            .map(|id| {
+                let d = plugins_dir.join(id);
+                let text = std::fs::read_to_string(d.join("plugin.toml")).unwrap();
+                crate::plugin::parse(&text, &d).unwrap()
+            })
+            .collect();
+        assert_eq!(ws.task("unused", &root).unwrap().plugin, "jvm");
+
+        // When no root build file exists, Kotlin files also count for the jvm plugin's core tasks.
+        std::fs::write(root.join("B.kt"), "fun helper() {}\n").unwrap();
+        std::fs::write(root.join("c.py"), "def f(): pass\n").unwrap();
+        assert_eq!(ws.task("unused", &root).unwrap().plugin, "jvm");
     }
 }
