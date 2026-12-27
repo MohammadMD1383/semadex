@@ -64,6 +64,10 @@ fn has_project(p: &Plugin, dir: &Path) -> bool {
     p.engines.iter().any(|e| e.roots.iter().any(|r| dir.join(r).exists()))
 }
 
+fn is_root_of(spec: &EngineSpec, f: &Path) -> bool {
+    f.file_name().and_then(|n| n.to_str()).is_some_and(|n| spec.roots.iter().any(|r| r == n))
+}
+
 impl Workspace {
     pub fn new(root: PathBuf, log: Option<PathBuf>) -> Workspace {
         let (plugins, plugin_problems) = crate::plugin::discover();
@@ -74,8 +78,12 @@ impl Workspace {
         self.sessions.lock().unwrap().clone()
     }
 
-    /// Stops engines unused for `idle`, which gives their memory back.
+    /// Stops engines that are stuck, and those unused for `idle`, which gives their memory back.
     pub fn stop_idle(&self, idle: Duration) {
+        for s in self.sessions().iter().filter(|s| s.client.stuck()) {
+            eprintln!("stopped the engine `{}`: it does not come back from a question that nobody waits for any more", s.spec.id);
+            s.client.kill();
+        }
         let mut all = self.sessions.lock().unwrap();
         let (keep, stop): (Vec<_>, Vec<_>) = std::mem::take(&mut *all).into_iter().partition(|s| {
             // More than one owner means a query is running on it.
@@ -115,6 +123,14 @@ impl Workspace {
             let s = all.remove(i);
             eprintln!("stopped the engine `{}`, which used {} MB: the limit for all is {limit} MB", s.spec.id, used[i].mb);
         }
+    }
+
+    /// The file itself, where a project has another one of this repository as a link among its packages.
+    pub fn real(&self, p: PathBuf) -> PathBuf {
+        if !p.starts_with(&self.root) {
+            return p;
+        }
+        p.canonicalize().ok().filter(|r| r.starts_with(&self.root)).unwrap_or(p)
     }
 
     pub fn shown(&self, p: &Path) -> String {
@@ -169,6 +185,82 @@ impl Workspace {
             .take_while(|d| d.starts_with(&self.root))
             .filter(|d| spec.roots.iter().any(|r| d.join(r).exists()))
             .last()
+    }
+
+    /// The projects of this repository that have an engine of their own for this language, each with those among them
+    /// that it depends on.
+    fn projects(&self, spec: &EngineSpec) -> Vec<(PathBuf, Vec<PathBuf>)> {
+        // One is known by its folder, as in `path = "../core"`, or by its name.
+        let named = regex_lite::Regex::new(r#"(?m)^\s*"?name"?\s*[:=]\s*["']([^"'\s]+)["']"#).expect("valid");
+        let mut all: Vec<(PathBuf, Vec<String>, String)> = Vec::new();
+        for f in session::walk(&self.root, |f| is_root_of(spec, f)) {
+            let root = self.engine_root(spec, &f);
+            let text = std::fs::read_to_string(&f).unwrap_or_default();
+            let name = named.captures(&text).filter(|_| f.parent() == Some(&root)).map(|c| c[1].to_owned());
+            if let Some((_, names, texts)) = all.iter_mut().find(|(r, ..)| *r == root) {
+                names.extend(name);
+                texts.push_str(&text);
+            } else {
+                let folder = root.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+                all.push((root, folder.into_iter().chain(name).collect(), text));
+            }
+        }
+        let uses = |text: &str, names: &[String]| text.lines().any(|l| names.iter().any(|n| text::find_word(l, n).is_some()));
+        let of = |root: &PathBuf, text: &str| all.iter().filter(|(r, names, _)| r != root && uses(text, names)).map(|(r, ..)| r.clone()).collect();
+        all.iter().map(|(root, _, text)| (root.clone(), of(root, text))).collect()
+    }
+
+    /// The projects with engines of their own that the one at `root` depends on.
+    fn dependencies(&self, spec: &EngineSpec, root: &Path) -> Vec<PathBuf> {
+        if root == self.root || !root.starts_with(&self.root) {
+            return Vec::new();
+        }
+        let projects = self.projects(spec);
+        let mut found = vec![root.to_owned()];
+        let mut at = 0;
+        while at < found.len() {
+            let more = projects.iter().filter(|(r, _)| *r == found[at]).flat_map(|(_, on)| on);
+            let more: Vec<PathBuf> = more.filter(|r| !found.contains(r)).cloned().collect();
+            found.extend(more);
+            at += 1;
+        }
+        found.split_off(1)
+    }
+
+    /// The projects with engines of their own that depend on the one of `file`, each with its files in which `name`
+    /// stands.
+    pub fn dependents(&self, file: &Path, name: &str) -> Vec<(PathBuf, Vec<PathBuf>)> {
+        let Some(spec) = self.spec_for(file) else { return Vec::new() };
+        let own = self.engine_root(spec, file);
+        if own == self.root || !own.starts_with(&self.root) {
+            return Vec::new();
+        }
+        let projects = self.projects(spec);
+        let mut found = vec![own];
+        let mut at = 0;
+        while at < found.len() {
+            let more: Vec<PathBuf> = projects.iter().filter(|(r, on)| on.contains(&found[at]) && !found.contains(r)).map(|(r, _)| r.clone()).collect();
+            found.extend(more);
+            at += 1;
+        }
+        let mut found: Vec<(PathBuf, Vec<PathBuf>)> = found.split_off(1).into_iter().map(|r| (r, Vec::new())).collect();
+        if found.is_empty() {
+            return found;
+        }
+        let has = |f: &Path| std::fs::read_to_string(f).is_ok_and(|t| t.lines().any(|l| text::find_word(l, name).is_some()));
+        for f in self.files_where(|f| self.handles(spec, f) && !is_root_of(spec, f)) {
+            let root = self.engine_root(spec, &f);
+            if let Some((_, files)) = found.iter_mut().find(|(r, _)| *r == root)
+                && has(&f)
+            {
+                files.push(f);
+            }
+        }
+        found.retain(|(_, files)| !files.is_empty());
+        found.iter_mut().for_each(|(_, files)| files.sort());
+        // Those with the most to tell first.
+        found.sort_by(|(a, m), (b, n)| (n.len(), a).cmp(&(m.len(), b)));
+        found
     }
 
     /// The folder of the innermost project that a file of this workspace belongs to, such as a package of a
@@ -300,7 +392,7 @@ impl Workspace {
                             .as_ref()
                             .and_then(|l| std::fs::OpenOptions::new().create(true).append(true).open(l).ok())
                             .map_or(std::process::Stdio::null(), Into::into);
-                        let s = Arc::new(Session::start(spec, root, log)?);
+                        let s = Arc::new(Session::start(spec, root, self.dependencies(spec, root), log)?);
                         let mut all = self.sessions.lock().unwrap();
                         let (keep, old): (Vec<_>, Vec<_>) = std::mem::take(&mut *all).into_iter().partition(|s| s.current());
                         *all = keep;
@@ -429,28 +521,21 @@ impl Workspace {
         out
     }
 
-    /// Folders below the root with scripts of their own, such as the packages of a monorepo, or with a project of
-    /// a language that has none in the root, and the names of their tasks.
+    /// Folders below the root with scripts of their own, such as the packages of a monorepo, or with a project
+    /// that is no part of one above it, and the names of their tasks.
     pub fn folders_with_tasks(&self) -> Vec<(String, Vec<String>)> {
         let scripts: Vec<&TaskSpec> = self.plugins.iter().flat_map(|p| &p.tasks).filter(|t| t.scripts.is_some()).collect();
-        let away: Vec<&Plugin> = self.plugins.iter().filter(|p| !p.engines.iter().any(|e| self.has_project_of(&e.id))).collect();
         let named = |f: &Path, name: &str| f.file_name().is_some_and(|n| n == name);
         let of_script = |f: &Path| scripts.iter().any(|t| t.scripts.as_deref().and_then(|s| s.split('#').next()).is_some_and(|s| named(f, s)));
-        let of_away = |f: &Path| away.iter().any(|p| p.engines.iter().any(|e| e.roots.iter().any(|r| named(f, r))));
-        let mut dirs: Vec<PathBuf> = session::walk(&self.root, |f| of_script(f) || of_away(f)).iter().filter_map(|f| f.parent()).map(Path::to_owned).collect();
+        let of_project = |f: &Path| self.specs().any(|e| e.roots.iter().any(|r| named(f, r)));
+        let mut dirs: Vec<PathBuf> = session::walk(&self.root, |f| of_script(f) || of_project(f)).iter().filter_map(|f| f.parent()).map(Path::to_owned).collect();
         dirs.sort();
         dirs.dedup();
-        // The modules of a project have what it has.
-        let mut outer: Vec<(&str, PathBuf)> = Vec::new();
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
         for dir in dirs.iter().filter(|d| **d != self.root) {
             let mut names: Vec<String> = scripts.iter().flat_map(|t| t.in_project(&self.root, dir)).map(|t| t.name).collect();
-            for p in &away {
-                let inside = outer.iter().any(|(id, d)| *id == p.id && dir.starts_with(d));
-                if !inside && has_project(p, dir) {
-                    outer.push((&p.id, dir.clone()));
-                    names.extend(self.own_tasks(p, dir).into_iter().map(|t| t.name));
-                }
+            for p in self.plugins.iter().filter(|p| self.is_own_project(p, dir)) {
+                names.extend(self.own_tasks(p, dir).into_iter().map(|t| t.name));
             }
             let mut seen = std::collections::HashSet::new();
             names.retain(|n| seen.insert(n.clone()));
@@ -463,7 +548,9 @@ impl Workspace {
 
     /// The tasks of a plugin that run in a folder, and not in the whole project.
     fn own_tasks(&self, p: &Plugin, dir: &Path) -> Vec<TaskSpec> {
-        self.tasks_in(dir).into_iter().filter(|t| t.plugin == p.id && t.engine.is_none() && t.core.is_none()).collect()
+        // `./gradlew` is only where it lies.
+        let is_there = |t: &TaskSpec| t.command.first().is_none_or(|c| !c.starts_with("./") || dir.join(c).exists());
+        self.tasks_in(dir).into_iter().filter(|t| t.plugin == p.id && t.engine.is_none() && t.core.is_none() && is_there(t)).collect()
     }
 
     /// The folder of the Gradle or Maven build that is meant: the root, else the one around the asker, else the only one.
@@ -492,18 +579,30 @@ impl Workspace {
         }
     }
 
-    /// Where the asker is in a project of its own below the root, that one's task: `test` of the Go service in a
-    /// folder, though the root has none or is of another language.
+    /// Whether a folder has a project of this language that belongs to no other above it.
+    fn is_own_project(&self, p: &Plugin, dir: &Path) -> bool {
+        has_project(p, dir)
+            && dir.ancestors().skip(1).take_while(|d| d.starts_with(&self.root)).filter(|d| has_project(p, d)).all(|above| {
+                // A `docs/requirements.txt` below a `pyproject.toml` is none.
+                let alike = p.engines.iter().any(|e| e.roots.iter().any(|r| above.join(r).exists() && dir.join(r).exists()));
+                alike && !p.engines.iter().any(|e| e.is_whole(above))
+            })
+    }
+
+    /// Where the asker is in a project of its own below the root, that one's task: `test` of the Go module in a
+    /// folder, though the root is another module, or of another language.
     fn task_around(&self, name: &str, cwd: &Path) -> Option<TaskSpec> {
-        cwd.ancestors().take_while(|d| *d != self.root && d.starts_with(&self.root)).find_map(|dir| {
-            let p = self.plugins.iter().find(|p| has_project(p, dir))?;
-            // A module of a project in the root belongs to that.
-            if p.engines.iter().any(|e| self.has_project_of(&e.id)) {
-                return None;
+        let task = |dir: &Path, t: TaskSpec| TaskSpec { name: format!("{}:{name}", self.shown(dir)), dir: Some(dir.to_owned()), ..t };
+        for dir in cwd.ancestors().take_while(|d| *d != self.root && d.starts_with(&self.root)) {
+            let Some(p) = self.plugins.iter().find(|p| has_project(p, dir)) else { continue };
+            let is_own = self.is_own_project(p, dir);
+            // A package of a workspace has scripts of its own.
+            let found = self.own_tasks(p, dir).into_iter().find(|t| t.name == name && (is_own || t.scripts.is_some()));
+            if is_own || found.is_some() {
+                return found.map(|t| task(dir, t));
             }
-            let t = self.own_tasks(p, dir).into_iter().find(|t| t.name == name)?;
-            Some(TaskSpec { name: format!("{}:{name}", self.shown(dir)), dir: Some(dir.to_owned()), ..t })
-        })
+        }
+        None
     }
 
     /// Whether the root holds a project of an engine.
@@ -589,6 +688,10 @@ impl Workspace {
     pub fn locate_kind(&self, given: &str, cwd: &Path, fits: fn(u64) -> bool) -> Result<Place> {
         // Candidates carry their signature after two spaces; pasted back whole they still work.
         let given = given.split("  ").next().unwrap_or(given);
+        // `src/cart.py:total` is meant as `src/cart.py#total`.
+        let in_file = given.rsplit_once(':').filter(|(file, name)| !file.ends_with(':') && name.starts_with(|c: char| c.is_alphabetic() || c == '_') && self.resolve_path(file, cwd).is_ok_and(|p| p.is_file()));
+        let as_member = in_file.filter(|_| split_position(given).is_none()).map(|(file, name)| format!("{file}#{name}"));
+        let given = as_member.as_deref().unwrap_or(given);
         // `package.json:9:test:unit` has a name with a colon.
         let position = split_position(given).or_else(|| match split_range(given) {
             Some((file, line, Last::Text(name))) => Some((file, line, name)),
@@ -632,7 +735,10 @@ impl Workspace {
             1 => Ok(found.remove(0).place),
             n => {
                 let mut e = Error::new(Kind::Ambiguous, format!("`{given}` matches {n} symbols; use one of these"));
-                e.candidates = found.into_iter().map(|h| h.label).collect();
+                e.candidates = found.into_iter().take(CANDIDATES).map(|h| h.label).collect();
+                if n > CANDIDATES {
+                    e.candidates.push(format!("and {} more; name its type or file too, as above", n - CANDIDATES));
+                }
                 Err(e)
             }
         }
@@ -796,10 +902,7 @@ impl Workspace {
             let list = list.as_array_mut().map(std::mem::take).unwrap_or_default();
             found.extend(list.into_iter().filter(|x| containers_of(x).any(|c| q.matches(name_of(x), c))).map(|x| (s.clone(), x)));
         }
-        // `okio.Buffer` in full is not the end of `com.android.okhttp.okio.Buffer`.
-        if q.path.len() > 1 && found.iter().any(|(_, x)| is_called(x, &q.path)) {
-            found.retain(|(_, x)| is_called(x, &q.path));
-        }
+        prefer_full(&mut found, &q.path, Arc::ptr_eq);
         // A name such as `Builder` can be in every library, and placing them all takes long.
         let far = |x: &Value| x["location"]["range"].is_null();
         let mut names: Vec<String> = found.iter().filter(|(_, x)| far(x)).map(|(_, x)| full_path(name_of(x), container_of(x)).join(".")).collect();
@@ -1026,10 +1129,13 @@ impl Workspace {
             let tree = s.query("textDocument/documentSymbol", json!({"textDocument": {"uri": text::uri(path)}}))?;
             let mut all = Vec::new();
             collect(&tree, "", &mut all);
+            let mut at: HashMap<(u64, u64), Vec<&_>> = HashMap::new();
+            for m in &all {
+                at.entry((m.at["line"].as_u64().unwrap_or(0), m.at["character"].as_u64().unwrap_or(0))).or_default().push(m);
+            }
             for h in hits.iter_mut().filter(|h| h.place.path == *path) {
-                let found = all.iter().find(|m| {
-                    last_part(&m.name) == h.name && m.at["line"] == json!(h.place.line) && m.at["character"] == json!(h.place.character)
-                });
+                let here = at.get(&(h.place.line as u64, h.place.character as u64)).into_iter().flatten();
+                let found = here.copied().find(|m| last_part(&m.name) == h.name);
                 let Some(m) = found else { continue };
                 h.kind = m.kind;
                 // The parameters are in the name or in the detail, by engine.
@@ -1129,6 +1235,9 @@ fn bare(name: &str) -> &str {
     &name[..end]
 }
 
+/// How many of the symbols that share a name are listed when one of them has to be chosen.
+const CANDIDATES: usize = 50;
+
 /// Number of the LSP symbol kind.
 const CONSTRUCTOR: u64 = 9;
 
@@ -1171,6 +1280,17 @@ fn containers_of(symbol: &Value) -> impl Iterator<Item = &str> {
 
 fn is_called(symbol: &Value, path: &[String]) -> bool {
     containers_of(symbol).any(|c| full_path(name_of(symbol), c) == path)
+}
+
+/// Leaves the symbols that are called `path` in full, where there are any: `okio.Buffer` is not the end
+/// of `com.android.okhttp.okio.Buffer`. Only another language keeps such an end, since a `Cart.total` in
+/// TypeScript doesn't mean that the one of `shop.Cart` in Java isn't meant.
+fn prefer_full<S: Clone>(found: &mut Vec<(S, Value)>, path: &[String], same: impl Fn(&S, &S) -> bool) {
+    let full: Vec<S> = found.iter().filter(|(_, x)| is_called(x, path)).map(|(s, _)| s.clone()).collect();
+    if path.len() > 1 && !full.is_empty() {
+        let ends = |x: &Value| containers_of(x).any(|c| full_path(name_of(x), c).ends_with(path));
+        found.retain(|(s, x)| is_called(x, path) || (ends(x) && !full.iter().any(|f| same(f, s))));
+    }
 }
 
 /// The smallest symbol of a document symbol tree around a place.
@@ -1403,6 +1523,19 @@ fn split_types(s: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_name_wins_in_its_own_language() {
+        let left = |given: &str| {
+            let symbol = |s: &'static str, c: &str| (s, json!({"name": "total", "containerName": c}));
+            let mut found = vec![symbol("ts", "Cart"), symbol("java", "shop.Cart"), symbol("java", "old.shop.Cart")];
+            prefer_full(&mut found, &SymbolQuery::parse(given).unwrap().path, |a, b| a == b);
+            found.iter().map(|(_, x)| container_of(x).to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(left("Cart#total"), ["Cart", "shop.Cart", "old.shop.Cart"]);
+        assert_eq!(left("shop.Cart#total"), ["shop.Cart"]);
+        assert_eq!(left("old.shop.Cart#total"), ["old.shop.Cart"]);
+    }
 
     #[test]
     fn reexports_leave_modules_out() {

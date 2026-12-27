@@ -49,6 +49,8 @@ pub struct Client {
     name: String,
     load_timeout: Duration,
     started: Instant,
+    /// Requests that took too long, and since when they are given up.
+    late: Mutex<Vec<(i64, Instant)>>,
 }
 
 fn send(stdin: &Mutex<ChildStdin>, mut m: Value) -> std::io::Result<()> {
@@ -210,6 +212,7 @@ impl Client {
             name: spec.id.clone(),
             load_timeout: Duration::from_secs(spec.load_timeout),
             started: Instant::now(),
+            late: Default::default(),
         };
         let uri = crate::text::uri(root);
         let mut params = json!({
@@ -268,8 +271,9 @@ impl Client {
                 }
                 Err(e) => {
                     let m = e["message"].as_str().unwrap_or("no message");
-                    // The engine understood and refused, such as a rename to a taken name.
-                    let refused = matches!(e["code"].as_i64(), Some(-32602 | -32803));
+                    // The engine understood and refused, such as a rename to a taken name. Not all have a code for it.
+                    let renames = ["textDocument/rename", "textDocument/prepareRename", "workspace/willRenameFiles"].contains(&method);
+                    let refused = renames || matches!(e["code"].as_i64(), Some(-32602 | -32803));
                     return Err(if refused { Error::usage(m) } else { Error::internal(format!("{method}: {m}")) });
                 }
             }
@@ -298,13 +302,24 @@ impl Client {
             }
         };
         answer.map_err(|e| {
-            self.shared.pending.lock().unwrap().remove(&id);
             if e == RecvTimeoutError::Disconnected {
+                self.shared.pending.lock().unwrap().remove(&id);
                 return self.gone();
             }
+            // It stays pending, so that an engine that never comes back to it is noticed.
+            self.late.lock().unwrap().push((id, Instant::now()));
             let _ = self.notify("$/cancelRequest", json!({"id": id}));
             Error::internal(format!("engine `{}` did not answer {method} in {}s", self.name, limit.as_secs()))
         })
+    }
+
+    /// Whether the engine still works on something that nobody waits for, long after it was told to leave it.
+    pub fn stuck(&self) -> bool {
+        const GRACE: Duration = Duration::from_secs(60);
+        let pending = self.shared.pending.lock().unwrap();
+        let mut late = self.late.lock().unwrap();
+        late.retain(|(id, _)| pending.contains_key(id));
+        late.iter().any(|(_, since)| since.elapsed() > GRACE)
     }
 
     /// Lets the engine take in what it was told before. Answering a request it doesn't know is all it does then, and if

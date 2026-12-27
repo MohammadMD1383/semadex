@@ -1,6 +1,7 @@
 //! Refactorings that TypeScript does not have and IntelliJ does: a value becomes a parameter or a
 //! field, an object is taken apart where it is received, and a class gets an interface.
 
+use std::collections::HashSet;
 use super::extract::{Place, above, annotation, begins_line, import_edit, named, no_directive, places, replaceable, shorten, type_text, unique, value};
 use super::project::{call_of, is_fixed, is_neutral, name_at, function_of, own_parameters, place, several, usages};
 use super::scope::{self, Facts, Selection, visible};
@@ -373,6 +374,25 @@ fn destructured(f: &mut File, d: P<Node>, n: P<Node>) -> Option<Result<Vec<Edit>
     Some(take_apart(f, d, n, &uses, member))
 }
 
+/// Whether the file of a `require` loads the one that asks for it, by way of others too.
+fn loads_this(f: &File, module: P<Node>) -> bool {
+    let to = |s, m| f.program.get_resolved_module_from_module_specifier(s, m).map(|r| r.resolved_file_name.to_string());
+    let mut open: Vec<String> = to(f.file, module).into_iter().collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    while let Some(file) = open.pop() {
+        if file == f.file.file_name() {
+            return true;
+        }
+        if file.contains("/node_modules/") || !seen.insert(file.clone()) {
+            continue;
+        }
+        if let Some(s) = f.program.source_files().iter().find(|s| s.file_name() == file) {
+            open.extend(s.imports().iter().filter_map(|m| to(*s, *m)));
+        }
+    }
+    false
+}
+
 fn take_apart(f: &mut File, d: P<Node>, n: P<Node>, uses: &[P<Node>], member: impl Fn(P<Node>) -> Option<P<Node>>) -> Result<Vec<Edit>, Refusal> {
     if d.kind() == Kind::Parameter {
         let p = d.as_parameter_declaration();
@@ -385,6 +405,8 @@ fn take_apart(f: &mut File, d: P<Node>, n: P<Node>, uses: &[P<Node>], member: im
         is_fixed(f, d.parent().unwrap_or(d)).or_else(|r| if r.contains("overloads") { Err(r) } else { Ok(()) })?;
     } else if ast::get_combined_modifier_flags(d).intersects(ModifierFlags::Export) {
         return Err("it is exported".into());
+    } else if let Some(m) = d.initializer().filter(|i| ast::is_require_call(*i, true)).and_then(|c| c.arguments().first().copied()) && loads_this(f, m) {
+        return Err("that file also loads this one, and may not have given its names yet when this one asks for it".into());
     }
     let t = f.checker.get_type_at_location(n);
     if t.flags().intersects(TypeFlags::Union) {
@@ -403,6 +425,9 @@ fn take_apart(f: &mut File, d: P<Node>, n: P<Node>, uses: &[P<Node>], member: im
             return Err(format!("line {line} changes `{}`", f.slice(p)));
         }
         let symbol = f.checker.get_symbol_at_location_exported(name);
+        if super::order::gets(f, name) {
+            return Err(format!("`{}` runs code each time it is read", name.text()));
+        }
         let called = p.parent().is_some_and(|c| matches!(c.kind(), Kind::CallExpression | Kind::TaggedTemplateExpression) && (if c.kind() == Kind::CallExpression { c.expression() == Some(p) } else { c.as_tagged_template_expression().tag == p }));
         if called && !needs_no_object(d, symbol) {
             return Err(format!("`{}` on line {line} is called on it and may need its object", name.text()));
