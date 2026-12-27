@@ -462,6 +462,72 @@ pub fn edits(text: &str, places: &[usize], plan: &Plan, shown: impl Fn(usize) ->
     Ok(out)
 }
 
+/// Whether a function with `self` is called what stands there.
+pub fn is_method(text: &str, at: usize) -> bool {
+    struct Find(usize, bool);
+    impl<'a> Visit<'a> for Find {
+        fn visit_signature(&mut self, s: &'a syn::Signature) {
+            self.1 |= range(s.ident.span()).contains(&self.0) && s.receiver().is_some();
+        }
+    }
+    let line = &text[text[..at.min(text.len())].rfind('\n').map_or(0, |n| n + 1)..at.min(text.len())];
+    if !line.trim_end().ends_with("fn") {
+        return false;
+    }
+    let Ok(file) = syn::parse_file(text) else { return false };
+    let mut f = Find(at, false);
+    f.visit_file(&file);
+    f.1
+}
+
+/// Where the struct is named that has the field at a place of `S { field: value }`, also in a pattern.
+pub fn struct_with_field(text: &str, at: usize) -> Option<usize> {
+    struct Find(usize, Option<usize>);
+    impl Find {
+        fn look<'a>(&mut self, path: &syn::Path, mut fields: impl Iterator<Item = &'a syn::Member>) {
+            if fields.any(|m| matches!(m, syn::Member::Named(i) if range(i.span()).contains(&self.0))) {
+                self.1 = path.segments.last().map(|s| range(s.ident.span()).start);
+            }
+        }
+    }
+    impl<'a> Visit<'a> for Find {
+        fn visit_expr_struct(&mut self, s: &'a syn::ExprStruct) {
+            self.look(&s.path, s.fields.iter().map(|f| &f.member));
+            syn::visit::visit_expr_struct(self, s);
+        }
+        fn visit_pat_struct(&mut self, s: &'a syn::PatStruct) {
+            self.look(&s.path, s.fields.iter().map(|f| &f.member));
+            syn::visit::visit_pat_struct(self, s);
+        }
+    }
+    let mut f = Find(at, None);
+    f.visit_file(&syn::parse_file(text).ok()?);
+    f.1
+}
+
+/// Where a struct or variant, named at a place, declares a field.
+pub fn field_of(text: &str, at: usize, name: &str) -> Option<usize> {
+    struct Find<'n>(usize, &'n str, Option<usize>);
+    impl Find<'_> {
+        fn look(&mut self, of: &syn::Ident, fields: &syn::Fields) {
+            if range(of.span()).contains(&self.0) {
+                self.2 = fields.iter().filter_map(|f| f.ident.as_ref()).find(|i| *i == self.1).map(|i| range(i.span()).start);
+            }
+        }
+    }
+    impl<'a> Visit<'a> for Find<'_> {
+        fn visit_item_struct(&mut self, s: &'a syn::ItemStruct) {
+            self.look(&s.ident, &s.fields);
+        }
+        fn visit_variant(&mut self, v: &'a syn::Variant) {
+            self.look(&v.ident, &v.fields);
+        }
+    }
+    let mut f = Find(at, name, None);
+    f.visit_file(&syn::parse_file(text).ok()?);
+    f.2
+}
+
 #[derive(Debug)]
 enum Piece {
     Old(Range<usize>),
