@@ -9040,10 +9040,10 @@ index e1c5f55..bcf4ad3 100644
          decl_offset: usize,
 diff --git a/src/code_actions/remove_parameter/signature.rs b/src/code_actions/remove_parameter/signature.rs
 new file mode 100644
-index 0000000..5cfbda6
+index 0000000..4873cab
 --- /dev/null
 +++ b/src/code_actions/remove_parameter/signature.rs
-@@ -0,0 +1,421 @@
+@@ -0,0 +1,493 @@
 +//! Change signature: a new parameter list for a function or method, and every call to match.
 +//!
 +//! Uses the declarations and calls that removing a parameter finds. Unlike that, it changes all of
@@ -9291,16 +9291,25 @@ index 0000000..5cfbda6
 +    let mut by_name = false;
 +    // Where the arguments that stay were, in their new order.
 +    let mut order: Vec<usize> = Vec::new();
++    enum Emitted<'a> {
++        Old(&'a Arg),
++        New(String),
++    }
++    let mut emitted: Vec<Emitted<'_>> = Vec::new();
 +    for (n, w) in wanted.iter().enumerate() {
 +        let later = wanted[n + 1..].iter().any(|l| l.old.is_some_and(|i| given[i].iter().any(|a| a.name.is_none())));
 +        let own: Vec<(String, bool)> = match w.old {
 +            Some(i) => {
 +                order.extend(given[i].iter().map(|a| a.span.0));
++                emitted.extend(given[i].iter().map(|a| Emitted::Old(a)));
 +                given[i].iter().map(|a| (text(a), a.name.is_some())).collect()
 +            }
 +            None => match &w.value {
 +                // Its default does, unless something positional follows.
-+                Some(v) if later && !by_name || halves(&w.text).1.is_none() => vec![(v.clone(), false)],
++                Some(v) if later && !by_name || halves(&w.text).1.is_none() => {
++                    emitted.push(Emitted::New(v.clone()));
++                    vec![(v.clone(), false)]
++                }
 +                _ => Vec::new(),
 +            },
 +        };
@@ -9329,15 +9338,21 @@ index 0000000..5cfbda6
 +    let swapped = kept.iter().enumerate().any(|(n, a)| {
 +        kept[n + 1..].iter().any(|b| at(b) < at(a) && order_matters(a, b, &text(a), &text(b)))
 +    });
-+    if !swapped {
++    let new_before = emitted.iter().enumerate().any(|(n, item)| match item {
++        Emitted::New(v) if value_has_call(v) => emitted[n + 1..].iter().any(|later| match later {
++            Emitted::Old(b) => order_matters_raw(true, b.has_side_effects, v, &text(b)),
++            Emitted::New(_) => false,
++        }),
++        _ => false,
++    });
++    if !swapped && !new_before {
 +        return Ok(out);
 +    }
-+    let passes_new = wanted.iter().any(|w| w.old.is_none() && halves(&w.text).1.is_none());
-+    if !named || rest.is_some() || passes_new {
++    if !named || rest.is_some() {
 +        return Err("computes its arguments in an order that this would change; put one in a variable first".into());
 +    }
-+    // `go(b: x(), a: y())` keeps it.
-+    Ok(kept
++    // `go(a: x(), b: y())` (with any required new parameters after them) keeps the original order.
++    let mut named_out: Vec<String> = kept
 +        .iter()
 +        .map(|a| {
 +            let old = given.iter().position(|g| g.iter().any(|g| g.span == a.span));
@@ -9346,12 +9361,65 @@ index 0000000..5cfbda6
 +                _ => text(a),
 +            }
 +        })
-+        .collect())
++        .collect();
++    for w in wanted {
++        if w.old.is_none() && halves(&w.text).1.is_none()
++            && let Some(v) = &w.value
++        {
++            named_out.push(format!("{}: {v}", w.name));
++        }
++    }
++    Ok(named_out)
++}
++
++/// Whether a caller value expression for an added parameter contains a call outside strings/closures.
++fn value_has_call(expr: &str) -> bool {
++    let trimmed = expr.trim_start();
++    if matches!(trimmed.get(..2), Some("fn")) && trimmed.as_bytes().get(2).is_some_and(|b| !b.is_ascii_alphanumeric() && *b != b'_')
++        || trimmed.starts_with("function") && trimmed.as_bytes().get(8).is_some_and(|b| !b.is_ascii_alphanumeric() && *b != b'_')
++    {
++        return false;
++    }
++    let mut quote: Option<u8> = None;
++    let mut escaped = false;
++    let bytes = trimmed.as_bytes();
++    for (i, &b) in bytes.iter().enumerate() {
++        if let Some(q) = quote {
++            if escaped {
++                escaped = false;
++            } else if b == b'\\' {
++                escaped = true;
++            } else if b == q {
++                quote = None;
++            }
++            continue;
++        }
++        if b == b'\'' || b == b'"' {
++            quote = Some(b);
++            continue;
++        }
++        if b == b'(' {
++            // `(` after an identifier, `)`, or `]` is a call (not a grouping paren or cast).
++            let prev = bytes[..i].iter().rposition(|c| !c.is_ascii_whitespace()).map(|j| bytes[j]);
++            if let Some(p) = prev && (p.is_ascii_alphanumeric() || p == b'_' || p == b')' || p == b']') {
++                // `array(...)` is a literal, not a call.
++                let before = trimmed[..i].trim_end();
++                if !before.ends_with("array") || before.len() > 5 && before.as_bytes()[before.len() - 6].is_ascii_alphanumeric() {
++                    return true;
++                }
++            }
++        }
++    }
++    false
 +}
 +
 +/// Whether computing `a` and `b` the other way round may give something else.
 +fn order_matters(a: &Arg, b: &Arg, a_text: &str, b_text: &str) -> bool {
-+    let (does, read) = match (a.has_side_effects, b.has_side_effects) {
++    order_matters_raw(a.has_side_effects, b.has_side_effects, a_text, b_text)
++}
++
++fn order_matters_raw(a_effects: bool, b_effects: bool, a_text: &str, b_text: &str) -> bool {
++    let (does, read) = match (a_effects, b_effects) {
 +        (true, true) => return true,
 +        (true, false) => (a_text, b_text),
 +        (false, true) => (b_text, a_text),
@@ -9432,6 +9500,10 @@ index 0000000..5cfbda6
 +        assert_eq!(calls("go(x(), $y);", "$b = 2, $a = 1, $c"), "go($y, x());");
 +        assert_eq!(calls("go(x(), 5, y());", "$a, $c, $b"), "go(x(), y(), 5);");
 +        assert_eq!(calls("go(b: x(), a: y());", "$b = 2, $a = 1, $c"), "go(b: x(), a: y());");
++        assert_eq!(calls("go(x());", "int $n = make(), $a, $b, $c"), "go(a: x(), n: make());");
++        assert_eq!(calls("go($this->y);", "int $n = make(), $a, $b, $c"), "go(a: $this->y, n: make());");
++        assert_eq!(calls("go($y);", "int $n = make(), $a, $b, $c"), "go(make(), $y);");
++        assert_eq!(calls("go(x());", "int $n = 0, $a, $b, $c"), "go(0, x());");
 +    }
 +
 +    #[test]

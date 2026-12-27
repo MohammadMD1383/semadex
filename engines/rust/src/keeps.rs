@@ -301,6 +301,11 @@ fn runs(e: &syn::Expr) -> bool {
     v.runs
 }
 
+/// Whether evaluating `code` has side effects (e.g., calls a non-pure function).
+pub fn has_effects(code: &str) -> bool {
+    syn::parse_str::<syn::Expr>(code).map_or(true, |e| runs(&e))
+}
+
 /// Whether the program could do something else if two expressions changed places.
 pub fn order_matters(a: &str, b: &str) -> bool {
     let (Ok(a), Ok(b)) = (syn::parse_str::<syn::Expr>(a), syn::parse_str::<syn::Expr>(b)) else { return true };

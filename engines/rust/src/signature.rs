@@ -427,6 +427,20 @@ pub fn edits(text: &str, places: &[usize], plan: &Plan, shown: impl Fn(usize) ->
                         }
                     }
                 }
+                for (n, f) in plan.from.iter().enumerate() {
+                    let Err(w) = f else { continue };
+                    let Some(val) = w.value.as_deref().filter(|v| crate::keeps::has_effects(v)) else { continue };
+                    for later in plan.from[n + 1..].iter().filter_map(|f| f.as_ref().ok().copied()) {
+                        let existing = &text[args[later + first].clone()];
+                        if crate::keeps::order_matters(val, existing) {
+                            return Err(format!(
+                                "the new argument `{val}` would be computed before `{existing}` at {}, which can change what the \
+                                 program does; put `{existing}` into a variable before the call",
+                                shown(at)
+                            ));
+                        }
+                    }
+                }
                 let mut pieces: Vec<Piece> = args[..first].iter().cloned().map(Piece::Old).collect();
                 for f in &plan.from {
                     pieces.push(match f {
@@ -757,6 +771,16 @@ fn main() {
             let code = format!("fn run(a: u8, b: u8) {{}}\nfn f() {{ run({a}, {b}); }}");
             let new = apply(&code, &[3, 34], "b, a");
             assert_eq!(new.is_ok(), fine, "{a}, {b}: {new:?}");
+        }
+        for (added, existing, fine) in [
+            ("y()", "x()", false),
+            ("0", "x()", true),
+            ("y()", "n", true),
+            ("next(&mut n)", "n", false),
+        ] {
+            let code = format!("fn run(a: u8) {{}}\nfn f() {{ run({existing}); }}");
+            let new = apply(&code, &[3, 27], &format!("c: u8 = {added}, a"));
+            assert_eq!(new.is_ok(), fine, "{added}, {existing}: {new:?}");
         }
         let types = "fn run(a: u8) {}\ncheck!(run(_): Send);";
         assert_eq!(apply(types, &all(types), "a, b: u8 = 1").unwrap_err(), "a macro reads its arguments in its own way, at line 2");

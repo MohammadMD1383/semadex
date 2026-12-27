@@ -903,9 +903,15 @@ fn rewrite_call(s: &Source, c: &Call, plan: &Plan, edits: &mut Edits) -> Result<
     // Python works arguments out as they are written: `f(a(), b())` must not become `f(b(), a())`.
     let named: Vec<&Argument> = by_old.iter().filter(|(i, _)| plan.new.iter().any(|n| n.was == Some(**i))).map(|(_, a)| *a).chain(others.iter().copied()).filter(|a| !stood.iter().any(|(_, g)| g.is_some_and(|g| g.range == a.range))).collect();
     let is_in_order = |kept: usize| {
-        (0..kept).filter_map(|i| stood[i].1.map(|a| (i, a))).all(|(i, a)| {
-            let later = stood[i + 1..].iter().filter_map(|(_, g)| *g).chain(more.iter().copied()).chain(named.iter().copied());
-            later.filter(|b| b.range.start() < a.range.start()).all(|b| effect(&all[a.range]) + effect(&all[b.range]) < 3)
+        (0..kept).all(|i| {
+            let mut later = stood[i + 1..].iter().filter_map(|(_, g)| *g).chain(more.iter().copied()).chain(named.iter().copied());
+            match stood[i].1 {
+                Some(a) => later.filter(|b| b.range.start() < a.range.start()).all(|b| effect(&all[a.range]) + effect(&all[b.range]) < 3),
+                None => {
+                    let e = effect(&first[i]);
+                    e < 2 || later.all(|b| e + effect(&all[b.range]) < 3)
+                }
+            }
         })
     };
     let kept = (0..=stood.len()).rev().find(|k| is_in_order(*k)).unwrap_or(0);
@@ -913,10 +919,9 @@ fn rewrite_call(s: &Source, c: &Call, plan: &Plan, edits: &mut Edits) -> Result<
         if !more.is_empty() || starred.is_some() || stood[kept..].iter().any(|(n, _)| n.now.kind == Kind::PositionOnly) {
             return Err(format!("{}: the arguments would be worked out in another order, and what they call may matter", place()));
         }
-        let mut last = 0;
-        for ((n, given), value) in stood.drain(kept..).zip(first.drain(kept..)) {
-            last = given.map_or(last, |a| a.range.start().to_usize());
-            second.push((last, format!("{}={value}", n.now.name)));
+        for (idx, ((n, given), value)) in stood.drain(kept..).zip(first.drain(kept..)).enumerate() {
+            let order = given.map_or(usize::MAX / 2 + idx, |a| a.range.start().to_usize());
+            second.push((order, format!("{}={value}", n.now.name)));
         }
     }
     first.extend(more.iter().map(|a| of(a, edits)));

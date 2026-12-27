@@ -1069,6 +1069,11 @@ fn a_signature_changes_with_its_calls() {
     // Python works arguments out from left to right.
     let now = signed("s8", "def |f(a, b, c=0): return a\n\ndef x(): return 1\n\nf(x(), x())\nf(x(), 2)\nf(x, x())\nf(x.a, x(), 3)\nf(1, x(), x())\n", "b, a, c=0");
     assert!(now.unwrap().ends_with("\n\nf(a=x(), b=x())\nf(2, x())\nf(x(), x)\nf(a=x.a, b=x(), c=3)\nf(x(), 1, x())\n"));
+    // Added parameter with a call value before existing arguments preserves evaluation order too.
+    let now = signed("s10", "def |f(a): return a\n\ndef x(): return 1\ndef y(): return 2\n\nf(x())\nf(x.a)\nf(1)\n", "n=y(), a");
+    assert!(now.unwrap().ends_with("\n\nf(a=x(), n=y())\nf(a=x.a, n=y())\nf(y(), 1)\n"));
+    let now = signed("s11", "def |f(a, /): return a\n\ndef x(): return 1\ndef y(): return 2\n\nf(x())\n", "n=y(), a, /");
+    assert!(now.unwrap_err().contains("another order"));
     let now = signed("s9", "def |f(a, b, *c): return a\n\ndef x(): return 1\n\nf(x(), x(), 1)\n", "b, a, *c");
     assert!(now.unwrap_err().contains("another order"));
     let now = signed("s2", "def |f(a, b): return b\n\nf(1, 2)\nf(*[1], b=2)\n", "n=0, b");

@@ -2038,6 +2038,36 @@ fn refactorings_change_every_usage_or_none() {
     assert!(over[0].contains("public function spare(): void") && over[0].contains("parent::spare();"), "{over:?}");
 }
 
+#[test]
+fn change_signature_preserves_argument_order() {
+    let code = r#"<?php
+namespace App;
+class Runner {
+    public int $v = 1;
+    public function f(int $a, int $b): int { return $a + $b; }
+    public function g(int $a): int { return $a; }
+    public function run(int $y): void {
+        $this->f($this->x(), $this->y());
+        $this->g($this->x());
+        $this->g($this->v);
+        $this->g($y);
+    }
+    private function x(): int { return 1; }
+    private function y(): int { return 2; }
+    private function make(): int { return 3; }
+}
+"#;
+    let mut e = Engine::new("sig-order", &[COMPOSER, ("src/Runner.php", code)]);
+    e.open("src/Runner.php");
+    e.check_all();
+    let swapped = refactor(&mut e, "src/Runner.php", (4, 20), "Change signature", Some("$b, $a")).unwrap();
+    assert!(swapped.iter().any(|l| l.contains("a: $this->x(), b: $this->y()")), "{swapped:?}");
+    let added = refactor(&mut e, "src/Runner.php", (5, 20), "Change signature", Some("int $n = $this->make(), $a")).unwrap();
+    assert!(added.iter().any(|l| l.contains("a: $this->x(), n: $this->make()")), "{added:?}");
+    assert!(added.iter().any(|l| l.contains("a: $this->v, n: $this->make()")), "{added:?}");
+    assert!(added.iter().any(|l| l.contains("$this->make(), $y")), "{added:?}");
+}
+
 const PARTS: &str = r#"<?php
 namespace App;
 use App\Other\Item as Thing;
