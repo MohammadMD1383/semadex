@@ -1,3 +1,24 @@
+diff --git a/crates/ruff_db/src/files.rs b/crates/ruff_db/src/files.rs
+index 80726be..68f3eb1 100644
+--- a/crates/ruff_db/src/files.rs
++++ b/crates/ruff_db/src/files.rs
+@@ -563,10 +563,14 @@ impl File {
+         path: &SystemPath,
+         result: SyncPathResult,
+     ) {
+-        if result.status_changed
++        // Whoever tells of a new file may not tell that its directory is new as well.
++        let mut result = result;
++        let mut path = path;
++        while result.status_changed
+             && let Some(parent) = path.parent()
+         {
+-            Self::sync_system_path(db, parent, None);
++            result = Self::sync_system_path(db, parent, None);
++            path = parent;
+         }
+     }
+ 
 diff --git a/crates/ruff_db/src/lib.rs b/crates/ruff_db/src/lib.rs
 index ca0dd41..f4a8398 100644
 --- a/crates/ruff_db/src/lib.rs

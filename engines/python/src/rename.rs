@@ -542,12 +542,8 @@ impl Rename<'_> {
             let s = Source::new(self.db, *f);
             matches!(kind_at(&s, *r), Kind::Name | Kind::Parameter(_)) && scopes_around(&s, *r).iter().find(|a| a.names.iter().any(|(n, _)| *n == self.old)).is_some_and(|a| !a.is_class && !matches!(a.node, AnyNodeRef::ModModule(_)))
         });
-        let quoted;
-        if !is_local && !self.places().iter().any(|(f, r)| matches!(kind_at(&Source::new(self.db, *f), *r), Kind::Parameter(_))) {
-            quoted = self.mentions();
-        } else {
-            quoted = self.unpacked();
-        }
+        let is_parameter = self.places().iter().any(|(f, r)| matches!(kind_at(&Source::new(self.db, *f), *r), Kind::Parameter(_)));
+        let quoted = if !is_local && !is_parameter { self.mentions() } else { self.unpacked() };
         let mut change = Change::default();
         let mut told = Vec::new();
         if !is_local && !is_private(&self.old) {
