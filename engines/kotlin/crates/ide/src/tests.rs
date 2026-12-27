@@ -4495,6 +4495,133 @@ fn uses_by_a_sign_are_references_and_keep_the_name() {
 }
 
 #[test]
+fn companion_and_object_invoke_calls_through_type_names_are_references() {
+    let fixture = Fixture::with_mini_stdlib(
+        r#"
+//- /app/a/Types.kt
+package a
+
+class PrivateCtor private constructor(val n: Int) {
+    companion object {
+        operator fun invoke(s: String): PrivateCtor = PrivateCtor(s.length)
+    }
+}
+
+class PublicCtor(val n: Int) {
+    companion object {
+        operator fun invoke(s: String): PublicCtor = PublicCtor(s.length)
+    }
+}
+
+object Direct {
+    operator fun invoke(s: String): Int = s.length
+    operator fun invoke(block: () -> Int): Int = block()
+}
+
+class Outer {
+    class Nested private constructor(val n: Int) {
+        companion object {
+            operator fun invoke(s: String): Nested = Nested(s.length)
+        }
+    }
+}
+
+class Holder {
+    val runner: Direct = Direct
+}
+
+//- /app/b/Use.kt
+package b
+
+import a.Direct
+import a.Holder
+import a.Outer
+import a.PrivateCtor
+import a.PublicCtor
+
+fun use(holder: Holder) {
+    PrivateCtor("abc")
+    a.PrivateCtor("def")
+    PrivateCtor.Companion("ghi")
+    PrivateCtor.invoke("jkl")
+    PublicCtor(1)
+    PublicCtor("abc")
+    Direct("abc")
+    Direct { 1 }
+    Outer.Nested("abc")
+    holder.runner("abc")
+}
+"#,
+    );
+    let analysis = analysis(&fixture);
+    let types = fixture.file("/app/a/Types.kt");
+    let use_file = fixture.file("/app/b/Use.kt");
+    let types_text = fixture.vfs.contents(types).unwrap().to_owned();
+    let use_text = fixture.vfs.contents(use_file).unwrap().to_owned();
+
+    let uses_of = |snippet: &str| {
+        let start = types_text.find(snippet).unwrap() + "operator fun ".len();
+        let refs = analysis.references(types, start, false).unwrap();
+        let mut out: Vec<String> = refs
+            .iter()
+            .map(|used| {
+                let text = if used.file == use_file {
+                    &use_text
+                } else {
+                    &types_text
+                };
+                let start = used.range.start as usize;
+                let line = text[..start].matches('\n').count() + 1;
+                let line_text = text.lines().nth(line - 1).unwrap().trim();
+                format!(
+                    "{line} `{}` ({line_text})",
+                    &text[start..used.range.end as usize]
+                )
+            })
+            .collect();
+        out.sort();
+        (start, out)
+    };
+
+    let (private_invoke, refs) = uses_of("operator fun invoke(s: String): PrivateCtor");
+    assert_eq!(
+        refs,
+        vec![
+            r#"10 `(` (PrivateCtor("abc"))"#,
+            r#"11 `(` (a.PrivateCtor("def"))"#,
+            r#"12 `(` (PrivateCtor.Companion("ghi"))"#,
+            r#"13 `invoke` (PrivateCtor.invoke("jkl"))"#,
+        ]
+    );
+    assert!(matches!(
+        analysis.rename(types, private_invoke, "make").unwrap(),
+        Err(crate::RenameError::CalledBySign { .. })
+    ));
+    let call_paren = use_text.find(r#"PrivateCtor("abc")"#).unwrap() + "PrivateCtor".len();
+    let def = analysis.goto_definition(use_file, call_paren).unwrap();
+    assert_eq!(def.len(), 1);
+    assert_eq!(def[0].name, "invoke");
+
+    let (_, refs) = uses_of("operator fun invoke(s: String): PublicCtor");
+    assert_eq!(refs, vec![r#"15 `(` (PublicCtor("abc"))"#]);
+
+    let (_, refs) = uses_of("operator fun invoke(s: String): Int");
+    assert_eq!(
+        refs,
+        vec![
+            r#"16 `(` (Direct("abc"))"#,
+            r#"19 `(` (holder.runner("abc"))"#,
+        ]
+    );
+
+    let (_, refs) = uses_of("operator fun invoke(block: () -> Int): Int");
+    assert_eq!(refs, vec![r#"17 `{` (Direct { 1 })"#]);
+
+    let (_, refs) = uses_of("operator fun invoke(s: String): Nested");
+    assert_eq!(refs, vec![r#"18 `(` (Outer.Nested("abc"))"#]);
+}
+
+#[test]
 fn callers_go_through_bases_and_constructors() {
     let fixture = Fixture::with_mini_stdlib(
         r#"

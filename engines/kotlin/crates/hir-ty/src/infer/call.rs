@@ -188,6 +188,35 @@ fn members_down_to(levels: &[Level], depth: usize) -> &[Level] {
     &levels[..last]
 }
 
+/// semadex: the `(` or `{` of the call whose callee (or last callee name) is `callee`.
+fn call_sign(callee: SyntaxNode<'_>) -> Option<syntax::TextRange> {
+    let mut target = match callee.parent() {
+        Some(parent) if parent.kind() == "navigation_suffix" => parent
+            .parent()
+            .filter(|node| node.kind() == "navigation_expression")?,
+        _ => callee,
+    };
+    while let Some(parent) = target
+        .parent()
+        .filter(|parent| parent.kind() == "postfix_expression")
+    {
+        target = parent;
+    }
+    let suffix =
+        syntax::next_named_sibling(target).filter(|sibling| sibling.kind() == "call_suffix")?;
+    let sign = named_children(suffix)
+        .find_map(|part| match part.kind() {
+            "value_arguments" => Some(part),
+            "annotated_lambda" => named_children(part)
+                .find(|child| child.kind() == "lambda_literal")
+                .or(Some(part)),
+            _ => None,
+        })
+        .unwrap_or(suffix);
+    let start = sign.start_byte();
+    Some(syntax::TextRange::new(start, start + 1))
+}
+
 /// The number of top-level levels `top_level_levels` gives.
 const TOP_LEVEL_LEVELS: usize = 5;
 
@@ -254,9 +283,7 @@ impl<'db> Inferrer<'db> {
         self.called.clear();
         let result = self.resolve(None, name, site, levels, arguments, &[], None);
         // `(` or the lambda after the value.
-        if let Some(given) = callee.and_then(syntax::next_named_sibling) {
-            let start = given.start_byte();
-            let at = syntax::TextRange::new(start, start + 1);
+        if let Some(at) = callee.and_then(call_sign) {
             self.record_implicit_call(at, name, result.is_some());
         }
         if result.is_none() {
@@ -2356,6 +2383,23 @@ impl<'db> Inferrer<'db> {
             _ => Vec::new(),
         };
         if let Some(name_node) = name_node {
+            // semadex: `V("abc")` or `O("abc")` calls a companion's or object's
+            // `operator fun invoke` without spelling `invoke`.
+            if self.text(name_node) != "invoke"
+                && let Some(at) = call_sign(name_node)
+            {
+                let invokes: Vec<ItemLocation> = self
+                    .called
+                    .iter()
+                    .copied()
+                    .filter(|location| {
+                        let tree = hir_def::item_tree(self.db, location.container);
+                        let item = tree.item(location.item);
+                        item.kind == ItemKind::Function && item.name.as_str() == "invoke"
+                    })
+                    .collect();
+                self.set_implicit_call(at, Name::new("invoke"), invokes);
+            }
             self.record(name_node, reference, result.clone());
         }
     }
