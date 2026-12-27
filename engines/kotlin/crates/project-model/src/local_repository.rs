@@ -14,26 +14,46 @@ use crate::maven::{MOST_PROPERTY_ROUNDS, child, children, text, text_of};
 const MOST_LEVELS: usize = 20;
 
 /// Where downloads are kept.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct LocalRepository {
     /// `~/.m2/repository`.
     pub(crate) maven: Option<PathBuf>,
     /// `~/.gradle`.
     pub(crate) gradle_home: Option<PathBuf>,
+    /// Extra Maven-layout caches (Amper `.m2.cache`, Coursier).
+    pub(crate) extra_maven: Vec<PathBuf>,
+    /// `~/.ivy2/cache`.
+    pub(crate) ivy_cache: Option<PathBuf>,
+    /// Extra directories (e.g. Bazel `external/` or Ant `lib/`) containing jars.
+    pub(crate) extra_jar_dirs: Vec<PathBuf>,
 }
 
 /// `group:artifact:version`, with `:extension` and `:classifier` before the
 /// version if given.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct Coordinates {
-    group: String,
-    artifact: String,
-    version: String,
+    pub(crate) group: String,
+    pub(crate) artifact: String,
+    pub(crate) version: String,
     extension: String,
     classifier: String,
 }
 
 impl Coordinates {
+    pub(crate) fn new(
+        group: impl Into<String>,
+        artifact: impl Into<String>,
+        version: impl Into<String>,
+    ) -> Coordinates {
+        Coordinates {
+            group: group.into(),
+            artifact: artifact.into(),
+            version: version.into(),
+            extension: "jar".to_owned(),
+            classifier: String::new(),
+        }
+    }
+
     pub(crate) fn parse(text: &str) -> Option<Coordinates> {
         let parts: Vec<&str> = text.split(':').map(str::trim).collect();
         let (extension, classifier, version) = match parts[..] {
@@ -52,7 +72,7 @@ impl Coordinates {
         })
     }
 
-    fn shown(&self) -> String {
+    pub(crate) fn shown(&self) -> String {
         format!("{}:{}:{}", self.group, self.artifact, self.version)
     }
 
@@ -111,9 +131,83 @@ struct Effective {
 }
 
 impl LocalRepository {
+    /// Local caches present on this machine (Maven, Gradle, Amper, Ivy, Coursier).
+    pub(crate) fn of_user() -> LocalRepository {
+        let places = crate::standard_library::Places::of_user();
+        let mut extra_maven = Vec::new();
+        if let Some(amper) = std::env::var_os("AMPER_CACHE_ROOT").filter(|v| !v.is_empty()) {
+            let root = PathBuf::from(amper);
+            for sub in [".m2.cache", "m2", ""] {
+                let cand = if sub.is_empty() {
+                    root.clone()
+                } else {
+                    root.join(sub)
+                };
+                if cand.is_dir() && !extra_maven.contains(&cand) {
+                    extra_maven.push(cand);
+                }
+            }
+        }
+        if let Some(cache) = crate::user_directories::cache() {
+            for cand in [
+                cache.join("JetBrains/Amper/.m2.cache"),
+                cache.join("JetBrains/Amper/m2"),
+                cache.join("coursier/v1/https/repo1.maven.org/maven2"),
+            ] {
+                if cand.is_dir() && !extra_maven.contains(&cand) {
+                    extra_maven.push(cand);
+                }
+            }
+        }
+        let home = crate::user_directories::home();
+        if let Some(ref home) = home {
+            for cand in [
+                home.join("Library/Caches/JetBrains/Amper/.m2.cache"),
+                home.join("Library/Caches/JetBrains/Amper/m2"),
+                home.join("Library/Caches/Coursier/v1/https/repo1.maven.org/maven2"),
+            ] {
+                if cand.is_dir() && !extra_maven.contains(&cand) {
+                    extra_maven.push(cand);
+                }
+            }
+        }
+        LocalRepository {
+            maven: places.maven_repository,
+            gradle_home: places.gradle_home,
+            extra_maven,
+            ivy_cache: home.map(|h| h.join(".ivy2/cache")),
+            extra_jar_dirs: Vec::new(),
+        }
+    }
+
+    /// Reads managed versions from a list of BOM coordinates.
+    pub(crate) fn bom_versions(&self, boms: &[Coordinates]) -> FxHashMap<(String, String), String> {
+        let mut versions = FxHashMap::default();
+        for bom in boms {
+            if let Some(eff) = self.effective(&bom.group, &bom.artifact, &bom.version, 0) {
+                for dep in eff.managed {
+                    if let Some(ver) = dep.version.filter(|v| !v.is_empty() && !v.contains("${")) {
+                        versions.entry((dep.group, dep.artifact)).or_insert(ver);
+                    }
+                }
+            }
+        }
+        versions
+    }
+
     /// `wanted` and all it needs to run, the nearest version of each: as
     /// Maven chooses, which the script runner asks.
     pub(crate) fn resolve(&self, wanted: Vec<Coordinates>) -> Resolved {
+        self.resolve_inner(wanted, true)
+    }
+
+    /// Like [`resolve`], but treats a jar found without an accompanying `.pom`
+    /// (e.g. Ivy cache or Bazel external jar) as resolved rather than missing.
+    pub(crate) fn resolve_artifacts(&self, wanted: Vec<Coordinates>) -> Resolved {
+        self.resolve_inner(wanted, false)
+    }
+
+    fn resolve_inner(&self, wanted: Vec<Coordinates>, require_pom: bool) -> Resolved {
         let mut resolved = Resolved::default();
         let mut seen = FxHashSet::default();
         let none: Exclusions = Rc::default();
@@ -131,7 +225,7 @@ impl LocalRepository {
                 let packaging = pom.as_ref().map_or("", |pom| pom.packaging.as_str());
                 let jar = self.file(&at, &at.classifier, &at.extension);
                 let needs_jar = packaging != "pom" && at.extension != "pom";
-                if pom.is_none() || jar.is_none() && needs_jar {
+                if (require_pom && pom.is_none()) || (jar.is_none() && needs_jar) {
                     resolved.missing.push(at.shown());
                 }
                 if let Some(jar) = jar.filter(|_| at.extension == "jar") {
@@ -159,6 +253,9 @@ impl LocalRepository {
                         false => Rc::new([&exclusions[..], &dependency.exclusions[..]].concat()),
                     };
                     let version = dependency.version.clone().unwrap_or_default();
+                    if version.is_empty() || version.contains("${") {
+                        continue;
+                    }
                     next.push((
                         Coordinates {
                             group: dependency.group.clone(),
@@ -190,24 +287,66 @@ impl LocalRepository {
             ..
         } = of;
         let name = format!("{artifact}-{version}{suffix}.{extension}");
-        let in_maven = self.maven.as_ref().map(|maven| {
-            let folder = maven.join(group.replace('.', "/"));
-            folder.join(artifact).join(version).join(&name)
-        });
-        if let Some(file) = in_maven.filter(|file| file.is_file()) {
-            return Some(file);
+        let group_rel = group.replace('.', "/");
+        for maven in self.maven.iter().chain(&self.extra_maven) {
+            let candidate = maven
+                .join(&group_rel)
+                .join(artifact)
+                .join(version)
+                .join(&name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
         // Each file is in a directory named by its hash.
-        let cache = self
-            .gradle_home
-            .as_ref()?
-            .join("caches/modules-2/files-2.1");
-        let version = cache.join(group).join(artifact).join(version);
-        std::fs::read_dir(version)
-            .ok()?
-            .filter_map(Result::ok)
-            .map(|hash| hash.path().join(&name))
-            .find(|file| file.is_file())
+        if let Some(gradle_home) = &self.gradle_home {
+            let cache = gradle_home.join("caches/modules-2/files-2.1");
+            let version_dir = cache.join(group).join(artifact).join(version);
+            if let Ok(entries) = std::fs::read_dir(version_dir) {
+                for entry in entries.filter_map(Result::ok) {
+                    let candidate = entry.path().join(&name);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        if let Some(ivy) = &self.ivy_cache {
+            let base = ivy.join(group).join(artifact);
+            let subdirs: &[&str] = if classifier == "sources" {
+                &["sources", "jars"]
+            } else if extension == "pom" {
+                &["", "poms"]
+            } else {
+                &["jars", "bundles", "orbits", ""]
+            };
+            for sub in subdirs {
+                let dir = if sub.is_empty() {
+                    base.clone()
+                } else {
+                    base.join(sub)
+                };
+                let candidate = dir.join(&name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        for dir in &self.extra_jar_dirs {
+            let candidate = dir.join(&name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            let nested = dir
+                .join(&group_rel)
+                .join(artifact)
+                .join(version)
+                .join(&name);
+            if nested.is_file() {
+                return Some(nested);
+            }
+        }
+        None
     }
 
     fn pom(&self, group: &str, artifact: &str, version: &str) -> Option<Pom> {
@@ -384,6 +523,184 @@ fn interpolate(text: &str, values: &FxHashMap<String, String>) -> String {
     text
 }
 
+pub(crate) fn expand_props(text: &str, props: &FxHashMap<String, String>) -> String {
+    let mut current = text.to_owned();
+    for _ in 0..MOST_PROPERTY_ROUNDS {
+        let mut out = String::with_capacity(current.len());
+        let mut rest = current.as_str();
+        let mut changed = false;
+        while let Some(idx) = rest.find("${") {
+            out.push_str(&rest[..idx]);
+            let after = &rest[idx + 2..];
+            let Some(end) = after.find('}') else {
+                out.push_str(&rest[idx..]);
+                rest = "";
+                break;
+            };
+            let key = &after[..end];
+            if let Some(val) = props.get(key) {
+                out.push_str(val);
+                changed = true;
+            } else {
+                out.push_str("${");
+                out.push_str(key);
+                out.push('}');
+            }
+            rest = &after[end + 1..];
+        }
+        out.push_str(rest);
+        current = out;
+        if !changed {
+            break;
+        }
+    }
+    current
+}
+
+pub(crate) fn parse_java_release(s: &str) -> Option<u32> {
+    let s = s.trim().trim_matches(['"', '\'']);
+    let s = s.strip_prefix("1.").unwrap_or(s);
+    let digits = s.split(|c: char| !c.is_ascii_digit()).next()?;
+    let n: u32 = digits.parse().ok()?;
+    (5..=99).contains(&n).then_some(n)
+}
+
+pub(crate) fn local_sources_jar(jar: &std::path::Path) -> Option<PathBuf> {
+    let stem = jar.file_stem()?.to_string_lossy();
+    let sibling = jar.with_file_name(format!("{stem}-sources.jar"));
+    sibling.is_file().then_some(sibling)
+}
+
+pub(crate) fn source_root_for_file(file: &std::path::Path, fallback_root: &std::path::Path) -> PathBuf {
+    let Some(parent) = file.parent() else {
+        return fallback_root.to_path_buf();
+    };
+    if let Ok(content) = std::fs::read_to_string(file)
+        && let Some(pkg) = parse_package_decl(&content)
+    {
+        let segments: Vec<&str> = pkg.split('.').filter(|s| !s.is_empty()).collect();
+        let mut dir = parent;
+        let mut matched = true;
+        for seg in segments.iter().rev() {
+            if dir.file_name().and_then(|n| n.to_str()) == Some(*seg) {
+                match dir.parent() {
+                    Some(p) => dir = p,
+                    None => {
+                        matched = false;
+                        break;
+                    }
+                }
+            } else {
+                matched = false;
+                break;
+            }
+        }
+        if matched && dir.starts_with(fallback_root) {
+            return dir.to_path_buf();
+        }
+    }
+    fallback_root.to_path_buf()
+}
+
+fn parse_package_decl(content: &str) -> Option<String> {
+    let mut in_block_comment = false;
+    for line in content.lines().take(60) {
+        let mut s = line.trim();
+        loop {
+            if in_block_comment {
+                if let Some(idx) = s.find("*/") {
+                    s = s[idx + 2..].trim_start();
+                    in_block_comment = false;
+                } else {
+                    s = "";
+                    break;
+                }
+            } else if let Some(rest) = s.strip_prefix("/*") {
+                if let Some(idx) = rest.find("*/") {
+                    s = rest[idx + 2..].trim_start();
+                } else {
+                    in_block_comment = true;
+                    s = "";
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if s.is_empty() || s.starts_with("//") {
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("package")
+            && rest.starts_with(char::is_whitespace)
+        {
+            let rest = rest.trim_start();
+            let end = rest
+                .find(|c: char| !(c.is_alphanumeric() || c == '.' || c == '_' || c == '$'))
+                .unwrap_or(rest.len());
+            let pkg = &rest[..end];
+            if !pkg.is_empty() {
+                return Some(pkg.to_owned());
+            }
+        }
+        if s.starts_with("import ")
+            || s.starts_with("public ")
+            || s.starts_with("class ")
+            || s.starts_with("interface ")
+            || s.starts_with("enum ")
+            || s.starts_with("fun ")
+            || s.starts_with("object ")
+            || s.starts_with("sealed ")
+            || s.starts_with("data ")
+        {
+            return None;
+        }
+    }
+    None
+}
+
+pub(crate) fn glob_matches(pattern: &str, path: &str) -> bool {
+    let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    glob_segs(&pat_segs, &path_segs)
+}
+
+fn glob_segs(pat: &[&str], path: &[&str]) -> bool {
+    match (pat.first(), path.first()) {
+        (None, None) => true,
+        (Some(&"**"), _) => {
+            glob_segs(&pat[1..], path) || (!path.is_empty() && glob_segs(pat, &path[1..]))
+        }
+        (Some(p), Some(s)) => seg_matches(p, s) && glob_segs(&pat[1..], &path[1..]),
+        _ => false,
+    }
+}
+
+fn seg_matches(pat: &str, text: &str) -> bool {
+    let (p, t) = (pat.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star, mut match_ti) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            pi += 1;
+            match_ti = ti;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,6 +727,7 @@ mod tests {
         let repository = LocalRepository {
             maven: Some(root.clone()),
             gradle_home: None,
+            ..LocalRepository::default()
         };
         (root, repository)
     }

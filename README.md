@@ -252,6 +252,10 @@ What nothing uses is a hint (`check --severity hint`). `@Suppress` and `@Suppres
 
 ## Known gaps in Java and Kotlin
 
+- Projects are read from Maven, Gradle, Bazel (`MODULE.bazel`, `WORKSPACE`, `BUILD(.bazel)`, `maven_install.json`),
+  Ant (`build.xml`, `ivy.xml`, `build.properties`), and Amper (`project.yaml`, `module.yaml`, `gradle/libs.versions.toml`).
+  Dependencies for Bazel, Ant and Amper are resolved from local caches (Maven, Gradle, Ivy, Amper, Coursier, `bazel-bin`,
+  local jars); any artifact not cached locally is noted and left out of unresolved-symbol errors.
 - Code that a build step writes (KSP, annotation processors, protobuf, OpenAPI) is unknown until that ran. Names that may come from
   it are no errors until then, and `check` names the modules. `run generate` runs only those steps of the Gradle or Maven build,
   and what they or any later build write is known at once.

@@ -1,8 +1,12 @@
 //! 工程模型的导入：把 Maven / Gradle / 手动配置统一成 `base_db::ProjectGraph`。
 
+mod amper;
+mod ant;
+mod bazel;
 mod eclipse;
 mod gradle;
 mod jdk;
+mod local_repo;
 mod maven;
 mod maven_settings;
 mod runtime;
@@ -121,6 +125,9 @@ pub enum ProjectKind {
     Manual,
     Maven,
     Gradle,
+    Bazel,
+    Ant,
+    Amper,
     /// 没有识别出构建系统，按目录约定猜的源码根
     Plain,
 }
@@ -790,11 +797,46 @@ fn load_root(
                 (ProjectKind::Plain, plain_graph(root))
             }
         }
+    } else if bazel::is_bazel_root(root) {
+        let import = bazel::import(root);
+        build_files.extend(import.build_files);
+        messages.extend(import.messages);
+        unresolved = import.unresolved;
+        if !import.graph.modules.is_empty() {
+            (ProjectKind::Bazel, import.graph)
+        } else {
+            (ProjectKind::Plain, plain_graph(root))
+        }
+    } else if amper::is_amper_root(root) {
+        let import = amper::import(root);
+        build_files.extend(import.build_files);
+        messages.extend(import.messages);
+        unresolved = import.unresolved;
+        if !import.graph.modules.is_empty() {
+            (ProjectKind::Amper, import.graph)
+        } else {
+            (ProjectKind::Plain, plain_graph(root))
+        }
+    } else if ant::is_ant_root(root) {
+        let import = ant::import(root);
+        build_files.extend(import.build_files);
+        messages.extend(import.messages);
+        unresolved = import.unresolved;
+        if !import.graph.modules.is_empty() {
+            (ProjectKind::Ant, import.graph)
+        } else {
+            (ProjectKind::Plain, plain_graph(root))
+        }
     } else {
         (ProjectKind::Plain, plain_graph(root))
     };
 
-    let guessed = kind == ProjectKind::Plain && (pom.is_file() || gradle::is_gradle_root(root));
+    let guessed = kind == ProjectKind::Plain
+        && (pom.is_file()
+            || gradle::is_gradle_root(root)
+            || bazel::is_bazel_root(root)
+            || amper::is_amper_root(root)
+            || ant::is_ant_root(root));
 
     // 没有显式配置时按工程要求的版本重新挑
     let requested_jdk = if configured {
@@ -851,11 +893,14 @@ fn discover_build_roots(root: &Path, depth: usize, roots: &mut Vec<PathBuf>) {
     discover_nested_roots(root, depth, roots);
 }
 
-/// 没有构建文件的目录里，四层以内找到的每个工程根（手动配置、Gradle、Maven）。
+/// 没有构建文件的目录里，四层以内找到的每个工程根（手动配置、Gradle、Maven、Bazel、Amper、Ant）。
 fn discover_nested_roots(dir: &Path, depth: usize, roots: &mut Vec<PathBuf>) {
     if dir.join(CONFIG_FILE_NAME).is_file()
         || dir.join("pom.xml").is_file()
         || gradle::is_gradle_root(dir)
+        || bazel::is_bazel_root(dir)
+        || amper::is_amper_root(dir)
+        || ant::is_ant_root(dir)
     {
         roots.push(dir.to_path_buf());
         return;
@@ -898,7 +943,7 @@ fn discover_beside_reactor(
     }
 }
 
-/// 查找工程时要看的子目录：跳过隐藏目录、`target`、`build`、`node_modules` 和符号链接
+/// 查找工程时要看的子目录：跳过隐藏目录、`target`、`build`、`node_modules`、`bazel-*` 和符号链接
 /// （避免扫描工作区之外的目录）。
 fn subdirs_to_scan(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -910,7 +955,11 @@ fn subdirs_to_scan(dir: &Path) -> Vec<PathBuf> {
         .filter(|entry| {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            !name.starts_with('.') && !matches!(name.as_ref(), "target" | "build" | "node_modules")
+            !name.starts_with('.')
+                && !matches!(
+                    name.as_ref(),
+                    "target" | "build" | "node_modules" | "bazel-bin" | "bazel-out" | "bazel-testlogs"
+                )
         })
         .map(|entry| entry.path())
         .collect()
@@ -2971,6 +3020,102 @@ mod tests {
         );
         let (modules, runs) = import();
         assert!(modules == 3 && runs > 2, "{modules} {runs}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_bazel_ant_and_amper_projects_and_discovers_nested_roots() {
+        let dir = std::env::temp_dir().join(format!("ja-new-builds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = canonicalize(&dir).unwrap();
+        let write = |rel: &str, text: &str| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+
+        // 1. Bazel project with maven_install.json and bazel-bin generated jar
+        write("bazel-ws/WORKSPACE.bazel", "");
+        write(
+            "bazel-ws/maven_install.json",
+            r#"{"artifacts":{"com.acme:proto-rt":{"version":"1.0.0"}},"dependencies":{}}"#,
+        );
+        write("bazel-ws/bazel-bin/gen/libmessages.jar", "fake-proto-jar");
+        write(
+            "bazel-ws/svc/BUILD.bazel",
+            r#"
+java_library(
+    name = "svc",
+    srcs = ["Svc.java"],
+    deps = ["//gen:messages"],
+)
+"#,
+        );
+        write("bazel-ws/svc/Svc.java", "package svc; public class Svc {}\n");
+
+        // 2. Ant project with <import> and <subant>
+        write("ant-ws/common.xml", r#"<project><property name="java.rel" value="17"/></project>"#);
+        write(
+            "ant-ws/build.xml",
+            r#"<project name="root"><subant><dirset dir="modules"/></subant></project>"#,
+        );
+        write(
+            "ant-ws/modules/api/build.xml",
+            r#"<project name="api"><import file="../../common.xml"/><target name="compile"><javac srcdir="src" destdir="out" release="${java.rel}"/></target></project>"#,
+        );
+        write("ant-ws/modules/api/src/Api.java", "public class Api {}\n");
+
+        // 3. Single-module Amper project with gradle-jvm layout
+        write(
+            "amper-ws/module.yaml",
+            "product: jvm/app\nlayout: gradle-jvm\nsettings:\n  jvm:\n    release: 21\n",
+        );
+        write("amper-ws/src/main/java/App.java", "public class App {}\n");
+        write("amper-ws/src/test/java/AppTest.java", "public class AppTest {}\n");
+
+        let opts = LoadOptions {
+            jdk_home: None,
+            maven_use_cli: false,
+            gradle_allow_run: false,
+        };
+
+        let bazel = load_project(&dir.join("bazel-ws"), &opts);
+        assert_eq!(bazel.kind, ProjectKind::Bazel);
+        assert_eq!(bazel.graph.modules.len(), 1);
+        assert!(
+            bazel
+                .graph
+                .libraries
+                .iter()
+                .any(|l| l.jar.ends_with("libmessages.jar")),
+            "{:?}",
+            bazel.graph.libraries
+        );
+
+        let ant = load_project(&dir.join("ant-ws"), &opts);
+        assert_eq!(ant.kind, ProjectKind::Ant);
+        assert_eq!(ant.graph.modules.len(), 1);
+        assert_eq!(ant.graph.modules[0].name, "api");
+        assert_eq!(ant.graph.modules[0].language_level, Some(17));
+
+        let amper = load_project(&dir.join("amper-ws"), &opts);
+        assert_eq!(amper.kind, ProjectKind::Amper);
+        assert_eq!(amper.graph.modules.len(), 1);
+        assert_eq!(amper.graph.modules[0].language_level, Some(21));
+        assert!(amper.graph.modules[0].source_roots.contains(&SourceRoot {
+            path: dir.join("amper-ws/src/main/java"),
+            kind: SourceRootKind::Main
+        }));
+        assert!(amper.graph.modules[0].source_roots.contains(&SourceRoot {
+            path: dir.join("amper-ws/src/test/java"),
+            kind: SourceRootKind::Test
+        }));
+
+        // Nested discovery finds all 3 builds under the parent folder
+        let combined = load_project(&dir, &opts);
+        assert_eq!(combined.graph.modules.len(), 3);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

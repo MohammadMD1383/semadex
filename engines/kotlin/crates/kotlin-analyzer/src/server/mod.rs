@@ -479,8 +479,11 @@ impl ModelChange {
             };
         }
         let maven_build_file = project_model::maven::is_build_file(path);
+        let direct_build_file = project_model::bazel::is_build_file(path)
+            || project_model::amper::is_build_file(path)
+            || project_model::ant::is_build_file(path);
         ModelChange {
-            reload: maven_build_file && project_model::maven::is_pom(path),
+            reload: (maven_build_file && project_model::maven::is_pom(path)) || direct_build_file,
             export: maven_build_file || gradle_export::is_build_file(path),
         }
     }
@@ -1618,6 +1621,26 @@ impl GlobalState {
         globs.extend(gradle_export::build_file_globs());
         globs.push("**/pom.xml".to_owned());
         globs.push("**/.mvn/**".to_owned());
+        globs.extend(
+            [
+                "**/MODULE.bazel",
+                "**/WORKSPACE",
+                "**/WORKSPACE.bazel",
+                "**/BUILD",
+                "**/BUILD.bazel",
+                "**/*.bzl",
+                "**/maven_install.json",
+                "**/.bazelrc",
+                "**/build.xml",
+                "**/ivy.xml",
+                "**/build.properties",
+                "**/project.yaml",
+                "**/module.yaml",
+                "**/*.module-template.yaml",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
         globs.push("**/.kotlin-analyzer/project.json".to_owned());
         if let Some(model) = &self.project_json {
             globs.push(model.display().to_string());

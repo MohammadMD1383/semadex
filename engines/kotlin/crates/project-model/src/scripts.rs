@@ -273,6 +273,7 @@ impl Runner {
             repository: LocalRepository {
                 maven: places.maven_repository.clone(),
                 gradle_home: places.gradle_home.clone(),
+                ..LocalRepository::default()
             },
         }
     }
