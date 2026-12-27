@@ -1513,7 +1513,9 @@ impl ProjectCollectionBuilder {
                 logger.log("Project does not contain file");
                 return (false, false);
             }
-            let direct = !project.is_source_from_project_reference(path);
+            // semadex: see `is_only_imported`.
+            let direct = !project.is_source_from_project_reference(path)
+                && !crate::projectcollection::is_only_imported(project, path);
             if !logger.is_nil() {
                 logger.logf(format_args!(
                     "Project contains file {}",

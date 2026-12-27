@@ -1,7 +1,7 @@
 //! Mistakes in JavaScript that nobody asked TypeScript to check. It finds them all the same, among
 //! much that is no mistake where nothing has types: only what fails when it runs is told.
 
-use super::{File, lint, offset};
+use super::{File, certain, lint, offset};
 use crate::text;
 use serde_json::{Value, json};
 use rustc_hash::FxHashMap;
@@ -281,19 +281,26 @@ pub fn is_flow(text: &str) -> bool {
 }
 
 pub fn errors(e: &crate::Engine, f: &mut File) -> Vec<Value> {
+    let mut out = Vec::new();
+    let plain = ast::is_plain_js_file(Some(f.file), f.program.options().check_js);
+    let off = lint::disabled(f.text);
+    for (at, why) in certain::bad_patterns(f) {
+        let line = f.line(at.start);
+        if !off.iter().any(|(lines, name)| lines.contains(&line) && name.as_deref().is_none_or(|n| n == "no-invalid-regexp")) {
+            out.push(json!({"range": text::range(f.text, at.start, at.end), "severity": if plain { 1 } else { 2 }, "source": lint::SOURCE, "code": "no-invalid-regexp", "message": format!("this pattern throws when it runs: {why}")}));
+        }
+    }
     if !ast::is_plain_js_file(Some(f.file), f.program.options().check_js) || is_flow(f.text) || crate::uncovered::is_sample(e.root(), Path::new(f.file.file_name())) {
-        return Vec::new();
+        return out;
     }
     let mut all = f.checker.get_diagnostics_exported(&Context::background(), f.file);
     // One that is like another name is only a hint.
     all.extend(f.checker.get_suggestion_diagnostics(&Context::background(), f.file).into_iter().filter(|d| matches!(d.code(), 2568 | 2570)));
-    let off = lint::disabled(f.text);
     let names = announced(f.text);
     let script = !ast::is_external_or_common_js_module(f.file);
     let here = PathBuf::from(f.file.file_name());
     let packages = crate::manifests::Repository::new(e.root());
     let dynamic = f.text.contains("with (") || f.text.contains("with(");
-    let mut out = Vec::new();
     let words = || words_of(e);
     let file = f.file;
     for d in all.into_iter().filter(|d| d.file().is_some_and(|x| x == file)) {
@@ -311,7 +318,11 @@ pub fn errors(e: &crate::Engine, f: &mut File) -> Vec<Value> {
             2339 | 2551 | 2568 => "member",
             // `null.x`
             18050 if super::node_at(f, &at).and_then(|n| n.parent().filter(|p| matches!(p.kind(), Kind::PropertyAccessExpression | Kind::ElementAccessExpression | Kind::CallExpression) && p.expression() == Some(n))).is_some() => "no-unsafe-member-access",
-            _ => continue,
+            c => match certain::severity(f, c, &at) {
+                Some(1) => "certain",
+                Some(_) => "likely",
+                None => continue,
+            },
         };
         let line = f.line(at.start);
         let told = off.iter().any(|(lines, name)| lines.contains(&line) && name.as_deref().is_none_or(|n| n == rule));
@@ -342,6 +353,7 @@ pub fn errors(e: &crate::Engine, f: &mut File) -> Vec<Value> {
                 Some(s) => s,
                 None => continue,
             },
+            "likely" => 2,
             _ => 1,
         };
         // `undefined` is like all that starts with `un`.
@@ -352,7 +364,10 @@ pub fn errors(e: &crate::Engine, f: &mut File) -> Vec<Value> {
             (2568, _) => (2551, d.localize().replacen("may not exist", "does not exist", 1)),
             (c, _) => (c, d.localize()),
         };
-        out.push(json!({"range": text::range(f.text, at.start, at.end), "severity": severity, "source": "ts", "code": code, "message": message}));
+        out.push(json!({"range": text::range(f.text, at.start, at.end), "severity": severity, "source": "ts", "code": code, "message": message, "data": {"certain": matches!(rule, "certain" | "no-const-assign" | "no-unsafe-member-access")}}));
+    }
+    for at in certain::not_made_with_new(f) {
+        out.push(json!({"range": text::range(f.text, at.start, at.end), "severity": 1, "source": "ts", "code": 2351, "message": "This expression is not constructable: an arrow or async function can't be used with `new`.", "data": {"certain": true}}));
     }
     out
 }

@@ -308,10 +308,7 @@ impl Engine {
             "workspace/symbol" => {
                 Some(search::answer(self, p))
             }
-            "textDocument/definition" => {
-                let js = p["textDocument"]["uri"].as_str().is_some_and(commonjs::is_js);
-                js.then(|| untyped::definition(self, p))
-            }
+            "textDocument/definition" => Some(untyped::definition(self, p)),
             "textDocument/hover" => {
                 let js = p["textDocument"]["uri"].as_str().is_some_and(commonjs::is_js);
                 js.then(|| untyped::hover(self, p))
@@ -439,6 +436,13 @@ impl Engine {
                 c["fromRanges"] = all.iter().filter(|a| a.0 == i).map(|a| a.2.clone()).collect();
             }
             calls.retain(|c| c["fromRanges"].as_array().is_some_and(|r| !r.is_empty()));
+        }
+        // `super(1)`, and `new D()` where `D` has no constructor of its own.
+        if let Some(at) = calls::constructor(self, &p["item"]) {
+            let at = json!({"textDocument": {"uri": p["item"]["uri"]}, "position": at, "context": {"includeDeclaration": false}});
+            let mut usages = self.usages(&at)?.as_array().cloned().unwrap_or_default();
+            usages.retain(|l| !all.iter().any(|(_, uri, range)| l["uri"] == *uri && l["range"]["start"] == range["start"]));
+            calls::merge(&mut found, calls::callers(self, &usages));
         }
         Ok(found)
     }

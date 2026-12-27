@@ -313,7 +313,8 @@ uses the whole object. It also lists the packages in each
 `package.json` that no file names, no config knows by a short name, no script runs, and no other package asks for.
 
 `check` of plain JavaScript needs no settings: names that nothing defines, assignments to constants, imports and
-exports that aren't there, and members that a value surely lacks. It knows the globals in ESLint's settings, `/* global */`
+exports that aren't there, members that a value surely lacks, and what throws whatever the values are: a class called
+without `new`, a loop over a plain object, a missing `super()`, a `const` used above its line, a broken `new RegExp("(")`. It knows the globals in ESLint's settings, `/* global */`
 and `// eslint-disable`, and what other scripts of a page define is no error. Node's types are fetched once, into
 `~/.cache/semadex`, where `@types/node` isn't installed (`SEMADEX_NO_FETCH=1` turns that off).
 
@@ -358,15 +359,13 @@ out, and so are test cases that the settings of ESLint or Prettier ignore and no
   the call, and names that clash get others), move declarations to another file (`import` and `export`, or
   CommonJS with `require`; `--name` is the file, beside this one or as `src/a.ts` from the top), change a
   signature with all calls, turn its parameters into one object, delete what nothing uses, write out a return
-  type, turn a property into a getter and setter, and convert between default and named exports (with every
+  type, turn a property into a getter and setter, join overloads into one signature, and convert between default and named exports (with every
   import), namespace and named imports, sums of strings and template strings, `a && a.b` and `a?.b`, function
   declarations and arrow functions, arrow functions with and without braces, and chains of `.then`, `.catch`
-  and `.finally` that a function returns to `await`. They refuse what would change the program. Overloads
-  can't be joined into one signature. In rare cases, mostly where a type was inferred from its surroundings,
+  and `.finally` that a function returns to `await`. They refuse what would change the program. In rare cases, mostly where a type was inferred from its surroundings,
   the result needs a type annotation; `check` shows where.
 - Quick fixes exist for about 90 errors. Of those that TypeScript 6 had, these are left out: installing
-  types for a package and changing `tsconfig.json` (the error says what to do), `@override` comments,
-  a getter for an inherited property, `super` properties, and hints that are not errors.
+  types for a package and changing `tsconfig.json` (the error says what to do), `@override` comments, and hints that are not errors.
 - Every script in `package.json` is a task, next to `install`, `packages`, `outdated` and `audit`.
   Those of a package in a monorepo run as `semadex run packages/a:test`.
 - `check` warns about packages that are used but not named in `package.json`; `run unused` lists named
@@ -385,6 +384,8 @@ out, and so are test cases that the settings of ESLint or Prettier ignore and no
   that makes them and leaves out the errors that follow from their absence.
 - A check of a whole project uses up to three type checkers at a time, as many as there is free memory for.
   VS Code (15,658 files) takes about a minute and 3.1 GB on 2 cores; TypeORM (3,620 files) 7 seconds.
+- `refs` and `rename` of a property know the strings that name it: `Pick<T, "name">`, `const k: keyof T = "name"`,
+  `get(t, "name")` with `K extends keyof T`.
 - `callers` of a component are what shows it, also through `memo` or `forwardRef`;
 - `refs` and `callers` of a method leave out calls that can only reach a class beside its own;
   `rename` changes all that override the same method, as TypeScript requires.
@@ -700,9 +701,11 @@ with `rust-src`, which `build-engines.sh rust` adds next to yours: the index is 
   panic. Values are shown as Rust writes them. It needs GDB 14 or newer, or `lldb-dap` of LLVM 18 or newer, which
   comes with Xcode's command line tools. There the system may ask for a password until `sudo DevToolsSecurity -enable`
   has allowed debugging. With GDB, programs that the debugged one starts are followed: a breakpoint in your program also
-  stops there when a test runs it. With LLDB, and so on macOS, join them with `debug attach`. `debug eval` takes paths, indexes and
-  arithmetic, and calls functions and methods, also those of traits, through boxes and on slices:
-  `debug eval 'shapes[1].area() * 2.0'`. `debug attach PID --at src/lib.rs:12` joins a program that runs already, and `debug stop`
+  stops there when a test runs it. With LLDB, and so on macOS, join them with `debug attach`. `debug eval` and
+  the conditions of breakpoints take Rust expressions, with closures, `match`, `matches!`, `if let`, ranges, casts and
+  `format!`: `debug eval 'jobs.iter().filter(|j| j.state == State::Idle && j.price() > 2.0).count()'`. Functions of the
+  program are called in it. The common methods of numbers, text, options, results, collections and iterators work also
+  where the program has no code for them, and a result that is too large for its type is an error. `debug attach PID --at src/lib.rs:12` joins a program that runs already, and `debug stop`
   lets it run on. On Linux that may need `kernel.yama.ptrace_scope=0` or root.
 - Code for other platforms or features is covered by naming those builds in `Cargo.toml`. Then `check` compiles all of
   them, usages and definitions come from all of them, and a rename changes them together:

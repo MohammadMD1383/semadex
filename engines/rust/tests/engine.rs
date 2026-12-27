@@ -1429,3 +1429,25 @@ fn a_crate_without_std_has_no_tests_and_std_adds_to_core() {
         assert!(names.iter().any(|n| n.split('(').next() == Some(name)), "{name}: {names:?}");
     }
 }
+
+#[test]
+fn a_method_is_no_answer_for_a_type_or_a_field() {
+    let file = "src/lib.rs";
+    let mut e = Engine::on(&[
+        ("Cargo.toml", "[package]\nname = \"own\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        (
+            file,
+            "pub struct O { pub went: bool }\npub struct I;\nimpl I {\n    pub fn go(&self) {}\n    pub fn usize(&self, start: usize) -> usize { start }\n}\n\
+             pub fn made(n: usize) -> O { O { went: n > 3 } }\n",
+        ),
+    ]);
+    let p = e.place(file, "start: usize", 7);
+    let to = e.ask("textDocument/definition", p);
+    assert!(to.to_string().contains("/primitive_docs.rs"), "{to}");
+    // A draft that is not compiled yet.
+    let text = e.text(file).replace("went", "go");
+    e.write(file, &text);
+    let p = e.place(file, "O { go: n", 4);
+    let to = e.ask("textDocument/definition", p);
+    assert_eq!(e.lines(&to), ["src/lib.rs:1"]);
+}
