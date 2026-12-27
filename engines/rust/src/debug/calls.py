@@ -84,7 +84,7 @@ def semadex_owns(t, deep=0):
     name = semadex_side.name(t)
     if name.startswith("alloc::boxed::Box<"):
         return True
-    if name.startswith("&") or deep > 8:
+    if name.startswith(("&", "core::option::Option<&")) or deep > 8:
         return False
     shape = semadex_side.shape(t)
     if shape is None:
@@ -95,11 +95,11 @@ def semadex_owns(t, deep=0):
     return any(semadex_owns(of, deep + 1) for _, of in fields)
 
 
-def semadex_scalars(v):
-    """How Rust passes a value: `(kind, size, number)` for each register."""
+def semadex_scalars(v, t):
+    """How Rust passes a value: `(kind, size, number)` for each register. The type is that of the parameter, since GDB
+    knows only the variant that it is of the type of an enum in memory."""
     import struct
 
-    t = semadex_side.type(v)
     size, data, parts = semadex_side.size(t), semadex_side.data(v), semadex_parts(t)
     if parts is None:
         if size > 8:
@@ -111,7 +111,7 @@ def semadex_scalars(v):
         if kind == "f" and size in (4, 8):
             out.append((kind, size, struct.unpack("<f" if size == 4 else "<d", part)[0]))
         elif size > 8:
-            out += [("i", 8, int.from_bytes(part[:8], "little")), ("i", 8, int.from_bytes(part[8:], "little"))]
+            out += [("w", 8, int.from_bytes(part[:8], "little")), ("i", 8, int.from_bytes(part[8:], "little"))]
         else:
             out.append((kind, size, int.from_bytes(part, "little", signed=kind == "s")))
     return out
@@ -126,13 +126,92 @@ def semadex_coerced(v, wanted):
     if not side.name(wanted).startswith("&") or side.pointee(side.type(v)) is None:
         return v
     to = side.inner(v)
-    array = to is not None and semadex_re.match(r"\[(.*); (\d+)\]$|([^&].*)\[(\d+)\]$", side.name(side.type(to)))
-    if array and side.name(wanted) in tuple(m + "[%s]" % (array.group(1) or array.group(3)) for m in ("&", "&mut ")):
-        return side.value(side.address(to).to_bytes(8, "little") + int(array.group(2) or array.group(4)).to_bytes(8, "little"), wanted)
-    part = side.slice(to) if to is not None else None
-    if part and side.name(wanted) in ("&" + part[2], "&mut " + part[2]):
-        return side.value(part[0].to_bytes(8, "little") + part[1].to_bytes(8, "little"), wanted)
-    return to if to is not None and side.name(side.type(to)) == side.name(wanted) else v
+    for _ in range(5):
+        # A `Cow` leads to what it borrows or owns.
+        if to is None:
+            break
+        name = side.name(side.type(to))
+        if name.startswith("alloc::borrow::Cow<"):
+            to = side.field(to, "0")
+            continue
+        if name == side.name(wanted):
+            return to
+        part, array = side.slice(to), semadex_re.match(r"\[(.*); (\d+)\]$|([^&].*)\[(\d+)\]$", name)
+        if array:
+            part = side.address(to), int(array.group(2) or array.group(4)), "[%s]" % (array.group(1) or array.group(3))
+        if part and side.name(wanted) in ("&" + part[2], "&mut " + part[2]):
+            return side.value(part[0].to_bytes(8, "little") + part[1].to_bytes(8, "little"), wanted)
+        to = side.inner(to)
+    return v
+
+
+def semadex_placed(scalars, taken):
+    """The arguments in an order in which each gets the register or place on the stack that Rust means: two halves of 16
+    bytes (`w` and what follows) are never torn apart. `taken` is how many registers are in use for the result."""
+    if not any(k == "w" for k, _, _ in scalars):
+        return scalars
+    out, stack, ints, floats, i = [], [], taken, 0, 0
+    x86 = semadex_side.is_x86()
+    while i < len(scalars):
+        one = scalars[i]
+        i += 1
+        if one[0] == "f":
+            (out if floats < 8 else stack).append(one)
+            floats += 1
+        elif one[0] != "w":
+            (out if ints < 6 or not x86 else stack).append(one)
+            ints += 1
+        else:
+            both = [one, scalars[i]]
+            i += 1
+            if not x86:
+                if ints % 2 or ints > 6:
+                    raise SemadexRefused("a value of 16 bytes can't be passed at this place on this processor")
+                out += both
+                ints += 2
+            elif ints <= 4:
+                out += both
+                ints += 2
+            else:
+                stack += [("i", 8, 0)] * (len(stack) % 2) + both
+    if stack:
+        out += [("i", 8, 0)] * max(0, 6 - ints)
+    return out + stack
+
+
+class SemadexOption:
+    """`Some(..)` or `None` as it is written, which gets its type from the parameter."""
+
+    def __init__(self, held):
+        self.held = held
+
+    def made(self, wanted):
+        side = semadex_side
+        name, shape = side.name(wanted), side.shape(wanted)
+        if not name.startswith("core::option::Option<") or not shape or shape[0] != "enum":
+            raise SemadexRefused("it takes a `%s`, which is no `Option`" % name.replace("*mut ", "&"))
+        held = [v[0] for v in shape[2] if v]
+        out = bytearray(side.size(wanted))
+        if not held or shape[1] is None:
+            raise SemadexRefused("a `%s` can't be made here" % name)
+        (at, of), (tag, size) = held[0], shape[1]
+        apart = tag + size <= at or at + side.size(of) <= tag
+        if self.held is not None:
+            v = semadex_coerced(self.held, of)
+            own, inner = side.shape(side.type(v)), side.shape(of)
+            if own and inner and own[0] == inner[0] == "scalar" and own[1] in ("i", "s") and inner[1] in ("i", "s"):
+                data = (int(side.number(v)) % (1 << 8 * side.size(of))).to_bytes(side.size(of), "little")
+            elif side.name(side.type(v)) == side.name(of):
+                data = side.data(v)
+            else:
+                raise SemadexRefused("it takes a `%s`, not one of `%s`" % (name.replace("*mut ", "&"), side.name(side.type(v)).replace("*mut ", "&")))
+            if apart:
+                out[tag] = 1
+            out[at : at + len(data)] = data
+        elif not apart and side.pointee(of) is None and not side.name(of).startswith("&"):
+            # Which of the values that it never has says so isn't known.
+            raise SemadexRefused("the `None` of a `%s` can't be made here" % name)
+        return side.value(bytes(out), wanted)
 
 
 def semadex_invoke(f, given, unwritten=0):
@@ -145,7 +224,7 @@ def semadex_invoke(f, given, unwritten=0):
     for i, (v, w) in enumerate(zip(given, f.takes)):
         if semadex_owns(w):
             raise SemadexRefused("it takes `%s` by value and would use it up, so it is not called" % side.name(w))
-        v = semadex_coerced(v, w)
+        v = v.made(w) if isinstance(v, SemadexOption) else semadex_coerced(v, w)
         own, wanted = side.shape(side.type(v)), side.shape(w)
         if own and wanted and own[0] == wanted[0] == "scalar" and "p" not in (own[1], wanted[1]) and not (own[1] == "f" and wanted[1] != "f"):
             number = side.number(v)
@@ -153,7 +232,7 @@ def semadex_invoke(f, given, unwritten=0):
             if wanted[1] == "f":
                 scalars.append(("f", size, float(number)))
             elif size > 8:
-                scalars += [("i", 8, int(number) % (1 << 64)), ("i", 8, (int(number) >> 64) % (1 << 64))]
+                scalars += [("w", 8, int(number) % (1 << 64)), ("i", 8, (int(number) >> 64) % (1 << 64))]
             else:
                 number = int(number) % (1 << 8 * size)
                 scalars.append((wanted[1], size, number - (1 << 8 * size) if wanted[1] == "s" and number >> 8 * size - 1 else number))
@@ -162,12 +241,12 @@ def semadex_invoke(f, given, unwritten=0):
             named = [side.name(t).replace("*mut ", "&") for t in (side.type(v), w)]
             raise SemadexRefused("argument %d is a `%s`, and it takes a `%s`" % (i + 1 - unwritten, *named))
         else:
-            scalars += semadex_scalars(v)
+            scalars += semadex_scalars(v, w)
     if any(k == "f" and (n != n or n in (float("inf"), float("-inf"))) for k, _, n in scalars):
         raise SemadexRefused("infinite numbers and NaN can't be passed here")
     size = side.size(f.gives) if f.gives is not None else 0
     if size == 0:
-        side.call(f.address, scalars, [], f.gives)
+        side.call(f.address, semadex_placed(scalars, 0), [], f.gives)
         return None
     parts = semadex_parts(f.gives)
     if parts is None:
@@ -179,6 +258,7 @@ def semadex_invoke(f, given, unwritten=0):
             raise SemadexRefused("a `%s` that it returns can't be read" % side.name(f.gives))
         parts = [(o, 8, "i"), (o + 8, 8, "i")]
     data = bytearray(size)
+    scalars = semadex_placed(scalars, int(parts[0][2] == "m"))
     for (o, s, _), got in zip(parts, side.call(f.address, scalars, parts, f.gives)):
         data[o : o + s] = got[:s]
     return side.value(bytes(data), f.gives)
@@ -191,7 +271,9 @@ def semadex_method(v, name, given, quiet=False):
         if v is None:
             break
         t = side.name(side.type(v))
-        if quiet and (SEMADEX_LIBRARY.match(t) or name in SEMADEX_LOCKS and SEMADEX_LOCK.search(semadex_re.sub(r"<.*", "", t))):
+        # Such as `Metadata`; what has entries needs no call for their number.
+        asked = quiet and name in ("len", "is_empty") and semadex_re.match(r"std::(fs|os|process|net|time)::", t)
+        if quiet and not asked and (SEMADEX_LIBRARY.match(t) or name in SEMADEX_LOCKS and SEMADEX_LOCK.search(semadex_re.sub(r"<.*", "", t))):
             v = side.inner(v)
             continue
         foreign = not SEMADEX_LIBRARY.match(t)
@@ -340,6 +422,10 @@ def semadex_arguments(code):
     out.append(code[start:])
     values = []
     for a in (a.strip() for a in out if a.strip()):
+        option = semadex_re.fullmatch(r"None|Some\((.*)\)", a, semadex_re.S)
+        if option:
+            values.append(SemadexOption(semadex_arguments(option.group(1))[0] if option.group(1) else None))
+            continue
         a = semadex_calls(a)
         inner = semadex_re.match(r"&(?:mut )?(?:\*(?=\w+$))?([^&].*)", a, semadex_re.S)
         try:

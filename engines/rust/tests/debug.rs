@@ -429,6 +429,13 @@ pub fn look(items: &[Item], text: &str) -> usize {
     let title = move |i: &Item, end: char| format!("{}{}{end}", i.price, base);
     let mut hit = || { hits += 1; hits };
     let twice = |n: i64| n * 2;
+    fn or_nine(n: Option<u32>, i: Option<&Item>, s: Option<&str>) -> u32 {
+        n.unwrap_or(9) + i.map_or(0, |i| i.price * 10) + s.map_or(0, |s| s.len() as u32 * 100)
+    }
+    std::hint::black_box(or_nine(some, first, None));
+    fn wide(a: Option<u16>, b: u8, c: u8, d: i128, e: u8) -> String { format!("{a:?} {b} {c} {d} {e} é") }
+    let (big, word) = (-7i128 << 70, std::ffi::OsStr::new("wé"));
+    std::hint::black_box((wide(None, 1, 2, big, 3), word));
     fn costs(i: &Item, more: u32) -> u32 { i.price + more }
     fn total(all: &[u8]) -> usize { all.iter().map(|n| usize::from(*n)).sum::<usize>() + all.len() }
     fn length(s: &str) -> usize { s.len() }
@@ -597,6 +604,13 @@ fn values_look_like_rust(lldb: bool) {
         ("more(5) + 1", "206"),
         ("title(&items[0], '!')", "\"2200!\""),
         ("hit()", "2"),
+        ("wide(None, 5, 6, big, 7)", "\"None 5 6 -8264141345021879123968 7 é\""),
+        ("word.len() + 1", "4"),
+        ("word", "\"wé\""),
+        ("or_nine(None, None, None)", "9"),
+        ("or_nine(Some(4), Some(&items[0]), Some(\"abc\"))", "324"),
+        ("or_nine(some, first, Some(&quoted))", "423"),
+        ("or_nine(Some(text), None, None)", "it takes a `core::option::Option<u32>`, not one of `&str`"),
         ("priced[&1].title()", "\"item 2\""),
         ("priced.values().map(|i| i.pair().1).sum::<u32>()", "2"),
         ("*held + 1", "6"),

@@ -417,6 +417,13 @@ impl Run<'_> {
                     _ => {}
                 }
                 settle(&mut read, v.path.as_deref());
+                // Both variants of a `Cow` are used as what they hold.
+                if kind.starts_with("alloc::borrow::Cow<")
+                    && let K::Made(_, _, fields) = &mut read.k
+                    && fields.len() == 1
+                {
+                    return Ok(fields.remove(0).1);
+                }
                 Ok(read)
             }
             K::Cut => {
@@ -521,6 +528,8 @@ impl Run<'_> {
         match &v.k {
             K::Int(n, _) => Ok(n.to_string()),
             K::Str(_) | K::Char(_) | K::Bool(_) | K::Float(_) => self.shown(v),
+            K::Made(_, n, f) if n == "None" && f.is_empty() => Ok(n.clone()),
+            K::Made(_, n, f) if n == "Some" && f.len() == 1 => Ok(format!("Some({})", self.written(&f[0].1)?)),
             K::Closure(..) | K::Function(_) => Err("a closure can't be given to a function of the program".into()),
             _ => Err(format!("`{}` is not in the program, so it can't be given to its functions", self.brief(v)?)),
         }

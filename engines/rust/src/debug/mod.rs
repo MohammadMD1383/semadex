@@ -514,7 +514,7 @@ impl Session {
             }
             files = Some(dir);
         } else {
-            c.args(["-q", "-nx", "-iex", "set debuginfod enabled off", "-iex", "set print elements 1000"]);
+            c.args(["-q", "-nx", "-iex", "set debuginfod enabled off", "-iex", "set print elements 1000", "-iex", "set host-charset UTF-8"]);
             // Steps go through the user's code.
             for library in ["core", "alloc", "std"] {
                 c.arg("-iex").arg(format!("skip -rfu ^<*{library}::"));

@@ -71,10 +71,20 @@ class SemadexGdb:
                 if hasattr(f, "bitpos") and f.type.sizeof:
                     out[f.bitpos // 8 : f.bitpos // 8 + f.type.sizeof] = self.data(v[f])
             return bytes(out)
+        if t.sizeof > 8 and hasattr(v, "bytes"):
+            return bytes(v.bytes)
         return (int(v) % (1 << 8 * t.sizeof)).to_bytes(t.sizeof, "little")
 
     def number(self, v):
-        return float(v) if v.type.strip_typedefs().code == gdb.TYPE_CODE_FLT else int(v)
+        t = v.type.strip_typedefs()
+        if t.code == gdb.TYPE_CODE_FLT:
+            return float(v)
+        if t.sizeof > 8:
+            return int.from_bytes(self.data(v), "little", signed=(t.name or "").startswith("i"))
+        return int(v)
+
+    def is_x86(self):
+        return "x86-64" in gdb.selected_frame().architecture().name()
 
     def address(self, v):
         """Where a value is. One that a function returned gets a place that is never freed."""
@@ -122,7 +132,7 @@ class SemadexGdb:
             gives = "f%d" % (8 * returned[0][1]) if kinds == ["f"] else "u64"
         elif "f" not in kinds or set(kinds) == {"f"}:
             gives = "[f64; 2]" if "f" in kinds else "[u64; 2]"
-        elif [p[:2] for p in returned] == [(0, 8), (8, 8)]:
+        elif returned[0][:2] == (0, 8) and returned[1][0] == 8:
             # C does the same with these.
             gives = self.name(t)
         else:
@@ -344,6 +354,10 @@ class SemadexGdb:
         name = self.name(v.type)
         if name == "alloc::string::String":
             return self.slice(v["vec"])[:2] + ("str",)
+        if name in ("std::path::PathBuf", "std::ffi::os_str::OsString"):
+            while self.name(v.type) != "alloc::vec::Vec<u8, alloc::alloc::Global>":
+                v = v[v.type.fields()[0]]
+            return self.slice(v)[:2] + (name.replace("Buf", "").replace("OsString", "OsStr"),)
         m = semadex_re.match(r"alloc::vec::Vec<(.*), alloc::alloc::Global>$", name)
         if not m:
             return None
