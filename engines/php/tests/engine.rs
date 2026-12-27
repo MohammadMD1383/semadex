@@ -1827,6 +1827,21 @@ class Doubted {
 
 /// What throws an `Error` whatever the values are, each tried with PHP.
 #[test]
+fn a_comment_about_what_is_cloned_or_added_is_no_proof() {
+    let code = r#"<?php
+class T { /** @var string */ protected $base; private $got;
+    function a() { $s = clone($this->base); $s->param(1); }
+    /** @return bool */ function &info() { return $this->got; }
+    function b() { $t =& $this->info(); $t->up(); }
+    /** @param string $data */ function c($data) { if ($data) { $data += ['a' => 1]; } return $data; }
+    function d(string $data) { return [1] + $data; }
+}
+"#;
+    let mut e = Engine::new("cloned", &[COMPOSER, ("src/a.php", code)]);
+    assert_eq!(e.errors("src/a.php"), ["7: An array cannot be used with `+`"]);
+}
+
+#[test]
 fn a_template_knows_what_its_comments_only_say() {
     let block = "<?php\nclass Block { private $item;\n    /** @return array|null */\n    public function getItem() { return $this->item; } }\n";
     let page = "<?php /** @var $block \\Block */ ?>\n<?php $item = $block->getItem() ?>\n<p><?= $item->getName() ?></p>\n";

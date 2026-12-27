@@ -133,7 +133,7 @@ pub fn adjust(b: &Backend, facts: &FileFacts, text: &str, native: &[Diagnostic],
         }
         // `null` may be filled in later by what PHPantom doesn't see.
         "invalid_operation" | "invalid_string_conversion" if d.severity == Some(Severity::Error) => {
-            if confirmed(native, d) && !value_is_guess(b, text, d) && !asks_what_it_has(text, d) { Severity::Error } else { Severity::Warning }
+            if confirmed(native, d) && !value_is_guess(b, text, d) && !other_side_is_guess(b, text, d) && !asks_what_it_has(text, d) { Severity::Error } else { Severity::Warning }
         }
         // A type that only a comment gives is often written without the null, and a test fails anyway.
         "possibly_null" if is_looked_after(text, d) || text.contains("->assert") || text.contains("::assert") || !native.iter().any(|n| n.code == d.code && n.range.start == d.range.start) || value_is_guess(b, text, d) => Severity::Information,
@@ -610,6 +610,22 @@ fn receiver_is_guess(b: &Backend, called: &str) -> bool {
 fn value_is_guess(b: &Backend, text: &str, d: &Diagnostic) -> bool {
     let start = crate::text::offset(text, d.range.start.line, d.range.start.character);
     is_guess(b, text, start, covered(text, d))
+}
+
+/// Whether an array is added to something that may be an array as well.
+fn other_side_is_guess(b: &Backend, text: &str, d: &Diagnostic) -> bool {
+    if !message(d).ends_with("cannot be used with `+`") {
+        return false;
+    }
+    let from = crate::text::offset(text, d.range.start.line, d.range.start.character);
+    let after = text[from + covered(text, d).len()..].trim_start();
+    let other = if let Some(right) = after.strip_prefix("+=").or_else(|| after.strip_prefix('+')) {
+        right.split([';', ',', '\n']).next().unwrap_or_default().trim()
+    } else {
+        let left = text[..from].trim_end().trim_end_matches('=').trim_end_matches('+').trim_end();
+        &left[start_of(left)..]
+    };
+    other.is_empty() || is_guess(b, text, from, other)
 }
 
 /// Whether the method called may be another one than the finding is about: the type of the object

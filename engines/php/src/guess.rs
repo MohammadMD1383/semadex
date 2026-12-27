@@ -34,7 +34,7 @@ fn follow(b: &Backend, text: &str, at: usize, expression: &str, depth: usize) ->
     if e.strip_prefix("new").is_some_and(|r| r.trim_start().starts_with(['$', '('])) {
         return true;
     }
-    if let Some(copied) = e.strip_prefix("clone ") {
+    if let Some(copied) = e.strip_prefix("clone").filter(|r| r.starts_with([' ', '(', '\n'])) {
         return follow(b, text, at, copied, depth + 1);
     }
     let first = last_name(&e[..e.find(|c: char| !is_name(c)).unwrap_or(e.len())]).1.to_ascii_lowercase();
@@ -203,7 +203,9 @@ fn variable(b: &Backend, text: &str, at: usize, name: &str, depth: usize) -> boo
             let typed = before.trim_end_matches(['&', '.']).trim_end();
             return !typed.ends_with(|c: char| is_name(c) || c == ')');
         }
-        let Some(value) = after.strip_prefix('=').filter(|v| !v.starts_with(['=', '>', '&'])) else { continue };
+        let Some(value) = after.strip_prefix('=').filter(|v| !v.starts_with(['=', '>'])) else { continue };
+        // `$a = &$b`, `$a =& f()`
+        let value = value.trim_start().trim_start_matches('&');
         // `const A $x = 1` and `static $x = 1` are assignments too; `$a->$x = 1` is not.
         if rest.ends_with("->") && word.is_empty() {
             continue;
