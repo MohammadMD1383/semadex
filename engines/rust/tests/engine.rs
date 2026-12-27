@@ -1248,6 +1248,14 @@ pub fn long(all: Vec<String>) -> bool {
     };
     is && !all.is_empty()
 }
+
+pub mod boxed {
+    use std::error::Error as Failed;
+    pub fn fails(all: &str) -> usize {
+        let e = Box::<dyn Failed + Send + Sync>::from(all);
+        e.to_string().len()
+    }
+}
 "#;
     let mut e = Engine::on(&[("Cargo.toml", "[package]\nname = \"cut\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"), ("src/lib.rs", code)]);
     assert!(e.problems("src/lib.rs").is_empty());
@@ -1267,6 +1275,8 @@ pub fn long(all: Vec<String>) -> bool {
     let new = cut("let (a, b) = (it.next(), it.next());");
     assert!(new.contains("-> (Option<&'b str>, Option<&'b str>)") && !new.contains("'a"), "{new}");
     let new = cut("let is = match all.len().cmp(&limit()) {\n        Less | Equal => false,\n        Greater => true,\n    };");
+    let boxed = cut("let e = Box::<dyn Failed + Send + Sync>::from(all);");
+    assert!(boxed.contains("-> Box<dyn Failed + Send + Sync>") || boxed.contains("-> Box<dyn std::error::Error + Send + Sync>"), "{boxed}");
     // It stands beside `limit`.
     assert!(new.find("fn made(").unwrap() < new.find("fn limit(").unwrap() && new.contains("let is = made("), "{new}");
 }

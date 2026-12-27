@@ -540,7 +540,13 @@ pub fn unnamed_dependencies(root: &Path) -> Vec<Dependency> {
             if macros.is_none() {
                 macros = Some(macros_below(p["id"].as_str().unwrap_or(""), all, nodes, &mut written));
             }
-            if macros.iter().flatten().any(|m| found.iter().any(|(n, _)| is_written(&written[m], n)) || is_written(&written[m], name)) {
+            let is_asked = |m: &&str| {
+                // A path without `::` in front is the macro's own code when its package has that crate too.
+                let own = all.iter().find(|p| p["id"] == **m).and_then(|p| p["dependencies"].as_array());
+                let has = own.into_iter().flatten().any(|d| d["kind"].is_null() && d["name"] == package);
+                found.iter().map(|(n, _)| *n).chain([name]).any(|n| is_written(&written[*m], n, !has))
+            };
+            if macros.iter().flatten().any(is_asked) {
                 continue;
             }
             let Some(line) = toml.lines().position(asks) else { continue };
@@ -582,15 +588,19 @@ fn macros_below<'a>(of: &'a str, all: &'a [Value], nodes: &'a [Value], written: 
     out
 }
 
-/// Whether the code of a macro writes the name of a crate: `::serde::`, `extern crate serde`, `"serde"`.
-fn is_written(code: &str, name: &str) -> bool {
+/// Whether the code of a macro writes the name of a crate: `::serde::`, `extern crate serde`, `"serde"`,
+/// and with `bare` also `serde::`.
+fn is_written(code: &str, name: &str, bare: bool) -> bool {
     let under = name.replace('-', "_");
     [name, &under].iter().any(|n| {
         code.match_indices(*n).any(|(i, _)| {
             let (before, after) = (&code[..i], &code[i + n.len()..]);
             let is_path = |b: &str| b.strip_suffix("::").is_some_and(|b| !b.ends_with(|c: char| crate::text::is_name_char(c) || c == '>'));
             !after.starts_with(crate::text::is_name_char)
-                && (is_path(before) || before.ends_with("extern crate ") || before.ends_with('"') && after.starts_with('"'))
+                && (is_path(before)
+                    || bare && after.starts_with("::") && !before.ends_with(|c: char| crate::text::is_name_char(c) || c == ':')
+                    || before.ends_with("extern crate ")
+                    || before.ends_with('"') && after.starts_with('"'))
         })
     })
 }
