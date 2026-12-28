@@ -14,12 +14,26 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Runs what follows it, so it changes nothing but Cargo's name for the result.
-const WRAPPER: &str = "/usr/bin/env";
+/// Set for the rustc calls that cargo makes through this program so Cargo separates trial builds from normal ones.
+const WRAPPER: &str = "SEMADEX_TRIAL";
 /// A change is shown without having been compiled when that takes longer.
 const LIMIT: Duration = Duration::from_secs(120);
 /// So many times something is added to a change to make it compile.
 const ROUNDS: usize = 8;
+
+/// Whether this process stands in for rustc during a trial compile; then it ends here.
+pub fn stand_in() {
+    if std::env::var_os(WRAPPER).is_none() {
+        return;
+    }
+    let mut args = std::env::args_os().skip(1);
+    let Some(rustc) = args.next().filter(|p| Path::new(p).file_stem().is_some_and(|n| n.eq_ignore_ascii_case("rustc"))) else {
+        return;
+    };
+    let mut c = std::process::Command::new(rustc);
+    c.args(args);
+    std::process::exit(c.status().ok().and_then(|s| s.code()).unwrap_or(101));
+}
 
 /// Mends a file with these problems: its path, its text and what the compiler says.
 pub type Mend<'a> = &'a dyn Fn(&Path, &str, &[&cargo::Problem]) -> Option<String>;
@@ -224,10 +238,11 @@ fn run(w: &Workspace, root: &Path, texts: &Texts, end: Instant) -> Result<Report
     c.args(["metadata", "--no-deps", "--format-version=1"]).current_dir(&there);
     let (_, mirrored, _) = finish(c, end).map_err(said)?;
     let mirrored = serde_json::from_str(&mirrored).unwrap_or(Value::Null);
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let one = |settings: &cargo::Settings| {
         let run = |fresh: bool| {
             let mut c = w.check_command(settings, &there);
-            c.env("RUSTC_WORKSPACE_WRAPPER", WRAPPER).env("CARGO_TARGET_DIR", &target).env("GIT_OPTIONAL_LOCKS", "0");
+            c.env("RUSTC_WORKSPACE_WRAPPER", &me).env(WRAPPER, "1").env("CARGO_TARGET_DIR", &target).env("GIT_OPTIONAL_LOCKS", "0");
             if fresh {
                 c.env("CARGO_INCREMENTAL", "0");
             }
@@ -268,8 +283,10 @@ impl Mirror<'_> {
     }
 
     fn folder(&self, from: &Path, to: &Path, own: &HashSet<PathBuf>, texts: &Texts) -> std::io::Result<()> {
-        if to.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
-            std::fs::remove_file(to)?;
+        if let Ok(m) = to.symlink_metadata()
+            && !m.is_dir()
+        {
+            remove(to, Some(&m))?;
         }
         std::fs::create_dir_all(to)?;
         let mut names: HashSet<OsString> = HashSet::new();
@@ -289,7 +306,8 @@ impl Mirror<'_> {
         }
         for e in std::fs::read_dir(to)?.flatten() {
             if !names.contains(&e.file_name()) {
-                if e.file_type()?.is_dir() { std::fs::remove_dir_all(e.path())? } else { std::fs::remove_file(e.path())? }
+                let p = e.path();
+                remove(&p, p.symlink_metadata().ok().as_ref())?;
             }
         }
         Ok(())
@@ -327,11 +345,53 @@ impl Mirror<'_> {
             return Ok(());
         }
         remove(b, old.as_ref())?;
-        std::os::unix::fs::symlink(a, b)
+        link_or_copy(a, b)
     }
 }
 
+fn link_or_copy(a: &Path, b: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(a, b)
+    }
+    #[cfg(windows)]
+    {
+        if a.is_dir() {
+            if std::os::windows::fs::symlink_dir(a, b).is_ok() {
+                return Ok(());
+            }
+            return copy_dir(a, b);
+        }
+        if std::os::windows::fs::symlink_file(a, b).is_ok() {
+            return Ok(());
+        }
+        std::fs::hard_link(a, b).or_else(|_| std::fs::copy(a, b).map(|_| ()))
+    }
+}
+
+#[cfg(windows)]
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&src, &dst)?;
+        } else {
+            std::fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
 fn remove(p: &Path, old: Option<&std::fs::Metadata>) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if let Some(m) = old
+        && std::os::windows::fs::FileTypeExt::is_symlink_dir(&m.file_type())
+    {
+        return std::fs::remove_dir(p);
+    }
     match old {
         Some(m) if m.is_dir() => std::fs::remove_dir_all(p),
         Some(_) => std::fs::remove_file(p),
@@ -379,7 +439,10 @@ mod tests {
         let read = |f: &str| std::fs::read_to_string(place.join(f)).ok();
         let link = |f: &str| place.join(f).is_symlink();
         assert_eq!((read("src/a.rs").as_deref(), read("src/sub/c.rs").as_deref()), (Some("new"), Some("c")));
-        assert!(link("src/b.rs") && link("made") && link("Cargo.toml") && !link("Cargo.lock") && !link("src"));
+        assert_eq!(read("src/b.rs").as_deref(), Some("b"));
+        assert!(place.join("made/x").is_file() && place.join("Cargo.toml").is_file() && !link("Cargo.lock") && !link("src"));
+        #[cfg(unix)]
+        assert!(link("src/b.rs") && link("made") && link("Cargo.toml"));
         assert!(!place.join(".cargo").exists() && !place.join("target").exists());
         assert_eq!(std::fs::read_to_string(base.join("src/a.rs")).unwrap(), "a");
 
@@ -387,7 +450,7 @@ mod tests {
         m.fill(&Texts::new()).unwrap();
         assert_eq!(read("src/a.rs").as_deref(), Some("a"));
         // Written anew, so that Cargo sees that it changed back.
-        assert!(!link("src/a.rs") && !place.join("src/b.rs").is_symlink() && !place.join("src/sub").exists());
+        assert!(!link("src/a.rs") && !place.join("src/b.rs").exists() && !place.join("src/sub").exists());
         assert!(base.join("made/x").is_file());
     }
 }

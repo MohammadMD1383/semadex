@@ -1746,7 +1746,7 @@ index 28b9412..4a464ef 100644
      /// The crate declaring it, as a path names it (`my_dep`), and whether it is a dependency, whose paths the index
      /// keeps with the crate first (`my_dep::a::f`; a workspace crate's are relative to it, `a::f`), when known.
      krate: Option<(String, bool)>,
-@@ -52,18 +53,37 @@ impl Target {
+@@ -52,18 +53,41 @@ impl Target {
          let f = file.to_string_lossy();
          let idx = ws.reader_index_for_file(&f).or_else(|| ws.candidate_reader_indices_for_file(&f).into_iter().next());
          let krate = idx.and_then(|i| Some((ws.readers().get(i)?.crate_name().replace('-', "_"), ws.is_reader_dependency(i))));
@@ -1771,9 +1771,13 @@ index 28b9412..4a464ef 100644
  
 +/// The crate of the standard library that a file is of. What `core` and `alloc` declare is in `std` too.
 +fn of_std(file: &str) -> Option<&str> {
-+    // `library/core/src/option.rs`, or below the toolchain's folder.
-+    let below = file.strip_prefix("library/").or_else(|| Some(file.split_once("/lib/rustlib/src/rust/library/")?.1))?;
-+    let krate = below.split('/').next()?;
++    // `library/core/src/option.rs`, or below the toolchain's folder (with `/` or `\`).
++    let below = file
++        .strip_prefix("library/")
++        .or_else(|| file.strip_prefix("library\\"))
++        .or_else(|| Some(file.split_once("/lib/rustlib/src/rust/library/")?.1))
++        .or_else(|| Some(file.split_once("\\lib\\rustlib\\src\\rust\\library\\")?.1))?;
++    let krate = below.split(['/', '\\']).next()?;
 +    matches!(krate, "std" | "core" | "alloc").then_some(krate)
 +}
 +
@@ -1786,7 +1790,7 @@ index 28b9412..4a464ef 100644
  /// The definition the index gives for the name at byte `at` of `text`, the text of `file` as indexed; none for a
  /// local binding.
  pub(crate) fn definition_at(ws: &WorkspaceIndex, file: &str, text: &str, at: usize) -> Option<Target> {
-@@ -159,6 +179,17 @@ impl<'a> Targets<'a> {
+@@ -159,6 +183,17 @@ impl<'a> Targets<'a> {
                  }
              }
          }
@@ -1804,7 +1808,7 @@ index 28b9412..4a464ef 100644
          match found.len() {
              0 | 1 => Ok(found.pop()),
              n => Err(format!(
-@@ -178,11 +209,39 @@ impl<'a> Targets<'a> {
+@@ -178,11 +213,39 @@ impl<'a> Targets<'a> {
              .ws
              .search_symbols(last)
              .iter()
@@ -1845,7 +1849,7 @@ index 28b9412..4a464ef 100644
          match found.as_slice() {
              [one] => Ok(Some(one.clone())),
              [] => Ok(None),
-@@ -201,6 +260,10 @@ impl<'a> Targets<'a> {
+@@ -201,6 +264,10 @@ impl<'a> Targets<'a> {
  pub(crate) fn named_in(ws: &WorkspaceIndex, file: &str, tree: &SyntaxTree, at: usize, name: &str, target: &Target) -> bool {
      let module = |id: NodeId| tree.ancestors(id).find(|&a| tree.kind(a) == K::Module);
      let here = module(tree.covering(at));

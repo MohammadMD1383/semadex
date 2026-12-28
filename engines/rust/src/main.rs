@@ -38,6 +38,7 @@ use cargo::{Coverage, Problem, Report, Workspace};
 use child::{Answer, Server, failure, read, write};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -116,6 +117,7 @@ struct Engine {
 fn main() -> std::process::ExitCode {
     coverage::stand_in();
     profile::stand_in();
+    trial::stand_in();
     if std::env::args().nth(1).as_deref() == Some("debug") {
         debug::main();
         return 0.into();
@@ -131,7 +133,7 @@ fn main() -> std::process::ExitCode {
     let bin = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.to_owned())).unwrap_or_default();
     let e = Arc::new(Engine {
         core: Arc::new(Mutex::new(std::io::stdout())),
-        analyzer: Mutex::new(Analyzer::new(bin.join("rust-analyzer"))),
+        analyzer: Mutex::new(Analyzer::new(bin.join(format!("rust-analyzer{}", std::env::consts::EXE_SUFFIX)))),
         bin,
         ridx: OnceLock::new(),
         root: OnceLock::new(),
@@ -264,8 +266,15 @@ impl Engine {
         }
         self.builds.stop(false);
         for group in self.making.lock().unwrap().iter() {
+            #[cfg(unix)]
             // SAFETY: plain system call; the group is one that was started here and has not ended.
             unsafe { libc::kill(-group, libc::SIGTERM) };
+            #[cfg(windows)]
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &group.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
     }
 
@@ -307,16 +316,21 @@ impl Engine {
         Ok(answer)
     }
 
+    fn ridx_bin(&self) -> PathBuf {
+        self.bin.join(format!("ridx{}", std::env::consts::EXE_SUFFIX))
+    }
+
     /// A server that answers from the index in the folder `index` of `target`.
     fn start_ridx(&self, root: &Path, index: &str, hear: impl Fn(&str, &Value) + Send + 'static) -> Result<Server, Value> {
         let mut c = self.ridx_command(root, index);
         // Every change is indexed as soon as it is seen: the core only reports one when it has a question.
         c.arg("lsp").env("RIDX_REINDEX_ON_SAVE", "1").env("RIDX_CHECK_ON_SAVE", "0");
-        Server::start("ridx", c, hear).map_err(|e| failure(format!("could not start {}: {e}", self.bin.join("ridx").display())))
+        Server::start("ridx", c, hear).map_err(|e| failure(format!("could not start {}: {e}", self.ridx_bin().display())))
     }
 
     fn ridx_command(&self, root: &Path, index: &str) -> Command {
-        let mut c = cargo::command(self.bin.join("ridx").to_str().unwrap_or("ridx"));
+        let ridx = self.ridx_bin();
+        let mut c = cargo::command(ridx.to_str().unwrap_or("ridx"));
         c.current_dir(root).env("RIDX_INDEX_NAME", index);
         if cargo::is_nightly(root) {
             c.env("RUSTC_BOOTSTRAP", "1");
@@ -356,6 +370,7 @@ impl Engine {
         c.env("CARGO_TERM_PROGRESS_WHEN", "always").env("CARGO_TERM_PROGRESS_WIDTH", "100");
         // stdout belongs to the core.
         c.arg("index").arg(root).args(flags).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+        #[cfg(unix)]
         c.process_group(0);
         let mut child = c.spawn()?;
         let group = child.id() as i32;

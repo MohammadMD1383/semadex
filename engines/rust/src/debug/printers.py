@@ -121,7 +121,8 @@ semadex_armed = []
 
 
 def semadex_library(path):
-    return not path or "/library/" in path or path.startswith("/rustc/") or "cargo/registry/" in path
+    norm = (path or "").replace("\\", "/")
+    return not norm or "/library/" in norm or norm.startswith("/rustc/") or "cargo/registry/" in norm
 
 
 def semadex_disarm():

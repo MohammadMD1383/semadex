@@ -43,20 +43,50 @@ pub fn name_end(text: &str, at: usize) -> usize {
     text[at..].find(|c: char| !is_name_char(c)).map_or(text.len(), |i| at + i)
 }
 
-pub fn uri(p: &Path) -> String {
-    let mut s = String::from("file://");
-    for b in p.to_string_lossy().bytes() {
+fn has_drive(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn encode_uri_segment(s: &str, out: &mut String, keep_colon: bool) {
+    for (i, b) in s.bytes().enumerate() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'.' | b'_' | b'~' => s.push(b as char),
-            _ => s.push_str(&format!("%{b:02X}")),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'.' | b'_' | b'~' => out.push(b as char),
+            b':' if keep_colon && i == 1 => out.push(':'),
+            _ => out.push_str(&format!("%{b:02X}")),
         }
     }
+}
+
+pub fn uri(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    let mut s = String::from("file://");
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\").or_else(|| raw.strip_prefix(r"\\?\unc\")) {
+        let slash = unc.replace('\\', "/");
+        encode_uri_segment(&slash, &mut s, false);
+        return s;
+    }
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    if let Some(unc) = clean.strip_prefix(r"\\") {
+        let slash = unc.replace('\\', "/");
+        encode_uri_segment(&slash, &mut s, false);
+        return s;
+    }
+    if has_drive(clean) {
+        s.push('/');
+        let slash = clean.replace('\\', "/");
+        encode_uri_segment(&slash, &mut s, true);
+        return s;
+    }
+    encode_uri_segment(clean, &mut s, false);
     s
 }
 
 /// `None` for what is no file on disk.
 pub fn path_of(uri: &str) -> Option<PathBuf> {
-    let raw = uri.strip_prefix("file://")?.as_bytes();
+    let rest = uri.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").filter(|r| r.starts_with('/')).unwrap_or(rest);
+    let raw = rest.as_bytes();
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
@@ -72,7 +102,20 @@ pub fn path_of(uri: &str) -> Option<PathBuf> {
             }
         }
     }
-    String::from_utf8(out).ok().map(PathBuf::from)
+    let decoded = String::from_utf8(out).ok()?;
+    if !decoded.starts_with('/') {
+        // UNC file URI: file://server/share/path
+        let unc = format!(r"\\{}", decoded.replace('/', r"\"));
+        return Some(PathBuf::from(unc));
+    }
+    let stripped = decoded.strip_prefix('/').filter(|r| has_drive(r));
+    if let Some(drive) = stripped {
+        #[cfg(windows)]
+        return Some(PathBuf::from(drive.replace('/', r"\")));
+        #[cfg(not(windows))]
+        return Some(PathBuf::from(drive));
+    }
+    Some(PathBuf::from(decoded))
 }
 
 /// The files of a project, without those that git leaves out and those that Cargo made.
@@ -114,5 +157,12 @@ mod tests {
         let p = Path::new("/a b/[id]/é%.rs");
         assert_eq!(path_of(&uri(p)).unwrap(), p);
         assert_eq!(path_of("untitled:x.rs"), None);
+        assert_eq!(uri(Path::new(r"C:\my app\a.rs")), "file:///C:/my%20app/a.rs");
+        assert_eq!(uri(Path::new(r"\\?\C:\my app\a.rs")), "file:///C:/my%20app/a.rs");
+        assert_eq!(uri(Path::new(r"\\server\share\a b.rs")), "file://server/share/a%20b.rs");
+        let drive = path_of("file:///C%3A/my%20app/a.rs").unwrap();
+        assert_eq!(drive.to_string_lossy().replace('\\', "/"), "C:/my app/a.rs");
+        let unc = path_of("file://server/share/a%20b.rs").unwrap();
+        assert_eq!(unc, PathBuf::from(r"\\server\share\a b.rs"));
     }
 }

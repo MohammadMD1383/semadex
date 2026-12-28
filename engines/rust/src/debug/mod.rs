@@ -13,9 +13,14 @@ use crate::cargo;
 use crate::child::{read, write};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
 use std::ffi::CString;
+#[cfg(unix)]
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::BufReader;
+#[cfg(unix)]
+use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -417,10 +422,13 @@ impl Session {
         }
         let _ = d.finish(d.begin("disconnect", json!({"terminateDebuggee": true})), Duration::from_millis(400));
         if let Some(p) = lock(&self.state).process {
+            #[cfg(unix)]
             // With what it started: both debuggers give it a group of its own.
             for who in [format!("-{p}"), p.to_string()] {
                 let _ = Command::new("kill").args(["-9", "--", &who]).stdout(Stdio::null()).stderr(Stdio::null()).status();
             }
+            #[cfg(windows)]
+            let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &p.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
         }
         let mut c = lock(&d.child);
         let _ = c.kill();
@@ -482,18 +490,20 @@ impl Session {
         let lldb = matches!(backend, Backend::Lldb(_));
         let mut c = Command::new(program);
         c.current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-        env.retain(|(k, _)| !t.env.iter().any(|(n, _)| n == k));
+        env.retain(|(k, _)| !t.env.iter().any(|(n, _)| if cfg!(windows) { n.eq_ignore_ascii_case(k) } else { n == k }));
         env.extend(t.env);
         let mut launch = json!({"program": t.program, "args": t.args, "cwd": t.cwd});
         let mut files = None;
+        #[cfg(unix)]
         let mut pipes = Vec::new();
         if lldb {
             let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
             let script = dir.path().join("lldb_rust.py");
             std::fs::write(&script, [LLDB, CALLS, LLDB_CALLS].concat()).map_err(|e| format!("{}: {e}", script.display()))?;
+            let script_path = script.to_string_lossy().replace('\\', "/");
             launch["initCommands"] = json!([
                 "settings set symbols.enable-external-lookup false",
-                format!("command script import \"{}\"", script.display()),
+                format!("command script import \"{script_path}\""),
                 "settings set target.process.thread.step-avoid-regexp ^<?(core|alloc|std)::",
             ]);
             launch["sourceMap"] = mapped.iter().map(|(from, to)| json!([from, to])).collect();
@@ -503,13 +513,20 @@ impl Session {
                 launch["pid"] = json!(pid);
                 launch["stopOnEntry"] = json!(false);
             } else {
-                // By itself LLDB gives the program a terminal, where it writes colors and mixes both kinds of output.
+                // By itself LLDB gives the program a terminal on Unix, where it writes colors and mixes both kinds of output.
                 let commands = launch["initCommands"].as_array_mut().expect("just made");
-                commands.push(json!("settings set target.input-path /dev/null"));
-                for (category, setting) in [("stdout", "output"), ("stderr", "error")] {
-                    let path = dir.path().join(category);
-                    pipes.push((category, pipe(&path).map_err(|e| format!("{}: {e}", path.display()))?));
-                    commands.push(json!(format!("settings set target.{setting}-path \"{}\"", path.display())));
+                #[cfg(unix)]
+                {
+                    commands.push(json!("settings set target.input-path /dev/null"));
+                    for (category, setting) in [("stdout", "output"), ("stderr", "error")] {
+                        let path = dir.path().join(category);
+                        pipes.push((category, pipe(&path).map_err(|e| format!("{}: {e}", path.display()))?));
+                        commands.push(json!(format!("settings set target.{setting}-path \"{}\"", path.display())));
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    commands.push(json!("settings set target.input-path NUL"));
                 }
             }
             files = Some(dir);
@@ -558,6 +575,7 @@ impl Session {
         let _ = self.debugger.set(d);
         let d = self.debugger()?;
         let (events, heard) = channel::<Value>();
+        #[cfg(unix)]
         for (category, from) in pipes {
             let events = events.clone();
             std::thread::spawn(move || copy_output(from, category, &events));
@@ -989,14 +1007,20 @@ impl Session {
 
 /// Lets a program go on if it is stopped.
 fn go_on(pid: u64) {
-    let o = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output();
-    if o.is_ok_and(|o| o.stdout.trim_ascii_start().starts_with(b"T")) {
-        let _ = Command::new("kill").args(["-CONT", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    #[cfg(unix)]
+    {
+        let o = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output();
+        if o.is_ok_and(|o| o.stdout.trim_ascii_start().starts_with(b"T")) {
+            let _ = Command::new("kill").args(["-CONT", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
     }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 /// Makes a named pipe that the program writes to. It is open for writing here too, so that neither side waits for
 /// the other and it doesn't end between two writers.
+#[cfg(unix)]
 fn pipe(path: &Path) -> std::io::Result<File> {
     let name = CString::new(path.as_os_str().as_bytes())?;
     // SAFETY: `name` is a string that ends in a zero byte.
@@ -1007,6 +1031,7 @@ fn pipe(path: &Path) -> std::io::Result<File> {
 }
 
 /// Passes on what the program writes, without cutting characters in two.
+#[cfg(unix)]
 fn copy_output(mut from: File, category: &str, events: &Sender<Value>) {
     let (mut buffer, mut text) = ([0; 8192], Vec::new());
     while let Ok(n @ 1..) = from.read(&mut buffer) {
@@ -1029,7 +1054,7 @@ fn place_of(frame: &Value) -> (String, u64) {
 
 /// Whether a source file is no part of the standard library.
 fn is_own(path: &str) -> bool {
-    !path.contains("/library/") && Path::new(path).is_file()
+    !path.replace('\\', "/").contains("/library/") && Path::new(path).is_file()
 }
 
 /// Adds how to allow it to the system's refusal to debug a process.
@@ -1038,6 +1063,7 @@ fn may_not(why: String) -> String {
     match () {
         _ if !refused => why,
         _ if cfg!(target_os = "macos") => format!("{why}; `sudo DevToolsSecurity -enable` allows debugging"),
+        _ if cfg!(windows) => format!("{why}; make sure the process belongs to your user and is not protected"),
         _ => format!("{why}; Linux may allow this only to root, or to all after `sudo sysctl kernel.yama.ptrace_scope=0`"),
     }
 }
@@ -1121,15 +1147,20 @@ fn version(program: &Path) -> Option<String> {
 }
 
 /// The debugger to use: one that is named, then GDB from version 14 on, which speaks the protocol well enough, then
-/// LLDB. On macOS GDB can't be used.
+/// LLDB. On macOS GDB can't be used; on Windows LLDB is preferred because it reads both PDB and DWARF.
 fn installed() -> Result<Backend, String> {
     let named = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(p) = named("SEMADEX_LLDB") {
         return Ok(Backend::Lldb(p));
     }
+    if cfg!(windows) && named("SEMADEX_GDB").is_none()
+        && let Some(p) = lldb()
+    {
+        return Ok(Backend::Lldb(p));
+    }
     let mut old = String::new();
     if !cfg!(target_os = "macos") {
-        let gdb = named("SEMADEX_GDB").unwrap_or_else(|| "gdb".into());
+        let gdb = named("SEMADEX_GDB").unwrap_or_else(|| format!("gdb{}", std::env::consts::EXE_SUFFIX).into());
         // "GNU gdb (Ubuntu 15.1-1ubuntu1~24.04.1) 15.1"
         if let Some(said) = version(&gdb) {
             let number = said.rsplit(' ').next().unwrap_or("");
@@ -1144,6 +1175,8 @@ fn installed() -> Result<Backend, String> {
     }
     Err(if cfg!(target_os = "macos") {
         "debugging Rust needs lldb-dap, which comes with Xcode 16 or its command line tools (xcode-select --install); SEMADEX_LLDB can name another one".into()
+    } else if cfg!(windows) {
+        format!("debugging Rust needs lldb-dap from LLVM 18 or newer (for example: winget install LLVM.LLVM), or GDB 14 or newer.{old}")
     } else {
         format!("debugging Rust needs GDB 14 or newer (for example: apt install gdb), or lldb-dap from LLVM 18 or newer.{old}")
     })
@@ -1159,8 +1192,16 @@ fn lldb() -> Option<PathBuf> {
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut folders: Vec<PathBuf> = std::env::split_paths(&path).collect();
-    folders.extend(["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"].map(PathBuf::from));
-    let names = || std::iter::once("lldb-dap".to_owned()).chain((18..40).rev().map(|v| format!("lldb-dap-{v}")));
+    if cfg!(windows) {
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            folders.push(PathBuf::from(pf).join("LLVM").join("bin"));
+        }
+        folders.extend([r"C:\Program Files\LLVM\bin", r"C:\msys64\ucrt64\bin", r"C:\msys64\mingw64\bin"].map(PathBuf::from));
+    } else {
+        folders.extend(["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"].map(PathBuf::from));
+    }
+    let exe = std::env::consts::EXE_SUFFIX;
+    let names = || std::iter::once(format!("lldb-dap{exe}")).chain((18..40).rev().map(|v| format!("lldb-dap-{v}{exe}")));
     names().find_map(|n| folders.iter().map(|d| d.join(&n)).find(|p| p.is_file()))
 }
 

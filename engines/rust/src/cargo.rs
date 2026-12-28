@@ -358,22 +358,39 @@ pub fn command(program: &str) -> Command {
 
 /// Memory that programs can still get, in MB.
 pub fn available_memory() -> u64 {
-    if cfg!(target_os = "macos") {
-        let o = Command::new("vm_stat").stdin(Stdio::null()).stderr(Stdio::null()).output();
-        return o.ok().and_then(|o| free_pages(&String::from_utf8_lossy(&o.stdout))).unwrap_or(u64::MAX);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: MEMORYSTATUSEX is zero-initialized with dwLength set to its struct size.
+        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: status is a valid writable MEMORYSTATUSEX with dwLength initialized.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+            return status.ullAvailPhys >> 20;
+        }
+        u64::MAX
     }
-    let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
-    let machine = field(&read(Path::new("/proc/meminfo")), "MemAvailable:").map_or(u64::MAX, |kb| kb >> 10);
-    machine.min(left_in_groups(&read(Path::new("/proc/self/cgroup")), read).unwrap_or(u64::MAX))
+    #[cfg(not(windows))]
+    {
+        if cfg!(target_os = "macos") {
+            let o = Command::new("vm_stat").stdin(Stdio::null()).stderr(Stdio::null()).output();
+            return o.ok().and_then(|o| free_pages(&String::from_utf8_lossy(&o.stdout))).unwrap_or(u64::MAX);
+        }
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+        let machine = field(&read(Path::new("/proc/meminfo")), "MemAvailable:").map_or(u64::MAX, |kb| kb >> 10);
+        machine.min(left_in_groups(&read(Path::new("/proc/self/cgroup")), read).unwrap_or(u64::MAX))
+    }
 }
 
 /// A number after a label at the start of a line.
+#[cfg(any(not(windows), test))]
 fn field(text: &str, label: &str) -> Option<u64> {
     text.lines().find_map(|l| l.strip_prefix(label)?.split_whitespace().next()?.parse().ok())
 }
 
 /// What the limits of a container, or of a service, leave for programs, in MB. Each of the groups around this process
 /// can have one. Files that the system keeps in memory count as used there, but it takes them back.
+#[cfg(any(not(windows), test))]
 fn left_in_groups(own: &str, read: impl Fn(&Path) -> String) -> Option<u64> {
     let mut left = None;
     for l in own.lines() {
@@ -401,6 +418,7 @@ fn left_in_groups(own: &str, read: impl Fn(&Path) -> String) -> Option<u64> {
 }
 
 /// What `vm_stat` of macOS counts as unused or easy to take back, in MB.
+#[cfg(any(not(windows), test))]
 fn free_pages(text: &str) -> Option<u64> {
     let size: u64 = text.split_once("page size of ")?.1.split(' ').next()?.parse().ok()?;
     let pages = |label: &str| text.lines().find_map(|l| l.strip_prefix(label)?.trim().trim_end_matches('.').parse::<u64>().ok());
@@ -1213,7 +1231,7 @@ mod tests {
     #[test]
     fn a_container_can_leave_less_than_the_machine() {
         let gb = |n: u64| (n << 30).to_string();
-        let new = |p: &Path| match p.to_str().unwrap() {
+        let new = |p: &Path| match p.to_string_lossy().replace('\\', "/").as_str() {
             "/sys/fs/cgroup/a/memory.max" => gb(4),
             "/sys/fs/cgroup/a/memory.current" => gb(3),
             "/sys/fs/cgroup/a/memory.stat" => format!("anon 5\ninactive_file {}\n", gb(1)),
@@ -1223,7 +1241,7 @@ mod tests {
         };
         assert_eq!(left_in_groups("0::/a/b\n", new), Some(2048));
         assert_eq!(left_in_groups("0::/\n", new), None);
-        let old = |p: &Path| match p.to_str().unwrap() {
+        let old = |p: &Path| match p.to_string_lossy().replace('\\', "/").as_str() {
             "/sys/fs/cgroup/memory/memory.limit_in_bytes" => gb(4),
             "/sys/fs/cgroup/memory/memory.usage_in_bytes" => gb(1),
             _ => String::new(),

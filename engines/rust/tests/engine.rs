@@ -36,18 +36,26 @@ impl Engine {
     fn loading(files: &[(&str, &str)]) -> Engine {
         let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
         let root = dirs[0].path().canonicalize().unwrap();
+        #[cfg(windows)]
+        let root = root.to_str().and_then(|s| s.strip_prefix(r"\\?\")).map(PathBuf::from).unwrap_or(root);
         for (name, text) in files {
             let p = root.join(name);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, text).unwrap();
         }
         // The engine looks for the other programs beside itself.
-        let program = dirs[1].path().join("rust-engine");
+        let exe = std::env::consts::EXE_SUFFIX;
+        let program = dirs[1].path().join(format!("rust-engine{exe}"));
         std::fs::copy(env!("CARGO_BIN_EXE_rust-engine"), &program).unwrap();
         let bin =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/rust/bin").canonicalize().expect("run scripts/build-engines.sh rust");
         for t in ["ridx", "ridx-driver", "rust-analyzer"] {
-            std::os::unix::fs::symlink(bin.join(t), dirs[1].path().join(t)).unwrap();
+            let name = format!("{t}{exe}");
+            let (src, dst) = (bin.join(&name), dirs[1].path().join(&name));
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&src, &dst).unwrap();
+            #[cfg(windows)]
+            std::fs::hard_link(&src, &dst).or_else(|_| std::fs::copy(&src, &dst).map(|_| ())).unwrap();
         }
         let start = || Command::new(&program).current_dir(&root).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn();
         // A copy is busy for a moment when another test started a program while it was written.
@@ -56,7 +64,7 @@ impl Engine {
             .expect("the engine starts");
         let (stdin, stdout) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
         let mut e = Engine { child, stdin, stdout, root, next: 1, _dirs: dirs };
-        let uri = format!("file://{}", e.root.display());
+        let uri = file_uri(&e.root);
         let capabilities = json!({"window": {"workDoneProgress": true}, "workspace": {"workspaceEdit": {"documentChanges": true}},
             "textDocument": {"documentSymbol": {"hierarchicalDocumentSymbolSupport": true}}});
         e.ask(
@@ -115,7 +123,7 @@ impl Engine {
     }
 
     fn uri(&self, file: &str) -> String {
-        format!("file://{}", self.root.join(file).display())
+        if file.is_empty() { format!("{}/", file_uri(&self.root)) } else { file_uri(&self.root.join(file)) }
     }
 
     fn text(&self, file: &str) -> String {
@@ -151,12 +159,35 @@ impl Engine {
         let mut out: Vec<String> = all
             .iter()
             .map(|l| {
-                format!("{}:{}", l["uri"].as_str().unwrap().trim_start_matches(&prefix), l["range"]["start"]["line"].as_u64().unwrap() + 1)
+                let raw = l["uri"].as_str().unwrap();
+                let rel = raw.strip_prefix(&prefix).unwrap_or(raw);
+                format!("{rel}:{}", l["range"]["start"]["line"].as_u64().unwrap() + 1)
             })
             .collect();
         out.sort();
         out
     }
+}
+
+fn file_uri(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('\\', "/");
+    let mut s = String::from("file://");
+    let has_drive = clean.len() >= 2 && clean.as_bytes()[0].is_ascii_alphabetic() && clean.as_bytes()[1] == b':';
+    if has_drive {
+        s.push('/');
+    }
+    for (i, b) in clean.bytes().enumerate() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'.' | b'_' | b'~' => s.push(b as char),
+            b':' if has_drive && i == 1 => s.push(':'),
+            _ => s.push_str(&format!("%{b:02X}")),
+        }
+    }
+    s
+}
+
+impl Engine {
 
     fn problems(&mut self, file: &str) -> Vec<String> {
         let r = self.ask("textDocument/diagnostic", json!({"textDocument": {"uri": self.uri(file)}}));

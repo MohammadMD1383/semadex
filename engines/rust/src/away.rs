@@ -412,18 +412,18 @@ impl Away {
 
     /// Paths in what it is told.
     pub fn outward(&self, v: &mut Value) {
+        let place = self.place.to_string_lossy();
+        let place_uri = text::uri(&self.place);
         match v {
             Value::String(s) => {
-                let place = self.place.to_string_lossy();
-                if s.contains(&*place) {
-                    *s = s.replace(&format!("file://{place}"), &text::uri(&self.home)).replace(&*place, &self.home.to_string_lossy());
+                if s.contains(&place_uri) || s.contains(&*place) {
+                    *s = s.replace(&place_uri, &text::uri(&self.home)).replace(&*place, &self.home.to_string_lossy());
                 }
             }
             Value::Array(l) => l.iter_mut().for_each(|v| self.outward(v)),
             Value::Object(o) => {
-                let place = self.place.to_string_lossy();
                 // `changes` of an edit has files as keys.
-                if o.keys().any(|k| k.contains(&*place)) {
+                if o.keys().any(|k| k.contains(&place_uri) || k.contains(&*place)) {
                     let all = std::mem::take(o);
                     for (k, v) in all {
                         let mut k = json!(k);
@@ -587,10 +587,17 @@ fn script_manifest(own: &str, name: &str, file: &Path) -> Option<String> {
 
 fn cache() -> Option<PathBuf> {
     let set = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let dir = set("XDG_CACHE_HOME").or_else(|| set("HOME").map(|h| h.join(".cache")))?;
+    let dir = set("XDG_CACHE_HOME")
+        .or_else(|| if cfg!(windows) { set("LOCALAPPDATA") } else { None })
+        .or_else(|| set("HOME").or_else(|| set("USERPROFILE")).map(|h| h.join(".cache")))?;
     std::fs::create_dir_all(&dir).ok()?;
     // Compilers name files by their true path.
-    dir.canonicalize().ok()
+    let real = dir.canonicalize().ok()?;
+    #[cfg(windows)]
+    if let Some(s) = real.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        return Some(PathBuf::from(s));
+    }
+    Some(real)
 }
 
 /// Removes the copies of projects that are gone.
@@ -779,7 +786,7 @@ impl Crate {
             }
             let list = |k: &str| c[k].as_array().into_iter().flatten();
             // The compiler sets these itself.
-            let own = ["test", "debug_assertions", "unix", "panic", "rust_analyzer"];
+            let own = ["test", "debug_assertions", "unix", "windows", "panic", "rust_analyzer"];
             let cfgs = list("cfg").filter_map(Value::as_str).filter(|c| {
                 let name = c.split('=').next().unwrap_or("").trim();
                 !own.contains(&name) && !name.starts_with("target_")

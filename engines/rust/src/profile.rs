@@ -27,7 +27,7 @@ pub fn stand_in() {
         return;
     }
     let mut args = std::env::args_os().skip(1);
-    let Some(rustc) = args.next().filter(|p| Path::new(p).file_name().is_some_and(|n| n == "rustc")) else { return };
+    let Some(rustc) = args.next().filter(|p| Path::new(p).file_stem().is_some_and(|n| n.eq_ignore_ascii_case("rustc"))) else { return };
     let args: Vec<OsString> = args.collect();
     let mut c = Command::new(rustc);
     c.args(&args);
@@ -216,7 +216,7 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
         (WRAPPER.into(), "1".into()),
         ("CARGO_TARGET_DIR".into(), root.join("target/semadex-profile").display().to_string()),
     ];
-    if std::env::var_os("CFLAGS").is_none() {
+    if !cfg!(windows) && std::env::var_os("CFLAGS").is_none() {
         env.push(("CFLAGS".into(), "-fno-omit-frame-pointer -g1".into()));
     }
     let t = debug::target::find(&asked.command, cwd, &env, |_| {}).map_err(failure)?;
@@ -243,7 +243,10 @@ fn told(e: &Engine, root: &Path, ran: &Ran, asked: &Asked) -> Value {
     let target = root.join("target");
     let is_ours = |f: &Option<PathBuf>| f.as_ref().is_some_and(|f| f.starts_with(root) && !f.starts_with(&target));
     let is_std = |f: &Option<PathBuf>| {
-        f.as_ref().is_some_and(|f| f.starts_with("/rustc") || f.to_string_lossy().contains("/rustlib/src/rust/library/"))
+        f.as_ref().is_some_and(|f| {
+            let s = f.to_string_lossy().replace('\\', "/");
+            s.starts_with("/rustc") || s.contains("/rustlib/src/rust/library/")
+        })
     };
     let mut parts: HashMap<&str, Part> = HashMap::new();
     let mut ours: HashSet<&str> = HashSet::new();

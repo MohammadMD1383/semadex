@@ -19,13 +19,41 @@ pub struct Target {
 
 /// The program of a process.
 pub fn running(pid: u64) -> Option<PathBuf> {
-    if let Ok(p) = std::fs::read_link(format!("/proc/{pid}/exe")) {
-        // It was built again since. What runs is still there under this name.
-        return Some(if p.is_file() { p } else { format!("/proc/{pid}/exe").into() });
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+        let pid = u32::try_from(pid).ok()?;
+        // SAFETY: OpenProcess/QueryFullProcessImageNameW with a valid writable UTF-16 buffer.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let mut buf = vec![0u16; 32768];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+            CloseHandle(h);
+            if !ok || len == 0 {
+                return None;
+            }
+            let raw = std::ffi::OsString::from_wide(&buf[..len as usize]);
+            let p = PathBuf::from(raw);
+            let p = p.to_str().and_then(|s| s.strip_prefix(r"\\?\")).map(PathBuf::from).unwrap_or(p);
+            p.is_file().then_some(p)
+        }
     }
-    let o = std::process::Command::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().ok()?;
-    let p = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
-    p.is_file().then_some(p)
+    #[cfg(not(windows))]
+    {
+        if let Ok(p) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+            // It was built again since. What runs is still there under this name.
+            return Some(if p.is_file() { p } else { format!("/proc/{pid}/exe").into() });
+        }
+        let o = std::process::Command::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().ok()?;
+        let p = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
+        p.is_file().then_some(p)
+    }
 }
 
 /// Options of cargo that are followed by a value.
@@ -122,8 +150,8 @@ fn whole(asked: &Asked) -> Vec<(String, &'static str)> {
 
 /// Finds the program of a command, and builds it first when cargo starts it. `say` gets cargo's progress.
 pub fn find(command: &[String], cwd: &Path, env: &[(String, String)], mut say: impl FnMut(&str)) -> Result<Target, String> {
-    let name = Path::new(&command[0]).file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if name != "cargo" {
+    let is_cargo = Path::new(&command[0]).file_stem().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("cargo"));
+    if !is_cargo {
         let given = Path::new(&command[0]);
         let here = cwd.join(given);
         let program = if given.components().count() > 1 || here.is_file() { here } else { in_path(given, env).unwrap_or(here) };
@@ -137,10 +165,10 @@ pub fn find(command: &[String], cwd: &Path, env: &[(String, String)], mut say: i
     let asked = parse(&args)?;
     let run = asked.command == "run";
     let mut c = cargo::command("cargo");
-    c.current_dir(cwd).envs(env.iter().filter(|(k, _)| k != "RUSTUP_TOOLCHAIN" && k != "CARGO").map(|(k, v)| (k, v)));
+    c.current_dir(cwd).envs(env.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("RUSTUP_TOOLCHAIN") && !k.eq_ignore_ascii_case("CARGO")).map(|(k, v)| (k, v)));
     c.envs(more);
     for (k, v) in whole(&asked) {
-        if std::env::var_os(&k).is_none() && !env.iter().any(|(given, _)| *given == k) {
+        if std::env::var_os(&k).is_none() && !env.iter().any(|(given, _)| given.eq_ignore_ascii_case(&k)) {
             c.env(k, v);
         }
     }
@@ -184,11 +212,30 @@ pub fn find(command: &[String], cwd: &Path, env: &[(String, String)], mut say: i
     t.env.push(("CARGO_MANIFEST_DIR".into(), package.display().to_string()));
     if let Some(dir) = t.program.parent() {
         // For crates that are built as dynamic libraries.
-        let mut dirs = vec![dir.display().to_string(), dir.join("deps").display().to_string()];
-        dirs.extend(sysroot(cwd).map(|s| s.join("lib").display().to_string()));
-        let name = if cfg!(target_os = "macos") { "DYLD_FALLBACK_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
-        dirs.extend(env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()));
-        t.env.push((name.into(), dirs.join(":")));
+        let mut dirs: Vec<PathBuf> = vec![dir.to_owned(), dir.join("deps")];
+        if let Some(s) = sysroot(cwd) {
+            if cfg!(windows) {
+                dirs.push(s.join("bin"));
+            }
+            dirs.push(s.join("lib"));
+        }
+        let name = if cfg!(windows) {
+            "PATH"
+        } else if cfg!(target_os = "macos") {
+            "DYLD_FALLBACK_LIBRARY_PATH"
+        } else {
+            "LD_LIBRARY_PATH"
+        };
+        if let Some((_, existing)) = env.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+            dirs.extend(std::env::split_paths(existing));
+        } else if cfg!(windows)
+            && let Some(existing) = std::env::var_os(name)
+        {
+            dirs.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(&dirs) {
+            t.env.push((name.into(), joined.to_string_lossy().into_owned()));
+        }
     }
     if run {
         t.args = asked.words.into_iter().chain(asked.rest).collect();
@@ -203,8 +250,23 @@ pub fn find(command: &[String], cwd: &Path, env: &[(String, String)], mut say: i
 }
 
 fn in_path(name: &Path, env: &[(String, String)]) -> Option<PathBuf> {
-    let path = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).or_else(|| std::env::var("PATH").ok())?;
-    std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
+    let path = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v.clone()).or_else(|| std::env::var("PATH").ok())?;
+    for d in std::env::split_paths(&path) {
+        let p = d.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+        #[cfg(windows)]
+        if p.extension().is_none() {
+            for ext in ["exe", "cmd", "bat", "com"] {
+                let with = p.with_extension(ext);
+                if with.is_file() {
+                    return Some(with);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn title(m: &Value) -> String {
@@ -247,7 +309,17 @@ fn one_to_test<'a>(built: &[&'a Value], asked: &Asked, cwd: &Path) -> Result<(&'
         let mut c = cargo::command(m["executable"].as_str().unwrap_or(""));
         c.args(&asked.words).args(&asked.rest).arg("--list").current_dir(cwd);
         if let Some(s) = sysroot(cwd) {
-            c.env("LD_LIBRARY_PATH", s.join("lib")).env("DYLD_FALLBACK_LIBRARY_PATH", s.join("lib"));
+            if cfg!(windows) {
+                let mut dirs = vec![s.join("bin"), s.join("lib")];
+                if let Some(existing) = std::env::var_os("PATH") {
+                    dirs.extend(std::env::split_paths(&existing));
+                }
+                if let Ok(joined) = std::env::join_paths(&dirs) {
+                    c.env("PATH", joined);
+                }
+            } else {
+                c.env("LD_LIBRARY_PATH", s.join("lib")).env("DYLD_FALLBACK_LIBRARY_PATH", s.join("lib"));
+            }
         }
         let count = match c.stderr(Stdio::null()).output() {
             Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
