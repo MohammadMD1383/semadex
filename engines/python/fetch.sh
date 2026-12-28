@@ -42,6 +42,7 @@ if [ "$(cat ruff/.semadex-stamp 2>/dev/null || true)" = "$stamp" ]; then
 fi
 rm -rf ruff
 git init -q ruff
+git -C ruff config core.autocrlf false
 git -C ruff fetch -q --depth 1 https://github.com/astral-sh/ruff "$rev"
 git -C ruff checkout -q FETCH_HEAD
 git -C ruff apply ../ruff.patch

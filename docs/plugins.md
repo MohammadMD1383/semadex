@@ -18,14 +18,14 @@ any change, with tests and a release workflow. It is a sample, not the official 
 First match for an `id` wins:
 
 1. folders in `SEMADEX_PLUGIN_PATH`
-2. `$XDG_DATA_HOME/semadex/plugins`, by default `~/.local/share/semadex/plugins`
+2. `$XDG_DATA_HOME/semadex/plugins`, by default `~/.local/share/semadex/plugins` (`%LOCALAPPDATA%\semadex\plugins` on Windows)
 3. `plugins` next to the program, or up to three folders above it
 
 `semadex plugin list` shows what was found and what could not be read. `semadex plugin install`
 puts plugins into the second of these. It takes
 
 - `owner/repository`, or `owner/repository@v1.2.0`: the latest or that release on GitHub, see below
-- a folder, a `.tar.gz` with the plugin's folder or its content, or the address of one
+- a folder, a `.tar.gz` or `.zip` with the plugin's folder or its content, or the address of one
 - the id of one of semadex's own, from the release of this semadex
 
 `SEMADEX_PLUGINS_URL` names another place with the files of that release, and `SEMADEX_GITHUB_URL` another
@@ -35,11 +35,11 @@ GitHub: for a company's own, a mirror, or a machine without internet (`file:///.
 
 Any public repository on GitHub will do. Its releases need these files, and nobody has to ask semadex:
 
-- `semadex-plugin-<id>-<arch>-<os>.tar.gz` for each system, such as `semadex-plugin-cpp-x86_64-linux.tar.gz`.
-  `<arch>` is `x86_64` or `aarch64`, `<os>` is `linux` or `macos`.
-- Or `semadex-plugin-<id>-any.tar.gz`, when the plugin only names programs that are installed already
+- `semadex-plugin-<id>-<arch>-<os>.tar.gz` (or `.zip`, preferred on Windows) for each system, such as `semadex-plugin-cpp-x86_64-linux.tar.gz` or `semadex-plugin-cpp-x86_64-windows.zip`.
+  `<arch>` is `x86_64` or `aarch64`, `<os>` is `linux`, `macos`, or `windows`.
+- Or `semadex-plugin-<id>-any.tar.gz` (or `.zip`), when the plugin only names programs that are installed already
   or that run everywhere. An archive for the system goes before this one.
-- `SHA256SUMS`, as `sha256sum *.tar.gz` writes it. Without it semadex installs the plugin and says that the
+- `SHA256SUMS`, as `sha256sum *.tar.gz *.zip` writes it. Without it semadex installs the plugin and says that the
   download was not checked. It finds broken downloads; it doesn't show who made them.
 
 An archive holds the plugin's folder or its content. The latest release is the one that GitHub calls so, and not
