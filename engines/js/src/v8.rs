@@ -8,8 +8,14 @@ use std::path::PathBuf;
 
 /// The file of a `file://` address, without what a loader put behind it.
 pub fn file(url: &str) -> Option<PathBuf> {
-    let p = url.strip_prefix("file://").or_else(|| url.starts_with('/').then_some(url))?;
-    Some(percent(p.split(['?', '#']).next().unwrap_or(p)).into())
+    let base = url.split(['?', '#']).next().unwrap_or(url);
+    if base.starts_with("file://") {
+        return crate::text::path_of(base);
+    }
+    if base.starts_with('/') || crate::platform::has_drive_prefix(base) {
+        return Some(crate::platform::normalize_path(PathBuf::from(percent(base))));
+    }
+    None
 }
 
 #[derive(Deserialize)]

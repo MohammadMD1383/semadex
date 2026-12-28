@@ -111,7 +111,7 @@ pub fn need_a_bundler(dir: &Path, json: &Value) -> bool {
 }
 
 fn read(path: &str, text: &str) -> Option<String> {
-    let dir = PathBuf::from(path).parent()?.canonicalize().ok()?;
+    let dir = crate::platform::canonical(PathBuf::from(path).parent()?).ok()?;
     if dir.components().any(|c| c.as_os_str() == "node_modules") {
         return None;
     }

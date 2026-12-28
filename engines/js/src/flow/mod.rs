@@ -1047,12 +1047,10 @@ pub fn verify_projects(root: &Path, all_files: &[PathBuf]) -> (Vec<Value>, Vec<S
 }
 
 fn find_flow_bin(root: &Path, dir: &Path) -> Option<PathBuf> {
-    if let Some(local) = dir.ancestors().take_while(|d| d.starts_with(root)).map(|d| d.join("node_modules/.bin/flow")).find(|p| p.is_file()) {
+    if let Some(local) = dir.ancestors().take_while(|d| d.starts_with(root)).find_map(|d| crate::platform::existing_bin(&d.join("node_modules/.bin/flow"))) {
         return Some(local);
     }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths).map(|d| d.join("flow")).find(|p| p.is_file())
-    })
+    crate::platform::find_in_path("flow", None)
 }
 
 fn run_flow_check(root: &Path, dir: &Path, bin: &Path) -> Result<Vec<Value>, String> {
@@ -1063,7 +1061,7 @@ fn run_flow_check(root: &Path, dir: &Path, bin: &Path) -> Result<Vec<Value>, Str
         .output()
         .map_err(|e| format!("flow: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let shown = |p: &Path| p.strip_prefix(root).unwrap_or(p).display().to_string();
+    let shown = |p: &Path| crate::platform::slash(p.strip_prefix(root).unwrap_or(p));
     let Ok(parsed) = serde_json::from_str::<Value>(&stdout) else {
         if out.status.success() {
             return Ok(Vec::new());

@@ -46,12 +46,13 @@ if (connected) {
   if (isMainThread && seconds) {
     // A thread that never comes to rest hears no signal, but the inspector interrupts it.
     globalThis[Symbol.for("semadex.profile")] = write;
+    const delay = process.platform === "win32" ? seconds * 1000 : seconds * 1000 + 1000;
     const code = `const { Session } = require("node:inspector");
       setTimeout(() => {
         const s = new Session();
         s.connectToMainThread();
         s.post("Runtime.evaluate", { expression: 'globalThis[Symbol.for("semadex.profile")](); process.kill(process.pid, "SIGKILL")' });
-      }, ${seconds * 1000 + 1000});`;
+      }, ${delay});`;
     new Worker(code, { eval: true, execArgv: [], stdout: false, env: { ...process.env, SEMADEX_PROFILE: "" } }).unref();
   }
   if (isMainThread) {

@@ -75,7 +75,7 @@ func vet(packages []string) error {
 	}
 	// Findings are possible, not certain, so they alone don't fail.
 	only := true
-	for _, line := range tidy(strings.Split(strings.TrimSpace(out.String()), "\n"), files) {
+	for _, line := range tidy(strings.Split(strings.ReplaceAll(strings.TrimSpace(out.String()), "\r\n", "\n"), "\n"), files) {
 		only = only && head.MatchString(line)
 		fmt.Fprintln(os.Stderr, line)
 	}
@@ -100,7 +100,9 @@ func withoutTests(dir string, packages []string) ([]string, error) {
 	}
 	hidden := make(map[string]string)
 	for line := range strings.Lines(string(out)) {
-		hidden[filepath.FromSlash(strings.TrimSpace(line))] = ""
+		if line = strings.TrimSpace(line); line != "" {
+			hidden[filepath.FromSlash(line)] = ""
+		}
 	}
 	overlay, err := json.Marshal(map[string]any{"Replace": hidden})
 	if err != nil {
@@ -124,7 +126,12 @@ func sources(packages []string) (map[string]string, error) {
 		return nil, err
 	}
 	files := make(map[string]string)
-	for _, path := range strings.Fields(filepath.ToSlash(string(out))) {
+	for line := range strings.Lines(string(out)) {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		path := filepath.FromSlash(line)
 		rel, err := filepath.Rel(here, path)
 		if err != nil {
 			rel = path
@@ -139,9 +146,9 @@ func sources(packages []string) (map[string]string, error) {
 }
 
 var (
-	place    = regexp.MustCompile(`([^\s/:` + "`" + `"]+/[^\s/:]+\.go):(\d+)(:\d+)?`)
+	place    = regexp.MustCompile(`([^\s/\\:` + "`" + `"]+[/\\][^\s/\\:]+\.go):(\d+)(:\d+)?`)
 	assigned = regexp.MustCompile("to `[^`]+` at (\\S+?);?(?: |$)")
-	head     = regexp.MustCompile(`^(\S+\.go):(\d+)(:\d+)?: (warning: possible nil: .*)$`)
+	head     = regexp.MustCompile(`^(.+?\.go):(\d+)(:\d+)?: (warning: possible nil: .*)$`)
 )
 
 // tidy gives the places in findings their path from here. NilAway knows two parts of it, and go
@@ -160,18 +167,18 @@ func tidy(lines []string, files map[string]string) []string {
 			}
 			continue
 		}
-		file, text := m[1], m[4]
+		file, text := filepath.ToSlash(m[1]), m[4]
 		text = place.ReplaceAllStringFunc(text, func(s string) string {
 			p := place.FindStringSubmatch(s)
-			if full := files[p[1]]; full != "" {
+			if full := files[filepath.ToSlash(p[1])]; full != "" {
 				return full + ":" + p[2] + p[3]
 			}
 			return s
 		})
-		if _, err := os.Stat(file); err != nil {
-			for _, p := range regexp.MustCompile(`(\S+\.go):(\d+)`).FindAllStringSubmatch(text, -1) {
-				if p[2] == m[2] && filepath.Base(p[1]) == filepath.Base(file) {
-					file = p[1]
+		if _, err := os.Stat(filepath.FromSlash(file)); err != nil {
+			for _, p := range regexp.MustCompile(`((?:[A-Za-z]:)?\S+\.go):(\d+)`).FindAllStringSubmatch(text, -1) {
+				if p[2] == m[2] && filepath.Base(filepath.FromSlash(p[1])) == filepath.Base(filepath.FromSlash(file)) {
+					file = filepath.ToSlash(p[1])
 				}
 			}
 		}

@@ -82,7 +82,7 @@ pub fn run(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
         if a.starts_with('-') {
             return Err(failure(format!("no option `{a}`; there is --cycles")));
         }
-        paths.push(cwd.join(a).canonicalize().map_err(|_| failure(format!("{a} is not there")))?);
+        paths.push(crate::platform::canonical(&cwd.join(a)).map_err(|_| failure(format!("{a} is not there")))?);
     }
     let g = e.graph();
     let is_asked = |f: usize| paths.iter().any(|p| g.files[f].path.starts_with(p));

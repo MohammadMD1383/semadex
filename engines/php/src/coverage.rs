@@ -40,7 +40,7 @@ impl Asked {
                 continue;
             }
             let p = cwd.join(a);
-            asked.paths.push(p.canonicalize().map_err(|e| format!("{}: {e}; what is for PHPUnit goes after `--`", p.display()))?);
+            asked.paths.push(crate::process::try_canonical(&p).map_err(|e| format!("{}: {e}; what is for PHPUnit goes after `--`", p.display()))?);
         }
         all.next_if(|a| *a == "--");
         asked.rest = all.cloned().collect();
@@ -62,7 +62,7 @@ pub fn changed(root: &Path, since: &str, gaps: bool) -> Result<BTreeMap<PathBuf,
     let diff = git(&["diff", "--relative", "-U0", "--no-ext-diff", "--no-color", "--no-renames", "--dst-prefix=b/", since, "--", "*.php"])?;
     for l in diff.lines() {
         if let Some(f) = l.strip_prefix("+++ ") {
-            lines = f.strip_prefix("b/").and_then(|f| all.entry(root.join(f)).or_insert_with(|| Some(BTreeSet::new())).as_mut());
+            lines = f.strip_prefix("b/").and_then(|f| all.entry(crate::process::canonical(&root.join(f))).or_insert_with(|| Some(BTreeSet::new())).as_mut());
         } else if let (Some(at), Some(lines)) = (l.strip_prefix("@@ -"), &mut lines) {
             // @@ -10,2 +10,3 @@
             let new = at.split(" +").nth(1).and_then(|r| r.split(' ').next()).unwrap_or("");
@@ -74,7 +74,7 @@ pub fn changed(root: &Path, since: &str, gaps: bool) -> Result<BTreeMap<PathBuf,
             }
         }
     }
-    all.extend(git(&["ls-files", "--others", "--exclude-standard", "--", "*.php"])?.lines().map(|f| (root.join(f), None)));
+    all.extend(git(&["ls-files", "--others", "--exclude-standard", "--", "*.php"])?.lines().map(|f| (crate::process::canonical(&root.join(f)), None)));
     Ok(all)
 }
 
@@ -101,22 +101,26 @@ fn counting(root: &Path, end: Instant) -> Result<&'static str, String> {
     let said = finish(c, end)?;
     let v: Value = said.out.rsplit("\n@").next().and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
     let word = |n: usize| v[n].as_str().unwrap_or("");
-    let there = |file: &str| Path::new(word(3)).join(file).exists();
     if word(0).is_empty() {
         return Err(format!("php does not run: {}", said.err.lines().next().unwrap_or("")));
     }
-    Ok(match (word(1), word(2)) {
-        (_, pcov) if !pcov.is_empty() => "pcov.enabled=1\n",
-        (xdebug, _) if !xdebug.is_empty() => "",
-        _ if there("pcov.so") => "extension=pcov\npcov.enabled=1\n",
-        _ if there("xdebug.so") => "zend_extension=xdebug\n",
-        _ => {
-            return Err(format!(
-                "coverage needs the PHP extension PCOV or Xdebug, and {} (PHP {}) has neither; `pecl install pcov` or the package php-xdebug adds one",
-                word(4), word(0)
-            ));
-        }
-    })
+    if !word(2).is_empty() {
+        return Ok("pcov.enabled=1\n");
+    }
+    if !word(1).is_empty() {
+        return Ok("");
+    }
+    if let Some(d) = crate::process::pcov_directive(word(3)) {
+        return Ok(d);
+    }
+    if let Some(d) = crate::process::xdebug_directive(word(3)) {
+        return Ok(d);
+    }
+    Err(format!(
+        "coverage needs the PHP extension PCOV or Xdebug, and {} (PHP {}) has neither; `pecl install pcov` or the package php-xdebug adds one",
+        word(4),
+        word(0)
+    ))
 }
 
 /// Whether the project's settings for PHPUnit say which files count.
@@ -166,7 +170,9 @@ fn counts(clover: &str) -> Result<BTreeMap<PathBuf, Lines>, String> {
     let mut files: BTreeMap<PathBuf, Lines> = BTreeMap::new();
     for file in doc.descendants().filter(|n| n.has_tag_name("file")) {
         let Some(name) = file.attribute("path").or(file.attribute("name")) else { continue };
-        let lines = files.entry(name.into()).or_default();
+        let path = Path::new(name);
+        let key = if path.exists() { crate::process::canonical(path) } else { path.to_path_buf() };
+        let lines = files.entry(key).or_default();
         for l in file.children().filter(|l| l.has_tag_name("line") && l.attribute("type") == Some("stmt")) {
             let number = |k: &str| l.attribute(k).and_then(|v| v.parse::<u64>().ok());
             if let (Some(n), Some(times)) = (number("num"), number("count")) {
@@ -207,7 +213,7 @@ fn counted(asked: &Asked, near: &Path, tests: Option<Vec<crate::testing::Test>>)
     let before = std::env::var("PHP_INI_SCAN_DIR").unwrap_or_default();
     let count_with = |filter: &str| {
         let mut c = Command::new("php");
-        c.current_dir(root).env("PHP_INI_SCAN_DIR", format!("{before}:{}", ini.display()));
+        c.current_dir(root).env("PHP_INI_SCAN_DIR", crate::process::ini_scan_dir(&before, &ini));
         c.env("XDEBUG_MODE", "coverage").env_remove("XDEBUG_CONFIG");
         c.args(["-d", "memory_limit=-1", tool, "--coverage-clover"]).arg(&clover);
         if !says_what_counts(root, &asked.rest) {
@@ -253,7 +259,8 @@ fn percent(ran: usize, all: usize) -> String {
 }
 
 fn told(root: &Path, files: &BTreeMap<PathBuf, Lines>, asked: &Asked, passed: bool, out: &str) -> Value {
-    let shown = |f: &Path| f.strip_prefix(root).unwrap_or(f).display().to_string();
+    let root = crate::process::canonical(root);
+    let shown = |f: &Path| crate::process::slash(f.strip_prefix(&root).unwrap_or(f));
     let ran = |l: &Lines| l.values().filter(|n| **n > 0).count();
     let (all, good) = files.values().fold((0, 0), |(a, g), l| (a + l.len(), g + ran(l)));
     // Where most is missing comes first.
@@ -307,8 +314,9 @@ mod tests {
     #[test]
     fn what_is_for_phpunit_comes_last() {
         let of = |a: &[&str]| -> Vec<String> { a.iter().map(|a| a.to_string()).collect() };
-        let a = Asked::read(&of(&["--since", "HEAD", "/", "--", "--filter", "x"]), Path::new("/")).unwrap();
+        let dir = std::env::temp_dir();
+        let a = Asked::read(&of(&["--since", "HEAD", ".", "--", "--filter", "x"]), &dir).unwrap();
         assert_eq!((a.since.as_deref(), a.paths.len(), a.rest.len()), (Some("HEAD"), 1, 2));
-        assert!(Asked::read(&of(&["no-such-file"]), Path::new("/")).is_err());
+        assert!(Asked::read(&of(&["no-such-file"]), &dir).is_err());
     }
 }

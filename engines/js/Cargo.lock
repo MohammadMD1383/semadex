@@ -525,6 +525,7 @@ dependencies = [
  "tsrs_scanner",
  "tsrs_tsoptions",
  "tsrs_vfs",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

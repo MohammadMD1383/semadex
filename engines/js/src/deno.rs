@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -258,7 +258,7 @@ pub struct Deno {
 }
 
 fn text(p: &Path) -> String {
-    p.to_string_lossy().into_owned()
+    crate::platform::slash(p)
 }
 
 /// The start of a name such as `npm:a`, if it is one that only Deno has.
@@ -364,7 +364,7 @@ impl Deno {
 
     /// The folder with the declarations that Deno brings along, those for node among them.
     fn library() -> Option<PathBuf> {
-        let version = Command::new("deno").arg("--version").output().ok().filter(|o| o.status.success())?;
+        let version = crate::platform::command("deno").arg("--version").output().ok().filter(|o| o.status.success())?;
         let version = String::from_utf8_lossy(&version.stdout).split_whitespace().nth(1)?.to_owned();
         // The last number is for another way of keeping them.
         let dir = PathBuf::from(format!("{}/types/{version}-1", *STORE));
@@ -714,8 +714,8 @@ impl Deno {
                 return Some(found);
             }
         }
-        // As a file name: `?`, and an ending that says what it is.
-        let mut name = url.replacen("://", "/", 1).replace(['?', '#'], "%3F");
+        // As a file name: `:`, `?`, `#`, and an ending that says what it is.
+        let mut name = url.replacen("://", "/", 1).replace(':', "_PORT").replace(['?', '#'], "%3F");
         if known.is_none() || url.contains('?') {
             name += ending;
         }
@@ -748,7 +748,7 @@ impl Deno {
 /// Every declaration file inside of Deno. `deno types` prints only some, and its language server
 /// gives each by its name.
 fn assets() -> Option<HashMap<String, String>> {
-    let mut server = Command::new("deno").args(["lsp", "-q"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut server = crate::platform::command("deno").args(["lsp", "-q"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let (mut to, from) = (server.stdin.take()?, server.stdout.take()?);
     let (tx, rx) = channel();
     std::thread::spawn(move || {
@@ -876,15 +876,16 @@ fn with_endings(text: &str, dir: &Path, new: &[PathBuf]) -> Option<String> {
 
 /// What `deno check` says about the project in `dir`, one line for each problem.
 pub fn verify(dir: &Path) -> crate::Answer {
-    let out = Command::new("deno").args(["check", "--quiet", "."]).env("NO_COLOR", "1").current_dir(dir).stdin(Stdio::null()).output();
+    let out = crate::platform::command("deno").args(["check", "--quiet", "."]).env("NO_COLOR", "1").current_dir(dir).stdin(Stdio::null()).output();
     let out = out.map_err(|e| crate::failure(format!("deno: {e}")))?;
     let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let (mut found, mut message): (Vec<Value>, Vec<&str>) = Default::default();
     for line in said.lines() {
-        let place = line.trim_start().strip_prefix("at file://").and_then(|p| {
+        let place = line.trim_start().strip_prefix("at ").filter(|p| p.starts_with("file://")).and_then(|p| {
             let mut parts = p.rsplitn(3, ':');
             let (col, line) = (parts.next()?.parse::<usize>().ok()?, parts.next()?.parse::<usize>().ok()?);
-            Some((parts.next()?, line, col))
+            let file = crate::text::path_of(parts.next()?)?;
+            Some((file, line, col))
         });
         if line.starts_with("TS") && line.contains("[ERROR]: ") {
             message = vec![line];
@@ -894,7 +895,7 @@ pub fn verify(dir: &Path) -> crate::Answer {
             message.truncate(message.len() - if marked { 2 } else { 0 });
             let (code, first) = message[0].split_once(" [ERROR]: ").unwrap_or(("", message[0]));
             let text = [&[first], &message[1..]].concat().join("\n").trim_end().to_owned();
-            let file = Path::new(file).strip_prefix(dir).unwrap_or(Path::new(file)).display().to_string();
+            let file = crate::platform::slash(file.strip_prefix(dir).unwrap_or(&file));
             found.push(json!({"file": file, "line": row, "col": col, "severity": "error", "code": code, "message": text}));
             message.clear();
         } else if !message.is_empty() {
@@ -974,5 +975,16 @@ fn write(file: &Path, text: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(file.parent().unwrap_or(Path::new("/")))?;
     let half = PathBuf::from(format!("{}.{}-{:?}", file.display(), std::process::id(), std::thread::current().id()));
     std::fs::write(&half, text)?;
-    std::fs::rename(&half, file)
+    if let Err(e) = std::fs::rename(&half, file) {
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(file);
+            if std::fs::rename(&half, file).is_ok() {
+                return Ok(());
+            }
+        }
+        let _ = std::fs::remove_file(&half);
+        return Err(e);
+    }
+    Ok(())
 }

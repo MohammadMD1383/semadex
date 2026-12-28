@@ -153,7 +153,7 @@ impl Graph {
         let line = |at: usize| starts.partition_point(|s| *s <= at) as u32;
         let whole = Decl {
             what: What::File,
-            name: self.files[file].strip_prefix(&self.root).unwrap_or(&self.files[file]).display().to_string(),
+            name: crate::process::slash(self.files[file].strip_prefix(&self.root).unwrap_or(&self.files[file])),
             from: 0,
             to: r.text.len() + 1,
             at: 0,
@@ -578,7 +578,7 @@ impl Graph {
 
     fn shown(&self, n: usize) -> String {
         let f = &self.files[self.nodes[n].file];
-        f.strip_prefix(&self.root).unwrap_or(f).display().to_string()
+        crate::process::slash(f.strip_prefix(&self.root).unwrap_or(f))
     }
 
     /// `App\Cart::add`
@@ -634,7 +634,7 @@ impl Graph {
 }
 
 pub fn path_of(uri: &str) -> PathBuf {
-    uri.parse::<tower_lsp_server::gen_lsp_types::Uri>().ok().and_then(|u| u.to_file_path().ok()).unwrap_or_default()
+    uri.parse::<tower_lsp_server::gen_lsp_types::Uri>().ok().and_then(|u| u.to_file_path().ok()).map(crate::process::strip_verbatim).unwrap_or_default()
 }
 
 /// Which files only tests need.
@@ -661,7 +661,7 @@ pub async fn dependencies(b: &Backend, args: Vec<String>, cwd: PathBuf) -> Resul
         return Err("the engine is stopping".into());
     }
     tokio::task::block_in_place(|| {
-        let near = asked.about().and_then(|a| cwd.join(a).canonicalize().ok()).unwrap_or_else(|| cwd.clone());
+        let near = asked.about().and_then(|a| crate::process::try_canonical(&cwd.join(a)).ok()).unwrap_or_else(|| cwd.clone());
         dependencies::run(b, &asked, &project_of(b, &near), &cwd)
     })
 }
@@ -670,7 +670,7 @@ pub async fn dependencies(b: &Backend, args: Vec<String>, cwd: PathBuf) -> Resul
 fn project_of(b: &Backend, near: &Path) -> PathBuf {
     let root = near.ancestors().find(|d| d.join("composer.json").is_file()).map(Path::to_owned);
     let root = root.or_else(|| b.workspace_root().read().clone()).unwrap_or_else(|| near.to_owned());
-    root.canonicalize().unwrap_or(root)
+    crate::process::canonical(&root)
 }
 
 pub async fn run(b: &Backend, unused: bool, args: Vec<String>, cwd: PathBuf) -> Result<Value, String> {
@@ -769,7 +769,7 @@ impl Asked {
             {
                 (full, *lines) = (cwd.join(file), Some(at));
             }
-            *p = full.canonicalize().map_err(|e| format!("{}: {e}", full.display()))?;
+            *p = crate::process::try_canonical(&full).map_err(|e| format!("{}: {e}", full.display()))?;
         }
         Ok(())
     }

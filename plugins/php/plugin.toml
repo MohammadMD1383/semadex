@@ -144,34 +144,26 @@ problems = ['^(?P<file>(?:[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+):(?P<sever
 [[task]]
 name = "verify"
 when = "composer.json"
-command = ["sh", "-c", """n=1; php -r 'exit(PHP_VERSION_ID < 80300 ? 1 : 0);' && n=50; \
-find . -name vendor -prune -o -name node_modules -prune -o -name '*.php' -print0 | \
-xargs -0 -n $n -P 2 sh -c '[ $# = 0 ] || php -l \"$@\" || exit 1' sh"""]
-problems = ['^(?:PHP )?(?:Parse|Fatal) error: +(?P<message>.+) in (?:\./)?(?P<file>.+) on line (?P<line>\d+)$']
+command = ["{plugin}/bin/semadex-php", "syntax"]
+problems = ['^(?:PHP )?(?:Parse|Fatal) error: +(?P<message>.+) in (?:\.[\\/])?(?P<file>.+) on line (?P<line>\d+)$']
 
 [[task]]
 name = "verify"
 when = "*.php"
-command = ["sh", "-c", """n=1; php -r 'exit(PHP_VERSION_ID < 80300 ? 1 : 0);' && n=50; \
-find . -name vendor -prune -o -name node_modules -prune -o -name '*.php' -print0 | \
-xargs -0 -n $n -P 2 sh -c '[ $# = 0 ] || php -l \"$@\" || exit 1' sh"""]
-problems = ['^(?:PHP )?(?:Parse|Fatal) error: +(?P<message>.+) in (?:\./)?(?P<file>.+) on line (?P<line>\d+)$']
+command = ["{plugin}/bin/semadex-php", "syntax"]
+problems = ['^(?:PHP )?(?:Parse|Fatal) error: +(?P<message>.+) in (?:\.[\\/])?(?P<file>.+) on line (?P<line>\d+)$']
 
 [[task]]
 name = "syntax"
 when = "composer.json"
-command = ["sh", "-c", """n=1; php -r 'exit(PHP_VERSION_ID < 80300 ? 1 : 0);' && n=50; \
-find . -name vendor -prune -o -name node_modules -prune -o -name '*.php' -print0 | \
-xargs -0 -n $n -P 2 sh -c '[ $# = 0 ] || php -l \"$@\" || exit 1' sh"""]
-problems = ['^(?:PHP )?(?:Parse|Fatal) error: +(?P<message>.+) in (?:\./)?(?P<file>.+) on line (?P<line>\d+)$']
+command = ["{plugin}/bin/semadex-php", "syntax"]
+problems = ['^(?:PHP )?(?:Parse|Fatal) error: +(?P<message>.+) in (?:\.[\\/])?(?P<file>.+) on line (?P<line>\d+)$']
 
 [[task]]
 name = "syntax"
 when = "*.php"
-command = ["sh", "-c", """n=1; php -r 'exit(PHP_VERSION_ID < 80300 ? 1 : 0);' && n=50; \
-find . -name vendor -prune -o -name node_modules -prune -o -name '*.php' -print0 | \
-xargs -0 -n $n -P 2 sh -c '[ $# = 0 ] || php -l \"$@\" || exit 1' sh"""]
-problems = ['^(?:PHP )?(?:Parse|Fatal) error: +(?P<message>.+) in (?:\./)?(?P<file>.+) on line (?P<line>\d+)$']
+command = ["{plugin}/bin/semadex-php", "syntax"]
+problems = ['^(?:PHP )?(?:Parse|Fatal) error: +(?P<message>.+) in (?:\.[\\/])?(?P<file>.+) on line (?P<line>\d+)$']
 
 [[task]]
 name = "install"

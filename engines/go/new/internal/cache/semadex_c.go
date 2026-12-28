@@ -104,7 +104,7 @@ func (s *Snapshot) cChanged(uri protocol.DocumentURI) (ids []PackageID) {
 	return ids
 }
 
-var cError = regexp.MustCompile(`(?m)^(?:cgo: )?(\S[^:\n]*\.\w+):(\d+):(?:(\d+):)? (?:(?:fatal )?error: )?(.+)$`)
+var cError = regexp.MustCompile(`(?m)^(?:cgo: )?((?:[A-Za-z]:)?\S[^:\n]*\.\w+):(\d+):(?:(\d+):)? (?:(?:fatal )?error: )?(.+)$`)
 
 // notFound is how pkg-config begins, before advice and what else is missing.
 var notFound = regexp.MustCompile(`(?m)^Package \S+ was not found in the pkg-config search path`)
@@ -396,7 +396,7 @@ func cSays(ctx context.Context, dir string, command []string) (string, error) {
 		return string(said), nil // it stopped early, or a name has a space
 	}
 	c := &cCheck{said: string(said), files: make(map[string]string)}
-	for _, name := range strings.Fields(strings.ReplaceAll(list, "\\\n", " ")) {
+	for _, name := range strings.Fields(strings.ReplaceAll(strings.ReplaceAll(list, "\\\r\n", " "), "\\\n", " ")) {
 		if !filepath.IsAbs(name) {
 			name = filepath.Join(dir, name)
 		}

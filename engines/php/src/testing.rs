@@ -36,7 +36,7 @@ pub fn tool_near(near: &Path) -> Result<(&Path, &'static str), String> {
 
 /// What makes the tool run only these tests. It may run a few more, never fewer.
 pub fn only(root: &Path, tool: &str, tests: &[Test]) -> Vec<String> {
-    let mut files: Vec<String> = tests.iter().map(|t| t.file.strip_prefix(root).unwrap_or(&t.file).display().to_string()).collect();
+    let mut files: Vec<String> = tests.iter().map(|t| crate::process::slash(t.file.strip_prefix(root).unwrap_or(&t.file))).collect();
     files.sort();
     files.dedup();
     let mut args = Vec::new();
@@ -101,7 +101,7 @@ fn read(xml: &str, root: &Path) -> Result<Outcome, String> {
         }
         for bad in case.children().filter(|c| c.has_tag_name("failure") || c.has_tag_name("error") || c.has_tag_name("warning")) {
             let word = |k: &str| case.attribute(k).unwrap_or("");
-            let shown = |f: &str| Path::new(f).strip_prefix(root).map_or(f.to_owned(), |p| p.display().to_string());
+            let shown = |f: &str| Path::new(f).strip_prefix(root).map_or_else(|_| f.to_owned(), crate::process::slash);
             let text = bad.text().unwrap_or("").trim();
             // The calls that led there come last, one a line, the innermost first.
             let is_place = |l: &&str| l.rsplit_once(':').is_some_and(|(f, n)| (f.starts_with('/') || f.ends_with(".php")) && n.parse::<u32>().is_ok());

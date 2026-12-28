@@ -39,13 +39,21 @@ func launch(ctx context.Context, dir string, arguments []byte) (map[string]any, 
 	if err := os.Chdir(r.Cwd); err != nil {
 		return nil, err
 	}
-	b := &build{ctx: ctx, out: filepath.Join(dir, "program"), cwd: r.Cwd}
+	out := filepath.Join(dir, "program")
+	if runtime.GOOS == "windows" {
+		out += ".exe"
+	}
+	b := &build{ctx: ctx, out: out, cwd: r.Cwd}
 	name, args := filepath.Base(r.Command[0]), r.Command[1:]
+	stem := strings.TrimSuffix(name, ".exe")
+	if runtime.GOOS == "windows" {
+		stem = strings.TrimSuffix(strings.ToLower(name), ".exe")
+	}
 	var err error
 	switch {
-	case strings.TrimSuffix(name, ".exe") == "dlv":
+	case stem == "dlv":
 		return b.core(args)
-	case strings.TrimSuffix(name, ".exe") != "go":
+	case stem != "go":
 		err = b.program(r.Command[0], args)
 	case len(args) > 0 && args[0] == "test":
 		err = b.test(args[1:])
@@ -110,24 +118,6 @@ func attach(ctx context.Context, arguments []byte) (map[string]any, error) {
 	}
 	config["substitutePath"] = b.sources
 	return config, nil
-}
-
-// programOf finds the file that a process runs.
-func programOf(ctx context.Context, pid int) (string, error) {
-	path := fmt.Sprintf("/proc/%d/exe", pid)
-	if runtime.GOOS == "linux" {
-		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("no process %d is running", pid)
-		} else if err != nil {
-			return "", fmt.Errorf("process %d belongs to someone else: %w", pid, err)
-		}
-		return path, nil
-	}
-	out, err := exec.CommandContext(ctx, "ps", "-o", "comm=", "-p", fmt.Sprint(pid)).Output()
-	if path = strings.TrimSpace(string(out)); err != nil || path == "" {
-		return "", fmt.Errorf("no process %d is running", pid)
-	}
-	return exec.LookPath(path)
 }
 
 // A build turns a command into a program for Delve.

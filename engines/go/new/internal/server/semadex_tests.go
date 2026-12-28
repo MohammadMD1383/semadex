@@ -568,6 +568,7 @@ func whatFailed(text, cwd string) (kept []string, path string, line int) {
 		if path != "" || outside(file) {
 			return
 		}
+		file = filepath.FromSlash(file)
 		if !filepath.IsAbs(file) {
 			file = filepath.Join(cwd, file)
 			if _, err := os.Stat(file); err != nil {
@@ -612,7 +613,7 @@ func whatFailed(text, cwd string) (kept []string, path string, line int) {
 						if at := strings.LastIndexByte(name, '('); at > 0 && !strings.HasPrefix(name, "created by") {
 							name = name[:at]
 						}
-						kept = append(kept, fmt.Sprintf("at %s  %s:%s", name, relative(cwd, m[1]), m[2]))
+						kept = append(kept, fmt.Sprintf("at %s  %s:%s", name, relative(cwd, filepath.FromSlash(m[1])), m[2]))
 					}
 					continue
 				}
@@ -620,7 +621,11 @@ func whatFailed(text, cwd string) (kept []string, path string, line int) {
 		} else if m := placeInText.FindStringSubmatch(l); m != nil {
 			take(m[1], m[2])
 		}
-		kept = append(kept, strings.ReplaceAll(l, cwd+string(filepath.Separator), ""))
+		l = strings.ReplaceAll(l, cwd+string(filepath.Separator), "")
+		if slashCwd := filepath.ToSlash(cwd) + "/"; slashCwd != cwd+string(filepath.Separator) {
+			l = strings.ReplaceAll(l, slashCwd, "")
+		}
+		kept = append(kept, l)
 	}
 	const most = 40
 	if len(kept) > most {

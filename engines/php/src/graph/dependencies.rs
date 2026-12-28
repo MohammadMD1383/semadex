@@ -122,7 +122,7 @@ impl Packages {
         for p in list.into_iter().flatten() {
             let Some(name) = p["name"].as_str() else { continue };
             let path = p["install-path"].as_str().map_or_else(|| vendor.join(name), |i| vendor.join("composer").join(i));
-            let full = path.canonicalize().unwrap_or(path);
+            let full = crate::process::canonical(&path);
             let loads = p["autoload"].as_object().is_some_and(|a| a.iter().any(|(k, v)| k != "exclude-from-classmap" && !v.as_object().is_some_and(|o| o.is_empty())));
             // Others only run a tool, stand in for a part of PHP, or are part of this repository.
             let plain = !matches!(p["type"].as_str(), Some("metapackage" | "composer-plugin" | "project" | "composer-installer"));
@@ -156,8 +156,7 @@ impl Packages {
     }
 
     fn of_file(&self, file: &Path) -> Option<&str> {
-        let full = file.canonicalize();
-        let full = full.as_deref().unwrap_or(file);
+        let full = crate::process::canonical(file);
         self.folders.iter().find(|(f, _)| full.starts_with(f)).map(|(_, n)| n.as_str())
     }
 }
@@ -353,7 +352,7 @@ impl Project {
 
     fn place(&self, u: &Use) -> String {
         let f = &self.files[u.file].path;
-        format!("{}:{}", f.strip_prefix(&self.root).unwrap_or(f).display(), u.line)
+        format!("{}:{}", crate::process::slash(f.strip_prefix(&self.root).unwrap_or(f)), u.line)
     }
 
     fn depth(&self, asked: &Asked) -> usize {
@@ -534,7 +533,7 @@ impl Project {
 
     /// One namespace, file or folder against all the rest.
     fn about(&self, asked: &Asked, about: &str, cwd: &Path) -> Result<Value, String> {
-        let path = cwd.join(about).canonicalize().ok();
+        let path = crate::process::try_canonical(&cwd.join(about)).ok();
         let name: Vec<&str> = about.trim_matches('\\').split('\\').collect();
         let within = |group: &[String]| group.len() >= name.len() && group.iter().zip(&name).all(|(a, b)| a.eq_ignore_ascii_case(b));
         let inside: Vec<bool> = self.files.iter().map(|f| path.as_ref().map_or_else(|| within(&f.group), |p| f.path.starts_with(p))).collect();

@@ -164,7 +164,7 @@ func (g *guards) variable(text string) string {
 // setElsewhere reports whether a function of the package gives a global variable its value, such as
 // one that a program calls when it starts.
 func (g *guards) setElsewhere(path, name string) bool {
-	files, _ := filepath.Glob(filepath.Join(filepath.Dir(path), "*.go"))
+	files, _ := filepath.Glob(filepath.Join(filepath.Dir(filepath.FromSlash(path)), "*.go"))
 	for _, p := range files {
 		f := g.file(filepath.ToSlash(p))
 		if f == nil || strings.HasSuffix(p, "_test.go") {

@@ -63,7 +63,14 @@ pub fn install(root: &Path) -> Option<&'static str> {
     write("phpunit.xml", "<phpunit bootstrap=\"vendor/autoload.php\"><testsuites><testsuite name=\"all\"><directory>tests</directory></testsuite></testsuites></phpunit>\n");
     write("src/Cart.php", CART);
     write("tests/CartTest.php", if pest { PEST } else { PHPUNIT });
-    let installed = Command::new("composer").args(["require", "--dev", "--no-interaction", "--quiet", &package]).current_dir(root).env("XDEBUG_MODE", "off").status();
+    let mut composer = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "composer"]);
+        c
+    } else {
+        Command::new("composer")
+    };
+    let installed = composer.args(["require", "--dev", "--no-interaction", "--quiet", &package]).current_dir(root).env("XDEBUG_MODE", "off").status();
     assert!(installed.unwrap().success(), "{package} was not installed");
     Some(if pest { "vendor/bin/pest" } else { "vendor/bin/phpunit" })
 }

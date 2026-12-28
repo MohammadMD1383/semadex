@@ -162,9 +162,20 @@ func project(t *testing.T) string {
 	return dir
 }
 
+func exe(path string) string {
+	if runtime.GOOS == "windows" {
+		return path + ".exe"
+	}
+	return path
+}
+
 func TestLaunch(t *testing.T) {
 	dir := project(t)
 	t.Chdir(dir) // so that it comes back
+	nonGoCmd, nonGoErr := "sh -c true", "`sh` is not a Go program"
+	if runtime.GOOS == "windows" {
+		nonGoCmd, nonGoErr = "cmd /c exit 0", "`cmd` is not a Go program"
+	}
 	for _, test := range []struct {
 		command string
 		args    []string
@@ -174,10 +185,10 @@ func TestLaunch(t *testing.T) {
 		{"go test -test.short=false -tags x ./other -args a -v", []string{"-test.timeout=0", "-test.paniconexit0", "-test.short=false", "a", "-v"}, ""},
 		{"go test ./...", nil, "only one package can be debugged at a time, and these have such tests: example.com/m/other, example.com/m/shop"},
 		{"go test ./shop -run Nope", nil, "no test matches `Nope` in this package"},
-		{"go run ./broken", nil, "broken/main.go:3:15: undefined: missing"},
+		{"go run ./broken", nil, filepath.FromSlash("broken/main.go:3:15: undefined: missing")},
 		{"go run example.com/tool@latest", nil, "not part of this project"},
 		{"go vet ./...", nil, "`go test` and `go run` can be debugged"},
-		{"sh -c true", nil, "`sh` is not a Go program"},
+		{nonGoCmd, nil, nonGoErr},
 	} {
 		arguments, _ := json.Marshal(request{Command: strings.Fields(test.command), Cwd: dir})
 		config, err := launch(context.Background(), t.TempDir(), arguments)
@@ -286,7 +297,7 @@ func begin(t *testing.T, program, dir, how string, arguments map[string]any, bre
 }
 
 func TestSession(t *testing.T) {
-	program := filepath.Join(t.TempDir(), "semadex-go-debug")
+	program := exe(filepath.Join(t.TempDir(), "semadex-go-debug"))
 	if out, err := exec.Command("go", "build", "-o", program, ".").CombinedOutput(); err != nil {
 		t.Fatalf("%s", out)
 	}
@@ -354,6 +365,9 @@ func TestSession(t *testing.T) {
 		}
 	})
 	t.Run("core", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("core dump generation in this test is Linux-specific")
+		}
 		build := exec.Command("go", "test", "-c", "-gcflags=all=-N -l", "-o", "shop.exe", "./shop")
 		build.Dir = dir
 		if out, err := build.CombinedOutput(); err != nil {
@@ -363,7 +377,7 @@ func TestSession(t *testing.T) {
 		crash.Dir, crash.Env = dir, append(os.Environ(), "GOTRACEBACK=crash")
 		crash.Run()
 		left, _ := filepath.Glob(filepath.Join(dir, "core*"))
-		if len(left) == 0 || runtime.GOOS != "linux" {
+		if len(left) == 0 {
 			t.Skip("this system keeps no core file there")
 		}
 		c := start(t, program, dir, "dlv core ./shop.exe "+left[0])
@@ -398,7 +412,7 @@ func TestSession(t *testing.T) {
 	})
 	t.Run("input", func(t *testing.T) {
 		c := start(t, program, dir, "go run ./reads")
-		if r := c.until("output"); r["output"] != "0 <nil>\n" {
+		if r := c.until("output"); strings.ReplaceAll(fmt.Sprint(r["output"]), "\r\n", "\n") != "0 <nil>\n" {
 			t.Error(r)
 		}
 		if r := c.until("exited"); r["exitCode"] != 0.0 {
@@ -406,7 +420,7 @@ func TestSession(t *testing.T) {
 		}
 	})
 	t.Run("attach", func(t *testing.T) {
-		server := filepath.Join(t.TempDir(), "server")
+		server := exe(filepath.Join(t.TempDir(), "server"))
 		build := exec.Command("go", "build", "-trimpath", "-gcflags=all=-N -l", "-o", server, "./server")
 		build.Dir = dir
 		if out, err := build.CombinedOutput(); err != nil {
@@ -436,13 +450,17 @@ func TestSession(t *testing.T) {
 		}
 		// It goes on after we leave.
 		c.ask("disconnect", map[string]any{"terminateDebuggee": false})
-		if line, err := bufio.NewReader(said).ReadString('\n'); err != nil || line != "3\n" {
+		if line, err := bufio.NewReader(said).ReadString('\n'); err != nil || strings.TrimRight(line, "\r\n") != "3" {
 			t.Errorf("%q, %v", line, err)
+		}
+		otherPID := 1
+		if runtime.GOOS == "windows" {
+			otherPID = 4
 		}
 		for _, bad := range []struct {
 			pid int
 			why string
-		}{{os.Getpid() + 1<<22, "is running"}, {1, ""}} {
+		}{{os.Getpid() + 1<<22, "is running"}, {otherPID, ""}} {
 			if _, err := attach(t.Context(), fmt.Appendf(nil, `{"pid": %d, "cwd": %q}`, bad.pid, dir)); err == nil || !strings.Contains(err.Error(), bad.why) {
 				t.Errorf("%d: %v", bad.pid, err)
 			}

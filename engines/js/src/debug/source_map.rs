@@ -28,13 +28,24 @@ impl SourceMap {
             let text = inline(kind, data)?;
             return SourceMap::in_folder(&text, folder);
         }
-        let file = normal(&folder.join(percent(url.strip_prefix("file://").unwrap_or(url))));
+        let target = if url.starts_with("file://") {
+            crate::text::path_of(url)?
+        } else {
+            folder.join(percent(url))
+        };
+        let file = normal(&target);
         SourceMap::in_folder(&std::fs::read_to_string(&file).ok()?, file.parent()?)
     }
 
     /// Reads a map that belongs to a file in this folder.
     pub fn in_folder(text: &str, folder: &Path) -> Option<SourceMap> {
-        SourceMap::parse(text, |root, s, _| normal(&folder.join(root).join(percent(s.strip_prefix("file://").unwrap_or(s)))))
+        SourceMap::parse(text, |root, s, _| {
+            if let Some(p) = s.starts_with("file://").then(|| crate::text::path_of(s)).flatten() {
+                normal(&p)
+            } else {
+                normal(&folder.join(root).join(percent(s)))
+            }
+        })
     }
 
     /// `file` finds a source by the map's `sourceRoot`, the name the map gives it, and its text.

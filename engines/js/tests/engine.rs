@@ -5,6 +5,80 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+fn clean_canonical(p: &std::path::Path) -> PathBuf {
+    let p = p.canonicalize().unwrap();
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p
+}
+
+fn to_uri(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let mut out = String::from("file://");
+    let b = s.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/' {
+        out.push('/');
+        out.push(b[0].to_ascii_uppercase() as char);
+        out.push(':');
+        for byte in s[2..].bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'.' | b'_' | b'~' => out.push(byte as char),
+                _ => out.push_str(&format!("%{byte:02X}")),
+            }
+        }
+    } else {
+        for byte in s.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'.' | b'_' | b'~' => out.push(byte as char),
+                _ => out.push_str(&format!("%{byte:02X}")),
+            }
+        }
+    }
+    out
+}
+
+fn from_uri(uri: &str) -> PathBuf {
+    let raw = uri.strip_prefix("file://").unwrap_or(uri).as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let hex = (raw[i] == b'%').then(|| raw.get(i + 1..i + 3)).flatten();
+        match hex.and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()) {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(raw[i]);
+                i += 1;
+            }
+        }
+    }
+    let s = String::from_utf8(out).unwrap();
+    let b = s.as_bytes();
+    if b.len() >= 4 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' && b[3] == b'/' {
+        return PathBuf::from(&s[1..]);
+    }
+    PathBuf::from(s)
+}
+
+fn link_dir(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return;
+        }
+        assert!(Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).status().unwrap().success());
+    }
+}
+
 struct Engine {
     child: Child,
     stdin: ChildStdin,
@@ -18,7 +92,7 @@ struct Engine {
 impl Engine {
     fn on(files: &[(&str, &str)]) -> Engine {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = clean_canonical(dir.path());
         for (name, text) in files {
             let p = root.join(name);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -36,7 +110,7 @@ impl Engine {
             .unwrap();
         let (stdin, stdout) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
         let mut e = Engine { child, stdin, stdout, root, next: 1, messages: Vec::new(), _dir: dir };
-        let uri = format!("file://{}", e.root.display());
+        let uri = to_uri(&e.root);
         let r = e.ask("initialize", json!({"processId": null, "rootUri": uri, "workspaceFolders": [{"uri": uri, "name": "x"}],
             "capabilities": {"workspace": {"workspaceEdit": {"documentChanges": true}},
                 "textDocument": {"documentSymbol": {"hierarchicalDocumentSymbolSupport": true}}}}));
@@ -88,7 +162,11 @@ impl Engine {
     }
 
     fn uri(&self, file: &str) -> String {
-        format!("file://{}", self.root.join(file).display())
+        if file.is_empty() {
+            format!("{}/", to_uri(&self.root))
+        } else {
+            to_uri(&self.root.join(file))
+        }
     }
 
     fn open(&mut self, file: &str) {
@@ -264,7 +342,7 @@ fn declarations_of_the_language_are_files() {
     let r = e.at("textDocument/definition", "a.ts", "flatMap", json!({}));
     let r = if r.is_array() { r[0].clone() } else { r };
     let uri = r["uri"].as_str().or(r["targetUri"].as_str()).unwrap();
-    let text = std::fs::read_to_string(uri.trim_start_matches("file://")).unwrap();
+    let text = std::fs::read_to_string(from_uri(uri)).unwrap();
     assert!(text.contains("flatMap<"), "{uri}");
 }
 
@@ -484,13 +562,19 @@ fn commonjs_exports_are_followed_into_other_files() {
 
 #[test]
 fn a_configured_formatter_is_used_or_asked_for() {
-    let mut e = Engine::on(&[
-        ("package.json", r#"{"prettier": {}}"#),
-        ("node_modules/.bin/prettier", "#!/bin/sh\ntr a-z A-Z\n"),
-        ("x.ts", "let a\n"),
-    ]);
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(e.root.join("node_modules/.bin/prettier"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    let (bin, body) = ("node_modules/.bin/prettier", "#!/bin/sh\ntr a-z A-Z\n");
+    #[cfg(windows)]
+    let (bin, body) = (
+        "node_modules/.bin/prettier.cmd",
+        "@echo off\r\nnode -e \"process.stdin.on('data',d=>process.stdout.write(d.toString().toUpperCase()))\"\r\n",
+    );
+    let mut e = Engine::on(&[("package.json", r#"{"prettier": {}}"#), (bin, body), ("x.ts", "let a\n")]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(e.root.join(bin), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let r = e.at("textDocument/formatting", "x.ts", "a", json!({"options": {"tabSize": 2, "insertSpaces": true}}));
     assert_eq!(r[0]["newText"], "LET A\n");
 }
@@ -2705,8 +2789,8 @@ fn packages_of_yarn_plug_n_play() {
         "c.ts Type 'string' is not assignable to type 'number'.",
     ]);
     let r = e.at("textDocument/definition", "a/x.ts", "p.two", json!({}));
-    let file = r[0]["uri"].as_str().or(r[0]["targetUri"].as_str()).unwrap().trim_start_matches("file://");
-    assert!(file.ends_with("/node_modules/plugin/p.d.ts") && std::fs::read_to_string(file).unwrap().contains("Peer"), "{file}");
+    let file = from_uri(r[0]["uri"].as_str().or(r[0]["targetUri"].as_str()).unwrap());
+    assert!(file.to_string_lossy().replace('\\', "/").ends_with("/node_modules/plugin/p.d.ts") && std::fs::read_to_string(&file).unwrap().contains("Peer"), "{file:?}");
     // `yarn add late` in `a`.
     std::fs::write(e.root.join(".pnp.cjs"), plug_n_play(r#", ["late", "npm:1"]"#)).unwrap();
     assert_eq!(errors(&mut e).len(), 2);
@@ -2786,8 +2870,8 @@ export const all: [0, 0, 0, 0, 0, 0, 0, 0, 0] = [join('a'), same('a'), n, p, sub
     assert_eq!(found, wanted);
     // To a file that a person can open, too.
     let r = e.at("textDocument/definition", "src/a.ts", "join('a'), same", json!({}));
-    let file = r[0]["uri"].as_str().or(r[0]["targetUri"].as_str()).unwrap().trim_start_matches("file://").replace("%40", "@");
-    assert!(file.ends_with("/https/jsr.io/@s/path/1.2.0/src/join.ts") && std::path::Path::new(&file).is_file(), "{file}");
+    let file = from_uri(r[0]["uri"].as_str().or(r[0]["targetUri"].as_str()).unwrap());
+    assert!(file.to_string_lossy().replace('\\', "/").ends_with("/https/jsr.io/@s/path/1.2.0/src/join.ts") && file.is_file(), "{file:?}");
     // Who uses the package goes on using its name, and what has the path gets the new one with its ending.
     let edit = e.ask("workspace/willRenameFiles", json!({"files": [{"oldUri": e.uri("member/more.ts"), "newUri": e.uri("member/less.ts")}]}));
     let mut texts: Vec<(&str, &str)> = edit["documentChanges"].as_array().unwrap().iter().flat_map(|d| d["edits"].as_array().unwrap().iter().map(|x| (d["textDocument"]["uri"].as_str().unwrap().rsplit('/').next().unwrap(), x["newText"].as_str().unwrap()))).collect();
@@ -3029,7 +3113,7 @@ fn packages_that_are_not_there_are_said_once() {
         ("sample/b.ts", "import { on } from 'gone'\nimport { nothing } from './c'\nconst t: string = 1\nexport { on, nothing, t }\n"),
         ("sample/c.ts", "export {}\n"),
     ]);
-    std::os::unix::fs::symlink(e.root.join("near"), e.root.join("node_modules/near")).unwrap();
+    link_dir(&e.root.join("near"), &e.root.join("node_modules/near"));
     let r = e.ask("workspace/diagnostic", json!({"previousResultIds": []}));
     let of = |f: &str| -> Vec<String> {
         let all = r["items"].as_array().unwrap().iter().filter(|i| i["uri"].as_str().unwrap().ends_with(f)).flat_map(|i| i["items"].as_array().unwrap().clone());
@@ -3060,7 +3144,7 @@ fn a_package_that_is_not_built_is_read_from_its_sources() {
         ("app/tsconfig.json", r#"{"extends": "./.tool/tsconfig.json"}"#),
         ("app/c.ts", "import { x } from '$lib/x';\nexport const y = defineX(x);\n"),
     ]);
-    std::os::unix::fs::symlink(e.root.join("near"), e.root.join("node_modules/near")).unwrap();
+    link_dir(&e.root.join("near"), &e.root.join("node_modules/near"));
     let r = e.ask("workspace/diagnostic", json!({"previousResultIds": []}));
     let mut all: Vec<String> = Vec::new();
     for i in r["items"].as_array().unwrap() {
@@ -3798,23 +3882,42 @@ fn flow_verify_runs_flow_binary_or_notes_when_missing() {
     assert!(notes.iter().any(|n| n.as_str().unwrap_or("").contains("Flow is not installed")), "expected note about missing flow binary: {v}");
 
     // With a local `node_modules/.bin/flow` script emitting `flow check --json` output, verify reports the problems.
-    #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let mut e = Engine::on(&[
             (".flowconfig", "[options]\n"),
             ("package.json", "{}"),
             ("src/a.js", "// @flow\nexport const n: number = 'bad';\n"),
         ]);
-        let bin = e.root.join("node_modules/.bin/flow");
-        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
         let target = e.root.join("src/a.js");
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' '{{\"passed\":false,\"errors\":[{{\"level\":\"error\",\"message\":[{{\"descr\":\"Cannot assign string to n because string is incompatible with number.\",\"path\":\"{}\",\"line\":2,\"start\":26}}]}}]}}'\nexit 2\n",
-            target.display()
-        );
-        std::fs::write(&bin, script).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let payload = json!({
+            "passed": false,
+            "errors": [{
+                "level": "error",
+                "message": [{
+                    "descr": "Cannot assign string to n because string is incompatible with number.",
+                    "path": target.to_string_lossy(),
+                    "line": 2,
+                    "start": 26
+                }]
+            }]
+        })
+        .to_string();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = e.root.join("node_modules/.bin/flow");
+            std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            std::fs::write(&bin, format!("#!/bin/sh\nprintf '%s\\n' '{payload}'\nexit 2\n")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let bin = e.root.join("node_modules/.bin/flow.cmd");
+            let data = e.root.join("flow-out.json");
+            std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            std::fs::write(&data, &payload).unwrap();
+            std::fs::write(&bin, format!("@echo off\r\ntype \"{}\"\r\nexit /b 2\r\n", data.display())).unwrap();
+        }
         let cwd = e.root.display().to_string();
         let v = e.ask("semadex/task", json!({"task": "verify", "args": [], "cwd": cwd}));
         assert_eq!(v["ok"], json!(false), "{v}");

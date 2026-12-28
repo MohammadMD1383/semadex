@@ -15,6 +15,7 @@ import (
 	"go/types"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -396,7 +397,7 @@ func (f *changeFile) dropImports(src []byte) []byte {
 
 // show names a file as the user knows it.
 func (c *changeSet) show(uri protocol.DocumentURI) string {
-	return strings.TrimPrefix(uri.Path(), c.snapshot.Folder().Path()+"/")
+	return filepath.ToSlash(strings.TrimPrefix(uri.Path(), c.snapshot.Folder().Path()+string(filepath.Separator)))
 }
 
 func (c *changeSet) at(f *changeFile, pos token.Pos) string {
@@ -736,7 +737,7 @@ func newErrors(ctx context.Context, snapshot *cache.Snapshot, contents map[proto
 		if line != "" {
 			line = ", where it would say `" + line + "`"
 		}
-		out = append(out, fmt.Sprintf("%s (%s%s)", d.Message, strings.TrimPrefix(d.URI.Path(), root+"/"), line))
+		out = append(out, fmt.Sprintf("%s (%s%s)", d.Message, filepath.ToSlash(strings.TrimPrefix(d.URI.Path(), root+string(filepath.Separator))), line))
 	}
 	return out, nil
 }

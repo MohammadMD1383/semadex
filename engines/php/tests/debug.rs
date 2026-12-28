@@ -221,7 +221,7 @@ fn stops_steps_and_shows_values() {
     assert_eq!(d.go("stepIn", t), "step Cart->total:12");
     assert_eq!(d.eval(t, 1, "$cart->prices[1]"), Ok("4".into()), "in the calling function");
     assert_eq!(d.go("continue", t), "ended");
-    assert_eq!(d.output, "7\n");
+    assert_eq!(d.output.replace("\r\n", "\n"), "7\n");
 }
 
 #[test]
@@ -256,7 +256,7 @@ try {
     while d.output.is_empty() {
         d.next();
     }
-    assert_eq!(d.output, "caught\n");
+    assert_eq!(d.output.replace("\r\n", "\n"), "caught\n");
     assert_eq!(d.go("continue", t), "ended");
 }
 
@@ -271,7 +271,20 @@ fn follows_the_php_processes_it_starts() {
     assert_eq!(at, "breakpoint {main}:3");
     assert_eq!(d.eval(t, 0, "$n"), Ok("'5'".into()));
     assert_eq!(d.go("continue", t), "ended");
-    assert_eq!(d.output, "6");
+    assert_eq!(d.output.trim(), "6");
+}
+
+fn pid_running(pid: &str) -> bool {
+    #[cfg(unix)]
+    {
+        let alive = Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        alive && !std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z "))
+    }
+    #[cfg(windows)]
+    {
+        let out = Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH"]).output();
+        out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(pid))
+    }
 }
 
 #[test]
@@ -290,10 +303,9 @@ fn ends_the_program_with_the_debugger() {
     let text = json!({"type": "request", "seq": 99, "command": "disconnect"}).to_string();
     write!(d.to, "Content-Length: {}\r\n\r\n{text}", text.len()).unwrap();
     d.child.wait().unwrap();
-    let running = || Command::new("kill").args(["-0", &pid]).stderr(Stdio::null()).status().unwrap().success();
     let gone = (0..200).any(|_| {
         std::thread::sleep(Duration::from_millis(10));
-        !running() || std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z "))
+        !pid_running(pid.trim())
     });
     assert!(gone, "PHP goes on without its debugger");
 }

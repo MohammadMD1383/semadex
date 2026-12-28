@@ -30,6 +30,7 @@ mod node_types;
 mod outline;
 mod packages;
 mod overrides;
+mod platform;
 mod pnp;
 mod profile;
 mod projects;
@@ -767,7 +768,7 @@ impl Engine {
                     let name = source.get(at("start")..at("end")).and_then(|t| t.strip_prefix(quoted)?.strip_suffix(quoted));
                     // Without a name it is the compiler that wants a package, `tslib`.
                     let Some(name) = name else { return false };
-                    let package = package.strip_prefix(self.root()).unwrap_or(&package).display();
+                    let package = platform::slash(package.strip_prefix(self.root()).unwrap_or(&package));
                     (d["message"], d["code"]) = (json!(format!("Cannot find module '{name}': {package} does not list it")), json!(2307));
                     true
                 }
@@ -776,7 +777,7 @@ impl Engine {
             Some(2307 | 2882) => {
                 let message = d["message"].as_str().unwrap_or("");
                 if message.split('\'').nth(1).is_some_and(|name| deno::is_fetched(&file, name)) {
-                    let name = file.strip_prefix(self.root()).unwrap_or(&file).display();
+                    let name = platform::slash(file.strip_prefix(self.root()).unwrap_or(&file));
                     d["message"] = json!(format!("{message} `deno cache {name}` fetches what is missing."));
                 }
                 true
@@ -808,7 +809,7 @@ impl Engine {
         }
         // A file that every config leaves out is checked with options that the project never asked
         // for, so only some errors are certain.
-        let known = checks.and_then(|(_, project)| project).filter(|(p, _)| p.get_program().get_source_file(&file.to_string_lossy()).is_some());
+        let known = checks.and_then(|(_, project)| project).filter(|(p, _)| p.get_program().get_source_file(&platform::slash(&file)).is_some());
         let config = match known {
             Some((_, config)) => config.to_owned(),
             None => PathBuf::from(self.ask("custom/projectInfo", json!({"textDocument": p["textDocument"]}))?["configFilePath"].as_str().unwrap_or("")),
@@ -900,7 +901,7 @@ fn main() {
         in_: tsrs_lsp::to_reader(server_in),
         out: tsrs_lsp::to_writer(server_out),
         err: Box::new(std::io::stderr()),
-        cwd: std::env::current_dir().map_or("/".into(), |d| d.to_string_lossy().into_owned()),
+        cwd: std::env::current_dir().map_or("/".into(), |d| platform::slash(&d)),
         fs: Some(projects::file_system()),
         default_library_path: libraries::folder(),
         typings_location: String::new(),

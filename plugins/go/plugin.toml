@@ -140,13 +140,13 @@ problems = ['^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(
 [[task]]
 name = "verify"
 when = "go.work"
-command = ["sh", "-c", "go build -o /dev/null work && go vet work"]
+command = ["{plugin}/bin/semadex-go", "verify", "work"]
 problems = ['^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
 
 [[task]]
 name = "verify"
 when = "go.mod"
-command = ["sh", "-c", "go build -o /dev/null ./... && go vet ./..."]
+command = ["{plugin}/bin/semadex-go", "verify", "./..."]
 problems = ['^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
 
 # A project that Bazel builds and that has no go.mod.
@@ -275,7 +275,7 @@ problems = ['^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))
 name = "remove"
 when = "go.mod"
 about = "MODULE..: remove libraries that no code uses any more"
-command = ["sh", "-c", 'all=$*; for m do set -- "$@" "$m@none"; shift; done; go get "$@" && go mod tidy || exit; for m in $all; do if go list -m "$m" >/dev/null 2>&1; then echo "go: $m cannot be removed, something still needs it; \`semadex run why $m\` tells what"; e=1; fi; done; exit $e', "remove"]
+command = ["{plugin}/bin/semadex-go", "remove"]
 problems = ['^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
 
 [[task]]

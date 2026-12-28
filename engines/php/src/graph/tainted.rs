@@ -1159,7 +1159,7 @@ impl Graph {
 
     fn tell_tainted(&self, read: &[Read], found: &[Found], hidden: usize) -> Value {
         let line = |file: usize, at: u32| read[file].text.as_bytes()[..(at as usize).min(read[file].text.len())].iter().filter(|b| **b == b'\n').count() + 1;
-        let shown = |file: usize| self.files[file].strip_prefix(&self.root).unwrap_or(&self.files[file]).display().to_string();
+        let shown = |file: usize| crate::process::slash(self.files[file].strip_prefix(&self.root).unwrap_or(&self.files[file]));
         let code = |file: usize, n: usize| {
             let l = read[file].text.lines().nth(n - 1).unwrap_or("").trim();
             if l.chars().count() > 110 { format!("{}…", l.chars().take(109).collect::<String>()) } else { l.to_owned() }

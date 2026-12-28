@@ -209,9 +209,12 @@ struct Ran {
 fn execute(mut c: Command, limit: Duration) -> Result<Ran, Value> {
     let name = c.get_program().to_string_lossy().into_owned();
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+    crate::platform::isolate(&mut c);
+    let job = crate::platform::Job::new();
     let mut child = c.spawn().map_err(|e| failure(format!("{name}: {e}")))?;
+    if let Some(j) = &job {
+        j.assign(&child);
+    }
     let read = |mut from: Box<dyn Read + Send>| {
         std::thread::spawn(move || {
             // All is read, so that the program can go on, and the end is kept.
@@ -228,12 +231,17 @@ fn execute(mut c: Command, limit: Duration) -> Result<Ran, Value> {
     let out = read(Box::new(child.stdout.take().expect("piped")));
     let err = read(Box::new(child.stderr.take().expect("piped")));
     let begin = Instant::now();
+    #[cfg(unix)]
     let group = -(child.id() as i32);
-    let signal = |what: i32| {
-        // SAFETY: the group was made for this program and what it starts.
+    let terminate = |hard: bool| {
         #[cfg(unix)]
+        // SAFETY: the group was made for this program and what it starts.
         unsafe {
-            libc::kill(group, what);
+            libc::kill(group, if hard { libc::SIGKILL } else { libc::SIGTERM });
+        }
+        #[cfg(windows)]
+        if hard && let Some(j) = &job {
+            j.terminate();
         }
     };
     let mut asked = false;
@@ -242,16 +250,19 @@ fn execute(mut c: Command, limit: Duration) -> Result<Ran, Value> {
         status = child.try_wait().map_err(|e| failure(e.to_string()))?;
         seconds = begin.elapsed().as_secs_f64();
         if begin.elapsed() > limit + Duration::from_secs(5) {
-            signal(libc::SIGKILL);
+            terminate(true);
+            let _ = child.kill();
             status = child.wait().ok();
         } else if begin.elapsed() > limit && !asked {
-            signal(libc::SIGTERM);
+            terminate(false);
             asked = true;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     // What it left running would keep the pipes open.
-    signal(libc::SIGKILL);
+    terminate(true);
+    #[cfg(windows)]
+    drop(job);
     let output = format!("{}\n{}", out.join().unwrap_or_default().trim(), err.join().unwrap_or_default().trim());
     Ok(Ran { output, code: status.and_then(|s| s.code()), stopped: asked, seconds })
 }
@@ -263,15 +274,15 @@ fn program(e: &Engine, cwd: &Path, words: &[&str]) -> Result<Command, Value> {
     let text = |d: &Path| std::fs::read_to_string(d.join("package.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
     let mut c = if file.is_file() && file.extension().is_some() {
         let deno = file.ancestors().take_while(|d| d.starts_with(e.root())).any(|d| crate::deno::config_in(d).is_some() && text(d).is_none());
-        let mut c = Command::new(if deno { "deno" } else { "node" });
+        let mut c = crate::platform::command(if deno { "deno" } else { "node" });
         c.args(deno.then_some(["run", "--allow-all"]).into_iter().flatten()).arg(&file);
         c
     } else if cwd.ancestors().find_map(text).is_some_and(|p| p["scripts"].get(first).is_some()) {
-        let mut c = Command::new("npm");
+        let mut c = crate::platform::command("npm");
         c.args(["run", first, "--"]);
         c
     } else {
-        pnp::program(e.root(), cwd, first).unwrap_or_else(|| Command::new(first))
+        pnp::program(e.root(), cwd, first).unwrap_or_else(|| crate::platform::command(first))
     };
     c.args(rest).current_dir(cwd);
     Ok(c)
@@ -283,13 +294,14 @@ fn measured(c: &mut Command, dir: &Path, limit: Duration) -> Result<(), Value> {
     std::fs::write(&hook, HOOK).map_err(|e| failure(format!("{}: {e}", hook.display())))?;
     let before = |n: &str| std::env::var(n).unwrap_or_default();
     c.env("SEMADEX_PROFILE", dir).env("SEMADEX_PROFILE_SECONDS", limit.as_secs().to_string());
-    c.env("NODE_OPTIONS", format!("{} --require \"{}\"", before("NODE_OPTIONS"), hook.display()).trim());
+    c.env("NODE_OPTIONS", format!("{} --require \"{}\"", before("NODE_OPTIONS"), crate::platform::node_options_path(&hook)).trim());
     c.env("BUN_OPTIONS", format!("{} --cpu-prof --cpu-prof-dir={}", before("BUN_OPTIONS"), dir.display()).trim());
     // Deno takes no options from its environment.
-    if c.get_program() == "deno" {
+    let is_deno = Path::new(c.get_program()).file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("deno"));
+    if is_deno {
         let args: Vec<_> = c.get_args().map(ToOwned::to_owned).collect();
         let at = args.iter().position(|a| a == "run").map_or(0, |i| i + 1);
-        let mut d = Command::new("deno");
+        let mut d = crate::platform::command("deno");
         d.args(&args[..at]).arg("--cpu-prof").arg(format!("--cpu-prof-dir={}", dir.display())).args(&args[at..]);
         d.current_dir(c.get_current_dir().unwrap_or(Path::new(".")));
         *c = d;
@@ -299,12 +311,14 @@ fn measured(c: &mut Command, dir: &Path, limit: Duration) -> Result<(), Value> {
 
 /// The source maps of what Deno made JavaScript of. It keeps that in a folder, with the map at the end.
 fn deno_maps(p: &Samples) -> HashMap<String, String> {
-    let out = Command::new("deno").args(["info", "--json"]).stdin(Stdio::null()).output();
+    let out = crate::platform::command("deno").args(["info", "--json"]).stdin(Stdio::null()).output();
     let info: Value = out.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default();
     let Some(made) = info["typescriptCache"].as_str().map(|d| Path::new(d).join("file")) else { return HashMap::new() };
     let one = |url: &str| {
         let file = v8::file(url)?;
-        let text = std::fs::read_to_string(made.join(format!("{}.js", file.strip_prefix("/").ok()?.display()))).ok()?;
+        let rel = crate::platform::slash(&file).replace(':', "");
+        let rel = rel.trim_start_matches('/');
+        let text = std::fs::read_to_string(made.join(format!("{rel}.js"))).ok()?;
         Some((url.to_owned(), text.rsplit_once("//# sourceMappingURL=")?.1.lines().next()?.to_owned()))
     };
     let urls: std::collections::HashSet<&str> = p.nodes.iter().map(|n| n.call_frame.url.as_str()).collect();
@@ -330,7 +344,7 @@ pub fn run(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
         let mut near = cwd.to_owned();
         let (mut files, mut flags) = (Vec::new(), Vec::new());
         for a in &words[1..] {
-            match cwd.join(a).canonicalize() {
+            match crate::platform::canonical(&cwd.join(a)) {
                 Ok(p) if !a.starts_with('-') => {
                     near.clone_from(&p);
                     files.push(p);
@@ -352,7 +366,7 @@ pub fn run(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
         execute(c, limit)
     } else {
         let mut c = program(e, cwd, words)?;
-        of_deno = c.get_program() == "deno";
+        of_deno = Path::new(c.get_program()).file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("deno"));
         measured(&mut c, &dir, limit)?;
         execute(c, limit)
     };
@@ -388,11 +402,17 @@ fn tempdir() -> Result<PathBuf, Value> {
 }
 
 fn told(root: &Path, seen: &Seen, ran: &Ran, asked: Option<u64>) -> Value {
-    let own = |f: &str| Path::new(f).starts_with(root) && !f.contains("/node_modules/");
+    let own = |f: &str| {
+        let s = crate::platform::slash(Path::new(f));
+        Path::new(f).starts_with(root) && !s.contains("/node_modules/")
+    };
     let short = |f: &str| -> String {
+        let s = crate::platform::slash(Path::new(f));
         // The name of the package is enough of a path in node_modules.
-        let f = f.rsplit_once("/node_modules/").map_or(f, |(_, r)| r);
-        Path::new(f).strip_prefix(root).map_or_else(|_| f.to_owned(), |p| p.display().to_string())
+        if let Some((_, r)) = s.rsplit_once("/node_modules/") {
+            return r.to_owned();
+        }
+        Path::new(f).strip_prefix(root).map_or_else(|_| s, crate::platform::slash)
     };
     let share = |t: u64| format!("{:>5.1}%", t as f64 * 100.0 / seen.total.max(1) as f64);
     let ms = |t: u64| (t as f64 / 100.0).round() / 10.0;

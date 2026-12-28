@@ -267,10 +267,16 @@ fn split(text: &str) -> (String, String) {
 fn frames(stack: &str) -> Vec<(PathBuf, usize)> {
     let one = |l: &str| {
         let l = l.trim().trim_end_matches(')');
-        let place = l.rsplit(['(', ' ']).next()?.trim_start_matches("file://");
-        let mut parts = place.rsplitn(3, ':');
+        let raw = l.rsplit(['(', ' ']).next()?;
+        let mut parts = raw.rsplitn(3, ':');
         let (_, line, file) = (parts.next()?.parse::<usize>().ok()?, parts.next()?.parse().ok()?, parts.next()?);
-        Some((PathBuf::from(file.split('?').next().unwrap_or(file)), line))
+        let file = file.split('?').next().unwrap_or(file);
+        let path = if file.starts_with("file://") {
+            crate::text::path_of(file)?
+        } else {
+            PathBuf::from(file)
+        };
+        Some((path, line))
     };
     stack.lines().filter_map(one).collect()
 }
@@ -374,7 +380,13 @@ fn from_node(text: &str) -> Results {
 fn from_deno(xml: &str, printed: &str, dir: &Path) -> Results {
     let text = |t: &str| ["&lt;<", "&gt;>", "&quot;\"", "&apos;'", "&#39;'", "&amp;&"].iter().fold(t.to_owned(), |t, r| t.replace(&r[..r.len() - 1], &r[r.len() - 1..]));
     let value = |tag: &str, name: &str| tag.split_once(&format!(" {name}=\"")).and_then(|(_, r)| r.split_once('"')).map(|(v, _)| text(v)).unwrap_or_default();
-    let path = |p: &str| dir.join(p.trim_start_matches("file://").trim_start_matches("./"));
+    let path = |p: &str| {
+        if p.starts_with("file://") {
+            crate::text::path_of(p).unwrap_or_else(|| dir.join(p))
+        } else {
+            dir.join(p.trim_start_matches("./"))
+        }
+    };
     let mut out = Results::default();
     // The steps of a test can be listed under the library that made them.
     let mut of: BTreeMap<String, PathBuf> = BTreeMap::new();
@@ -445,8 +457,8 @@ pub struct Ran {
 
 fn runs(root: &Path, r: &Runner) -> Result<Command, Value> {
     Ok(match r.kind {
-        Kind::Node => Command::new("node"),
-        Kind::Deno => Command::new("deno"),
+        Kind::Node => crate::platform::command("node"),
+        Kind::Deno => crate::platform::command("deno"),
         k => pnp::program(root, &r.dir, k.name()).ok_or_else(|| failure(format!("{} is not installed; `semadex run install` does it", k.name())))?,
     })
 }
@@ -476,12 +488,13 @@ pub fn execute(root: &Path, r: &Runner, files: &[PathBuf], pattern: Option<&str>
     if r.kind == Kind::Node {
         std::fs::write(&reporter, NODE_REPORTER).map_err(|e| failure(format!("{}: {e}", reporter.display())))?;
     }
+    let reporter_arg = if cfg!(windows) { crate::text::uri(&reporter) } else { reporter.display().to_string() };
     let mut c = runs(root, r)?;
     match r.kind {
         Kind::Vitest => c.args(["run", "--reporter=json", &format!("--outputFile={to}")]).args(&r.flags),
         Kind::Jest => c.args(["--json", &format!("--outputFile={to}")]).args(&r.flags),
         Kind::Mocha => c.args(["--reporter", "json", "--reporter-option", &format!("output={to}")]).args(&r.flags),
-        Kind::Node => c.args(["--test", &format!("--test-reporter={}", reporter.display()), &format!("--test-reporter-destination={to}")]).args(&r.flags),
+        Kind::Node => c.args(["--test", &format!("--test-reporter={reporter_arg}"), &format!("--test-reporter-destination={to}")]).args(&r.flags),
         Kind::Deno => c.args(["test", "--no-prompt", &format!("--junit-path={to}")]).args(&r.flags),
     };
     if let Some((d, of)) = counts {
@@ -523,9 +536,12 @@ pub fn execute(root: &Path, r: &Runner, files: &[PathBuf], pattern: Option<&str>
         c.env("NODE_OPTIONS", format!("{o} {before}").trim());
     }
     c.current_dir(&r.dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+    crate::platform::isolate(&mut c);
+    let job = crate::platform::Job::new();
     let mut child = c.spawn().map_err(|e| failure(format!("{}: {e}", r.kind.name())))?;
+    if let Some(j) = &job {
+        j.assign(&child);
+    }
     let read = |mut from: Box<dyn Read + Send>| {
         std::thread::spawn(move || {
             let mut all = Vec::new();
@@ -546,12 +562,17 @@ pub fn execute(root: &Path, r: &Runner, files: &[PathBuf], pattern: Option<&str>
             unsafe {
                 libc::kill(-(child.id() as i32), libc::SIGKILL);
             }
+            if let Some(j) = &job {
+                j.terminate();
+            }
             let _ = child.kill();
             let _ = child.wait();
             break None;
         }
-        std::thread::sleep(Duration::from_millis(30));
+        std::thread::sleep(Duration::from_millis(20));
     };
+    #[cfg(windows)]
+    drop(job);
     let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
     let text = std::fs::read_to_string(&report).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&dir);

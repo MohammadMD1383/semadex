@@ -69,7 +69,7 @@ pub fn with_project_tool(e: &Engine, uri: &str) -> Option<Result<Value, Value>> 
 fn run(tool: &Tool, root: &Path, file: &Path, content: &str) -> Result<String, String> {
     let name = tool.name;
     let dir = file.parent().unwrap_or(Path::new("/"));
-    let own = || (name == "deno").then(|| std::process::Command::new(name));
+    let own = || (name == "deno").then(|| crate::platform::command(name));
     let mut program = own().or_else(|| crate::pnp::program(root, dir, name))
         .ok_or_else(|| format!("this project formats with {name}, which is not installed; install its packages first"))?;
     let mut child = program

@@ -86,8 +86,19 @@ pub fn encoded(code: &str) -> String {
 /// A path as the URL Xdebug knows it by, and back.
 pub fn url(path: &str) -> String {
     let mut out = String::from("file://");
-    for b in path.bytes() {
-        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+    let normalized;
+    let body = if path.as_bytes().get(1) == Some(&b':') && path.as_bytes()[0].is_ascii_alphabetic() {
+        normalized = format!("/{}", path.replace('\\', "/"));
+        &normalized
+    } else if let Some(unc) = path.strip_prefix(r"\\") {
+        normalized = unc.replace('\\', "/");
+        &normalized
+    } else {
+        path
+    };
+    let drive_colon = body.as_bytes().first() == Some(&b'/') && body.as_bytes().get(2) == Some(&b':') && body.as_bytes()[1].is_ascii_alphabetic();
+    for (idx, b) in body.bytes().enumerate() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) || (drive_colon && idx == 2 && b == b':') {
             out.push(b as char);
         } else {
             out.push_str(&format!("%{b:02X}"));
@@ -113,7 +124,19 @@ pub fn path(url: &str) -> Option<String> {
             }
         }
     }
-    Some(String::from_utf8_lossy(&out).into_owned())
+    let decoded = String::from_utf8_lossy(&out).into_owned();
+    let decoded = decoded.strip_prefix("localhost").filter(|rest| rest.starts_with('/')).unwrap_or(&decoded);
+    if decoded.as_bytes().first() == Some(&b'/') && decoded.as_bytes().get(2) == Some(&b':') && decoded.as_bytes()[1].is_ascii_alphabetic() {
+        let mut p = decoded[1..].to_owned();
+        if let Some(first) = p.as_bytes().first().copied() {
+            p.replace_range(..1, &(first.to_ascii_uppercase() as char).to_string());
+        }
+        return Some(if cfg!(windows) { p.replace('/', "\\") } else { p });
+    }
+    if cfg!(windows) && !decoded.starts_with('/') && decoded.contains('/') {
+        return Some(format!(r"\\{}", decoded.replace('/', "\\")));
+    }
+    Some(decoded.to_owned())
 }
 
 /// The name of a variable, and nothing for one that has no value yet.
@@ -236,5 +259,9 @@ mod tests {
     fn a_path_survives_the_way_there_and_back() {
         let odd = "/tmp/my app/é%41.php";
         assert_eq!(path(&url(odd)).as_deref(), Some(odd));
+        let win_url = url(r"C:\my app\cart.php");
+        assert_eq!(win_url, "file:///C:/my%20app/cart.php");
+        let back = path(&win_url).unwrap();
+        assert!(back == r"C:\my app\cart.php" || back == "C:/my app/cart.php", "{back}");
     }
 }

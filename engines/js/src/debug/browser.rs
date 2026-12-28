@@ -10,13 +10,31 @@ const NAMES: [&str; 15] =
     ["browser", "google-chrome", "google-chrome-stable", "chrome", "chromium", "chromium-browser", "chrome-headless-shell", "msedge", "microsoft-edge", "brave-browser", "brave",
      "Google Chrome", "Chromium", "Microsoft Edge", "Brave Browser"];
 
-/// In folders of their own: Playwright's, Puppeteer's, and those of macOS.
-const IN_CACHE: [&str; 5] = ["chrome-linux64/chrome", "chrome-linux/chrome", "Chromium.app/Contents/MacOS/Chromium", "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing", "chrome"];
+/// In folders of their own: Playwright's, Puppeteer's, and those of macOS/Windows.
+const IN_CACHE: [&str; 8] = [
+    "chrome-linux64/chrome",
+    "chrome-linux/chrome",
+    "chrome-win64/chrome.exe",
+    "chrome-win/chrome.exe",
+    "chrome-win/headless_shell.exe",
+    "Chromium.app/Contents/MacOS/Chromium",
+    "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+    "chrome",
+];
+#[cfg(not(windows))]
 const ON_MACOS: [&str; 4] = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
     "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+];
+#[cfg(windows)]
+const ON_WINDOWS: [&str; 5] = [
+    r"Google\Chrome\Application\chrome.exe",
+    r"Chromium\Application\chrome.exe",
+    r"Microsoft\Edge\Application\msedge.exe",
+    r"BraveSoftware\Brave-Browser\Application\brave.exe",
+    r"Google\Chrome Beta\Application\chrome.exe",
 ];
 
 /// Folders that servers show as the root of a site.
@@ -30,7 +48,11 @@ pub struct Browser {
 }
 
 pub fn is_browser(program: &str) -> bool {
-    Path::new(program).file_name().and_then(|n| n.to_str()).is_some_and(|n| NAMES.contains(&n))
+    let stem = Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.strip_suffix(".exe").or_else(|| n.strip_suffix(".EXE")).unwrap_or(n));
+    stem.is_some_and(|n| NAMES.iter().any(|known| known.eq_ignore_ascii_case(n)))
 }
 
 /// The command of a browser that nobody sees, with a profile of its own that goes with it.
@@ -41,7 +63,8 @@ pub fn command(words: &[&str], cwd: &Path, env: impl Fn(&str) -> Option<String>,
     for w in &words[1..] {
         if !w.starts_with('-') {
             let file = cwd.join(w);
-            let has_scheme = w.split_once(':').is_some_and(|(s, rest)| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphabetic()) && !rest.starts_with(|c: char| c.is_ascii_digit()));
+            let has_scheme = !crate::platform::has_drive_prefix(w)
+                && w.split_once(':').is_some_and(|(s, rest)| s.len() > 1 && s.bytes().all(|b| b.is_ascii_alphabetic()) && !rest.starts_with(|c: char| c.is_ascii_digit()));
             pages.push(match () {
                 () if has_scheme => (*w).to_owned(),
                 () if file.is_file() => crate::text::uri(&file),
@@ -71,6 +94,7 @@ pub fn command(words: &[&str], cwd: &Path, env: impl Fn(&str) -> Option<String>,
     if !words.iter().any(|w| w.starts_with("--user-data-dir")) {
         args.push(format!("--user-data-dir={}", profile.display()));
     }
+    #[cfg(unix)]
     // SAFETY: only asks who we are.
     if unsafe { libc::geteuid() } == 0 {
         // Chrome refuses to start as root otherwise, as in most containers.
@@ -81,17 +105,40 @@ pub fn command(words: &[&str], cwd: &Path, env: impl Fn(&str) -> Option<String>,
 }
 
 fn find(name: &str, env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    if name.contains('/') {
+    if name.contains('/') || (cfg!(windows) && name.contains('\\')) {
         return Some(PathBuf::from(name));
     }
     let path = env("PATH").unwrap_or_default();
-    let in_path = |n: &str| std::env::split_paths(&path).map(|d| d.join(n)).find(|p| p.is_file());
+    let in_path = |n: &str| crate::platform::find_in_path(n, Some(&path));
     let set = env("CHROME_PATH").map(PathBuf::from).filter(|p| p.is_file());
-    in_path(name).or(set).or_else(|| NAMES.iter().find_map(|n| in_path(n))).or_else(|| ON_MACOS.iter().map(PathBuf::from).find(|p| p.is_file())).or_else(|| {
-        let home = PathBuf::from(env("HOME")?);
-        let playwright = env("PLAYWRIGHT_BROWSERS_PATH").filter(|p| p.starts_with('/')).map(PathBuf::from);
-        let caches = playwright.into_iter().chain([".cache/ms-playwright", "Library/Caches/ms-playwright", ".cache/puppeteer/chrome"].map(|d| home.join(d)));
-        let mut found: Vec<PathBuf> = caches.filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().map(|e| e.path()).collect();
+    let installed = || {
+        #[cfg(windows)]
+        {
+            ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"]
+                .into_iter()
+                .filter_map(env)
+                .flat_map(|root| ON_WINDOWS.iter().map(move |rel| PathBuf::from(&root).join(rel)))
+                .find(|p| p.is_file())
+        }
+        #[cfg(not(windows))]
+        {
+            ON_MACOS.iter().map(PathBuf::from).find(|p| p.is_file())
+        }
+    };
+    in_path(name).or(set).or_else(|| NAMES.iter().find_map(|n| in_path(n))).or_else(installed).or_else(|| {
+        let mut caches: Vec<PathBuf> = Vec::new();
+        if let Some(pw) = env("PLAYWRIGHT_BROWSERS_PATH").map(PathBuf::from).filter(|p| p.is_absolute()) {
+            caches.push(pw);
+        }
+        if let Some(local) = env("LOCALAPPDATA").map(PathBuf::from) {
+            caches.push(local.join("ms-playwright"));
+        }
+        if let Some(home) = env("HOME").or_else(|| env("USERPROFILE")).map(PathBuf::from) {
+            for d in [".cache/ms-playwright", "Library/Caches/ms-playwright", ".cache/puppeteer/chrome"] {
+                caches.push(home.join(d));
+            }
+        }
+        let mut found: Vec<PathBuf> = caches.into_iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().map(|e| e.path()).collect();
         // The newest.
         found.sort();
         found.iter().rev().flat_map(|d| IN_CACHE.iter().map(move |c| d.join(c))).find(|p| p.is_file())
@@ -104,6 +151,11 @@ pub fn path_in(url: &str) -> String {
     let rest = percent(rest.split(['?', '#']).next().unwrap_or(rest));
     // Vite's way to name files outside its root.
     let rest = rest.strip_prefix("/@fs").filter(|r| r.starts_with('/')).unwrap_or(&rest);
+    let rest = if cfg!(windows) && rest.starts_with('/') && crate::platform::has_drive_prefix(&rest[1..]) {
+        &rest[1..]
+    } else {
+        rest
+    };
     let index = if rest.ends_with('/') { "index.html" } else { "" };
     normal(Path::new(&format!("{rest}{index}"))).display().to_string()
 }

@@ -76,36 +76,89 @@ pub fn mentions<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize>
     })
 }
 
-pub fn uri(p: &Path) -> String {
-    let mut s = String::from("file://");
-    for b in p.to_string_lossy().bytes() {
+fn encode_uri_segment(out: &mut String, s: &str, keep_colon: bool) {
+    for b in s.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'.' | b'_' | b'~' => s.push(b as char),
-            _ => s.push_str(&format!("%{b:02X}")),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'.' | b'_' | b'~' => out.push(b as char),
+            b':' if keep_colon => out.push(':'),
+            _ => out.push_str(&format!("%{b:02X}")),
         }
+    }
+}
+
+pub fn uri(p: &Path) -> String {
+    let clean = crate::platform::normalize_path(p.to_path_buf());
+    let raw = clean.to_string_lossy();
+    let mut s = String::from("file://");
+    if let Some(unc) = raw.strip_prefix(r"\\") {
+        let converted = unc.replace('\\', "/");
+        if let Some((host, rest)) = converted.split_once('/') {
+            s.push_str(host);
+            s.push('/');
+            encode_uri_segment(&mut s, rest, false);
+        } else {
+            s.push_str(&converted);
+        }
+        return s;
+    }
+    let converted = if cfg!(windows) || crate::platform::has_drive_prefix(&raw) {
+        raw.replace('\\', "/")
+    } else {
+        raw.into_owned()
+    };
+    if crate::platform::has_drive_prefix(&converted) {
+        s.push('/');
+        s.push(converted.as_bytes()[0].to_ascii_uppercase() as char);
+        s.push(':');
+        encode_uri_segment(&mut s, &converted[2..], false);
+    } else {
+        encode_uri_segment(&mut s, &converted, false);
     }
     s
 }
 
 /// `None` for what is no file on disk, such as the libraries inside tsrs.
 pub fn path_of(uri: &str) -> Option<PathBuf> {
-    let raw = uri.strip_prefix("file://")?.as_bytes();
-    let mut out = Vec::with_capacity(raw.len());
+    let raw = uri.strip_prefix("file://")?;
+    let (authority, path_part) = if let Some(rest) = raw.strip_prefix("localhost/") {
+        ("", format!("/{rest}"))
+    } else if raw.starts_with('/') {
+        ("", raw.to_owned())
+    } else if let Some((host, rest)) = raw.split_once('/') {
+        (host, format!("/{rest}"))
+    } else {
+        return None;
+    };
+    let bytes = path_part.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
-    while i < raw.len() {
-        let hex = (raw[i] == b'%').then(|| raw.get(i + 1..i + 3)).flatten();
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%').then(|| bytes.get(i + 1..i + 3)).flatten();
         match hex.and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()) {
             Some(b) => {
                 out.push(b);
                 i += 3;
             }
             None => {
-                out.push(raw[i]);
+                out.push(bytes[i]);
                 i += 1;
             }
         }
     }
-    String::from_utf8(out).ok().map(PathBuf::from)
+    let decoded = String::from_utf8(out).ok()?;
+    if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+        let unc = format!("//{authority}{decoded}");
+        return Some(if cfg!(windows) { PathBuf::from(unc.replace('/', "\\")) } else { PathBuf::from(unc) });
+    }
+    if let Some(rest) = decoded.strip_prefix('/')
+        && crate::platform::has_drive_prefix(rest)
+    {
+        let mut p = String::with_capacity(rest.len());
+        p.push(rest.as_bytes()[0].to_ascii_uppercase() as char);
+        p.push_str(&rest[1..]);
+        return Some(if cfg!(windows) { PathBuf::from(p.replace('/', "\\")) } else { PathBuf::from(p) });
+    }
+    Some(PathBuf::from(decoded))
 }
 
 #[cfg(test)]
@@ -135,5 +188,9 @@ mod tests {
         let p = Path::new("/a b/[id]/é%.ts");
         assert_eq!(path_of(&uri(p)).unwrap(), p);
         assert_eq!(path_of("bundled:///libs/lib.d.ts"), None);
+        assert_eq!(uri(Path::new(r"C:\my proj\a.ts")), "file:///C:/my%20proj/a.ts");
+        assert_eq!(path_of("file:///c%3A/my%20proj/a.ts").unwrap().to_string_lossy().replace('\\', "/"), "C:/my proj/a.ts");
+        assert_eq!(uri(Path::new(r"\\server\share\a b.ts")), "file://server/share/a%20b.ts");
+        assert_eq!(path_of("file://server/share/a%20b.ts").unwrap().to_string_lossy().replace('\\', "/"), "//server/share/a b.ts");
     }
 }

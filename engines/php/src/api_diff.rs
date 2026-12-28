@@ -7,7 +7,6 @@ use phpantom_lsp::Backend;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 use tower_lsp_server::LanguageServer;
 use tower_lsp_server::gen_lsp_types::*;
@@ -440,7 +439,7 @@ fn installed(root: &Path, name: &str) -> Option<Side> {
 fn download(name: &str, version: &str, end: Instant) -> Result<Side, String> {
     let scratch = Scratch::new()?;
     let dir = scratch.0.join("package");
-    let mut c = Command::new("composer");
+    let mut c = crate::process::command("composer");
     c.current_dir(&scratch.0).args(["create-project", "--no-install", "--no-scripts", "--no-plugins", "--no-interaction", "--no-progress", "--no-ansi", "--prefer-dist", "--ignore-platform-reqs", "--remove-vcs"]);
     c.arg("--").arg(name).arg(&dir);
     if !version.is_empty() {
@@ -522,7 +521,7 @@ fn compare(args: &[String], cwd: &Path) -> Result<Compared, String> {
             places.extend(place.map(|p| (c.key.clone(), p)));
         }
     }
-    let broken = [(&old, &was), (&new, &now)].iter().flat_map(|(s, a)| a.broken.iter().map(|f| format!("{}: {}", s.shown, f.strip_prefix(&s.dir).unwrap_or(f).display()))).collect();
+    let broken = [(&old, &was), (&new, &now)].iter().flat_map(|(s, a)| a.broken.iter().map(|f| format!("{}: {}", s.shown, crate::process::slash(f.strip_prefix(&s.dir).unwrap_or(f))))).collect();
     let has = |f: &str| flags.iter().any(|g| *g == f);
     Ok(Compared { text: format!("{} → {}", old.shown, new.shown), changes, places, used: has("--used"), all: has("--all"), root, broken })
 }
@@ -596,10 +595,10 @@ async fn usages_of(b: &Backend, (file, at): &Place, by_subclasses: bool, protect
         found.extend(b.references(p).await.ok().flatten().unwrap_or_default());
     }
     let vendor = root.join("vendor");
-    let mut all: Vec<(PathBuf, u32)> = found.into_iter().filter_map(|l| Some((l.uri.to_file_path().ok()?, l.range.start.line + 1))).filter(|(f, _)| f.starts_with(root) && !f.starts_with(&vendor)).collect();
+    let mut all: Vec<(PathBuf, u32)> = found.into_iter().filter_map(|l| Some((crate::process::strip_verbatim(l.uri.to_file_path().ok()?), l.range.start.line + 1))).filter(|(f, _)| f.starts_with(root) && !f.starts_with(&vendor)).collect();
     all.sort();
     all.dedup();
-    all.iter().map(|(f, l)| format!("{}:{l}", f.strip_prefix(root).unwrap_or(f).display())).collect()
+    all.iter().map(|(f, l)| format!("{}:{l}", crate::process::slash(f.strip_prefix(root).unwrap_or(f)))).collect()
 }
 
 /// A place, several, or links to them.

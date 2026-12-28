@@ -46,7 +46,12 @@ impl Engine {
     }
 
     fn uri(&self, path: &str) -> String {
-        format!("file://{}", self.root.join(path).display()).trim_end_matches('/').to_owned()
+        let full = if path.is_empty() { self.root.clone() } else { self.root.join(path) };
+        tower_lsp_server::gen_lsp_types::Uri::from_file_path(&full)
+            .expect("valid file path")
+            .to_string()
+            .trim_end_matches('/')
+            .to_owned()
     }
 
     fn send(&mut self, v: Value) {
@@ -3660,7 +3665,13 @@ fn what_php_brings_can_be_asked_for_by_name() {
     // From its uses in the project.
     for (line, character, found) in [(5, 12, "array_map"), (6, 12, "DateTimeImmutable"), (7, 14, "modify"), (1, 22, "Countable")] {
         let there = e.ask("textDocument/definition", json!({"textDocument": {"uri": e.uri("src/a.php")}, "position": {"line": line, "character": character}}))[0].clone();
-        let file = there["uri"].as_str().unwrap_or_else(|| panic!("{found}: {there:#}")).trim_start_matches("file://");
+        let file = there["uri"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{found}: {there:#}"))
+            .parse::<tower_lsp_server::gen_lsp_types::Uri>()
+            .unwrap()
+            .to_file_path()
+            .unwrap();
         let text = std::fs::read_to_string(file).unwrap();
         let start = &there["range"]["start"];
         let rest = &text.lines().nth(start["line"].as_u64().unwrap() as usize).unwrap()[start["character"].as_u64().unwrap() as usize..];

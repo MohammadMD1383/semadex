@@ -243,7 +243,8 @@ impl Git {
     }
 
     pub fn at(dir: &Path) -> Result<Git, Value> {
-        Ok(Git { top: PathBuf::from(Self::run(dir, &["rev-parse", "--show-toplevel"])?.trim_end()) })
+        let top = PathBuf::from(Self::run(dir, &["rev-parse", "--show-toplevel"])?.trim_end());
+        Ok(Git { top: crate::platform::canonical(&top).unwrap_or(top) })
     }
 
     /// The files that differ from a commit, new ones included.
@@ -277,7 +278,7 @@ impl Git {
 
     /// A file as it was.
     fn before(&self, path: &Path, since: &str) -> Option<String> {
-        let name = path.strip_prefix(&self.top).ok()?.to_str()?;
+        let name = crate::platform::slash(path.strip_prefix(&self.top).ok()?);
         Self::run(&self.top, &["show", &format!("{since}:{name}")]).ok()
     }
 }
@@ -367,7 +368,7 @@ fn used(g: &Graph, file: usize, wanted: &Wanted) -> Vec<Node> {
 
 /// `src/a.ts:12` or `src/a.ts:12-20`, or a file alone.
 pub fn place(cwd: &Path, arg: &str) -> Result<(PathBuf, Option<(usize, usize)>), Value> {
-    let find = |f: &str| cwd.join(f).canonicalize();
+    let find = |f: &str| crate::platform::canonical(&cwd.join(f));
     if let Ok(p) = find(arg) {
         return Ok((p, None));
     }

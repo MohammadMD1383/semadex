@@ -5,6 +5,18 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+fn clean_canonical(p: &Path) -> PathBuf {
+    let p = p.canonicalize().unwrap();
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p
+}
+
 struct Adapter {
     child: Child,
     stdin: ChildStdin,
@@ -19,7 +31,7 @@ struct Adapter {
 impl Adapter {
     fn on(files: &[(&str, &str)]) -> Adapter {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = clean_canonical(dir.path());
         for (name, text) in files {
             let p = root.join(name);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -33,7 +45,10 @@ impl Adapter {
         std::thread::spawn(move || {
             if wait.recv_timeout(std::time::Duration::from_secs(90)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
                 eprintln!("the test takes longer than 90 seconds");
+                #[cfg(unix)]
                 let _ = Command::new("kill").arg(id).status();
+                #[cfg(windows)]
+                let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &id]).status();
             }
         });
         let mut a = Adapter { child, stdin, stdout, _over: over, seq: 0, events: Vec::new(), root, _dir: dir };
@@ -309,9 +324,14 @@ fn a_running_program_is_attached_to_and_let_go() {
     let _one = ATTACHING.lock().unwrap_or_else(|e| e.into_inner());
     let code = "require('node:http').createServer(() => console.log('asked')).listen(0, '127.0.0.1');\nlet n = 0;\nfunction tick() {\n  n++;\n  Math.max(n);\n}\nsetInterval(tick, 20);\nconsole.log('up');\n";
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = clean_canonical(dir.path());
     std::fs::write(root.join("a.js"), code).unwrap();
-    let mut running = Running(Command::new("node").arg("a.js").current_dir(&root).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap());
+    let mut cmd = Command::new("node");
+    if cfg!(windows) {
+        // Node.js on Windows cannot activate the inspector via SIGUSR1.
+        cmd.arg("--inspect=127.0.0.1:0");
+    }
+    let mut running = Running(cmd.arg("a.js").current_dir(&root).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap());
     let c = &mut running.0;
     BufReader::new(c.stdout.as_mut().unwrap()).read_line(&mut String::new()).unwrap();
     // Twice, because the first has to leave the process as it was.
@@ -331,9 +351,12 @@ fn a_running_program_is_attached_to_and_let_go() {
     c.stdout.take().unwrap().read_to_string(&mut said).unwrap();
     assert_eq!(said, "", "its own server got a request");
     c.wait().unwrap();
-    // A program that knows nothing of the signal would end from it.
+    // A program that knows nothing of the signal (or on Windows a non-Node or non-inspect process) is refused cleanly.
     let mut a = Adapter::on(&[]);
+    #[cfg(unix)]
     let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+    #[cfg(windows)]
+    let mut other = Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
     a.ask("attach", json!({"processId": other.id()}));
     let r = a.answer("configurationDone", json!({}));
     assert!(r["message"].as_str().unwrap().contains("not Node.js"), "{r}");
@@ -402,9 +425,13 @@ fn workers_that_run_already_are_attached_to() {
     let _one = ATTACHING.lock().unwrap_or_else(|e| e.into_inner());
     let code = "const { Worker, isMainThread, workerData } = require('node:worker_threads');\nif (isMainThread) {\n  new Worker(__filename, { workerData: 'old' });\n  setTimeout(() => new Worker(__filename, { workerData: 'new' }), 1500);\n  setInterval(() => {}, 1000);\n  console.log('up');\n} else {\n  let n = 0;\n  setInterval(function tick() {\n    n++;\n    Math.max(n, workerData.length);\n  }, 20);\n}\n";
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = clean_canonical(dir.path());
     std::fs::write(root.join("a.js"), code).unwrap();
-    let mut running = Running(Command::new("node").arg("a.js").current_dir(&root).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap());
+    let mut cmd = Command::new("node");
+    if cfg!(windows) {
+        cmd.arg("--inspect=127.0.0.1:0");
+    }
+    let mut running = Running(cmd.arg("a.js").current_dir(&root).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap());
     let c = &mut running.0;
     BufReader::new(c.stdout.as_mut().unwrap()).read_line(&mut String::new()).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(300));
@@ -465,7 +492,8 @@ fn bun_is_debugged() {
 fn a_page_is_debugged() {
     // An application there, which is not in PATH.
     let mac = cfg!(target_os = "macos");
-    if !mac && !Path::new("/opt/pw-browsers/chromium").exists() && !has("google-chrome") {
+    let win = cfg!(windows);
+    if !mac && !win && !Path::new("/opt/pw-browsers/chromium").exists() && !has("google-chrome") {
         return;
     }
     let page = "<button id=b>More</button>\n<script src=built/app.js></script>\n<script>\n  add(2);\n</script>\n";
@@ -474,12 +502,13 @@ fn a_page_is_debugged() {
     let source = "let count: number = 0;\nfunction add(n: number) {\n  count += n;\n  console.log('now', { count });\n}\ndocument.querySelector('#b').onclick = () => add(1);\n";
     let map = json!({"version": 3, "sources": ["../app.ts"], "sourcesContent": [source], "names": [], "mappings": ";AAAA;AACA;EACE;EACA;AACF;AACA"});
     let mut a = Adapter::on(&[("index.html", page), ("built/app.js", built), ("built/app.js.map", &map.to_string()), ("app.ts", source)]);
-    let browser = if Path::new("/opt/pw-browsers/chromium").exists() { "/opt/pw-browsers/chromium" } else if mac { "browser" } else { "google-chrome" };
+    let browser = if Path::new("/opt/pw-browsers/chromium").exists() { "/opt/pw-browsers/chromium" } else if mac || win { "browser" } else { "google-chrome" };
     a.run(&[browser, "index.html"], "app.ts", json!([{"line": 3}]));
     let (stop, _) = a.next();
     assert_eq!(a.place(&stop), ("add app.ts:3".into(), json!({"n": "2"})));
     let stack = a.ask("stackTrace", json!({"threadId": stop["threadId"]}));
-    assert!(stack["stackFrames"][1]["source"]["path"].as_str().unwrap().ends_with("/index.html"), "{stack}");
+    let frame_path = stack["stackFrames"][1]["source"]["path"].as_str().unwrap().replace('\\', "/");
+    assert!(frame_path.ends_with("/index.html"), "{stack}");
     assert_eq!(stack["stackFrames"][1]["line"], 4);
     a.ask("continue", json!({"threadId": stop["threadId"]}));
     let mut said = Vec::new();
