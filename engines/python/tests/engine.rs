@@ -48,7 +48,8 @@ impl Engine {
     }
 
     fn uri(&self, path: &str) -> String {
-        format!("file://{}", self.root.join(path).display()).trim_end_matches('/').to_owned()
+        let full = if path.is_empty() { self.root.clone() } else { self.root.join(path) };
+        url::Url::from_file_path(&full).unwrap().to_string().trim_end_matches('/').to_owned()
     }
 
     fn send(&mut self, v: Value) {
@@ -1797,7 +1798,7 @@ fn knows_what_fixtures_give() {
     let conftest = "import pytest\nfrom app import App\n\n@pytest.fixture\ndef app():\n    yield App()\n\n@pytest.fixture\ndef client(app):\n    return app.client()\n\n\
         @pytest.fixture(name='typed')\ndef _typed() -> App: ...\n\n@pytest.fixture\nasync def later():\n    return App()\n";
     let test = "def test_it(client, typed, later, mocker, spare):\n    print(client.get(), typed, later, mocker, spare)\n";
-    let site = "venv/lib/python3.13/site-packages";
+    let site = if cfg!(windows) { "venv/Lib/site-packages" } else { "venv/lib/python3.13/site-packages" };
     let files = [
         ("app.py".to_string(), app),
         ("tests/conftest.py".to_string(), conftest),

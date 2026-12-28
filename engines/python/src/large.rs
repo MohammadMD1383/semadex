@@ -35,17 +35,33 @@ fn budget() -> u64 {
         if let Some(mb) = std::env::var("SEMADEX_PYTHON_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
             return mb << 20;
         }
-        // SAFETY: they only read numbers of the system.
-        let all = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES).max(0) as u64 * libc::sysconf(libc::_SC_PAGESIZE).max(0) as u64 };
-        // Of a container.
-        let limit = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"].iter().find_map(|f| std::fs::read_to_string(f).ok()?.trim().parse::<u64>().ok());
-        limit.map_or(all, |l| l.min(all)) / 3
+        total_memory() / 3
     });
     *BUDGET
 }
 
+#[cfg(unix)]
+fn total_memory() -> u64 {
+    // SAFETY: they only read numbers of the system.
+    let all = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES).max(0) as u64 * libc::sysconf(libc::_SC_PAGESIZE).max(0) as u64 };
+    // Of a container.
+    let limit = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"].iter().find_map(|f| std::fs::read_to_string(f).ok()?.trim().parse::<u64>().ok());
+    limit.map_or(all, |l| l.min(all))
+}
+
+#[cfg(windows)]
+fn total_memory() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: MEMORYSTATUSEX is a plain C struct with dwLength initialized to its exact byte size.
+    unsafe {
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&raw mut status) != 0 { status.ullTotalPhys } else { 0 }
+    }
+}
+
 /// The memory that the program has now.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn used() -> u64 {
     let pages = std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| s.split(' ').nth(1)?.parse::<u64>().ok()).unwrap_or(0);
     // SAFETY: it only reads a number.
@@ -60,6 +76,19 @@ fn used() -> u64 {
         let size = size_of::<libc::proc_taskinfo>() as i32;
         let got = libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDTASKINFO, 0, (&raw mut info).cast(), size);
         if got == size { info.pti_resident_size } else { 0 }
+    }
+}
+
+#[cfg(windows)]
+fn used() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: PROCESS_MEMORY_COUNTERS is a plain C struct sized by cb; GetCurrentProcess returns a pseudo-handle.
+    unsafe {
+        let mut info: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        info.cb = size;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut info, size) != 0 { info.WorkingSetSize as u64 } else { 0 }
     }
 }
 

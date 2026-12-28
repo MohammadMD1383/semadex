@@ -91,12 +91,13 @@ impl Project {
 
     /// A program of the environment, else one that is installed for the user.
     pub fn program(&self, name: &str) -> Option<PathBuf> {
-        let own = self.python.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.join(name)).filter(|p| p.is_file());
+        let own = self.python.parent().filter(|p| !p.as_os_str().is_empty()).and_then(|p| find_in_dir(p, name));
         own.or_else(|| on_path(name))
     }
 
     pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
-        let mut c = Command::new(program);
+        let program_path = Path::new(program.as_ref());
+        let mut c = spawn_command(program_path);
         c.current_dir(&self.root);
         if let Some(bin) = self.python.parent().filter(|p| !p.as_os_str().is_empty()) {
             let path = std::env::var_os("PATH").unwrap_or_default();
@@ -105,6 +106,9 @@ impl Project {
         }
         // The packages of a project that isn't installed yet, as an IDE has it.
         c.env("PYTHONPATH", self.search_path(None));
+        if cfg!(windows) {
+            c.env("PYTHONUTF8", "1");
+        }
         c
     }
 
@@ -491,9 +495,10 @@ impl Project {
         }
         let ok = match on_path("uv") {
             Some(uv) => self.command(uv).args(["venv", ".venv"]).status(),
-            None => self.command("python3").args(["-m", "venv", ".venv"]).status(),
+            None => self.command(&self.python).args(["-m", "venv", ".venv"]).status(),
         };
-        if ok.is_ok_and(|s| s.success()) { Ok(self.root.join(".venv/bin/python")) } else { Err("a virtual environment could not be made in .venv".into()) }
+        let venv_py = if cfg!(windows) { ".venv/Scripts/python.exe" } else { ".venv/bin/python" };
+        if ok.is_ok_and(|s| s.success()) { Ok(self.root.join(venv_py)) } else { Err("a virtual environment could not be made in .venv".into()) }
     }
 
     fn change(&self, task: &str, args: &[String]) -> Done {
@@ -578,9 +583,20 @@ impl Project {
         let mut c = self.command(uvx);
         c.args(["pip-audit", "--progress-spinner=off"]);
         let path = env::chosen(&self.root).unwrap_or(list);
-        let site = ignore::WalkBuilder::new(path.join("lib")).max_depth(Some(2)).standard_filters(false).build().flatten().find(|f| f.file_name() == "site-packages");
+        let site = [path.join("Lib/site-packages")]
+            .into_iter()
+            .find(|p| p.is_dir())
+            .or_else(|| {
+                ignore::WalkBuilder::new(path.join("lib"))
+                    .max_depth(Some(2))
+                    .standard_filters(false)
+                    .build()
+                    .flatten()
+                    .find(|f| f.file_name() == "site-packages")
+                    .map(|f| f.into_path())
+            });
         if let Some(site) = site {
-            c.arg("--path").arg(site.path());
+            c.arg("--path").arg(site);
         }
         plain(c.args(args))
     }
@@ -604,13 +620,64 @@ impl Project {
     }
 }
 
+pub fn find_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
+    let direct = dir.join(name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    #[cfg(windows)]
+    if Path::new(name).extension().is_none() {
+        let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+        for ext in pathext.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+            let candidate = dir.join(format!("{name}{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+pub fn find_in_path(path: impl AsRef<std::ffi::OsStr>, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(path.as_ref()).find_map(|d| find_in_dir(&d, name))
+}
+
 pub fn on_path(name: &str) -> Option<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(name)).find(|p| p.is_file())
+    find_in_path(std::env::var_os("PATH")?, name)
+}
+
+pub fn spawn_command(program: &Path) -> Command {
+    #[cfg(windows)]
+    {
+        let is_batch = program
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+        if is_batch {
+            let shell = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
+            let mut c = Command::new(shell);
+            c.arg("/C").arg(program);
+            return c;
+        }
+    }
+    Command::new(program)
 }
 
 /// Helper scripts are part of this program; Python needs them as files.
 pub fn scripts() -> Result<PathBuf, String> {
-    let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache")));
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            if cfg!(windows) {
+                std::env::var_os("LOCALAPPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| Some(PathBuf::from(std::env::var_os("USERPROFILE")?).join(".cache")))
+            } else {
+                Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache"))
+            }
+        });
     let dir = base.unwrap_or_else(std::env::temp_dir).join("semadex/python").join(env!("CARGO_PKG_VERSION"));
     std::fs::create_dir_all(dir.join("site")).map_err(|e| format!("{}: {e}", dir.display()))?;
     for (name, text) in [
@@ -629,7 +696,21 @@ pub fn scripts() -> Result<PathBuf, String> {
         }
         // Another process may read it at this moment.
         let new = dir.join(format!("{name}.{}", std::process::id()));
-        std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, &path)).map_err(|e| format!("{}: {e}", path.display()))?;
+        std::fs::write(&new, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Err(err) = std::fs::rename(&new, &path) {
+            if cfg!(windows) {
+                if std::fs::read_to_string(&path).is_ok_and(|t| t == text) {
+                    let _ = std::fs::remove_file(&new);
+                    continue;
+                }
+                let _ = std::fs::remove_file(&path);
+                if std::fs::rename(&new, &path).is_ok() {
+                    continue;
+                }
+            }
+            let _ = std::fs::remove_file(&new);
+            return Err(format!("{}: {err}", path.display()));
+        }
     }
     Ok(dir)
 }
@@ -666,10 +747,16 @@ fn as_it_is(l: &str) -> String {
     l.to_string()
 }
 
-/// `path:line:column: CODE message`.
+/// `path:line:column: CODE message` (preserving Windows drive prefixes like `C:\path`).
 fn coded(l: &str, error: bool) -> String {
-    let mut parts = l.splitn(4, ':');
-    let (Some(path), Some(line), Some(column), Some(rest)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return l.to_string() };
+    let skip = if l.len() >= 3 && l.as_bytes()[0].is_ascii_alphabetic() && l.as_bytes()[1] == b':' && matches!(l.as_bytes()[2], b'/' | b'\\') {
+        2
+    } else {
+        0
+    };
+    let mut parts = l[skip..].splitn(4, ':');
+    let (Some(tail_path), Some(line), Some(column), Some(rest)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return l.to_string() };
+    let path = &l[..skip + tail_path.len()];
     if line.parse::<u32>().is_err() || column.parse::<u32>().is_err() {
         return l.to_string();
     }
@@ -704,7 +791,8 @@ fn traceback(l: &str) -> String {
     let found = l.trim_start().strip_prefix("File \"").and_then(|r| {
         let (path, rest) = r.split_once("\", line ")?;
         let (line, place) = rest.split_once(", in ").unwrap_or((rest, ""));
-        let own = !path.starts_with('<') && !path.contains("site-packages") && !path.contains("/lib/python");
+        let slash = path.replace('\\', "/");
+        let own = !path.starts_with('<') && !slash.contains("site-packages") && !slash.contains("/lib/python") && !slash.contains("/Lib/");
         own.then(|| format!("@{path}:{}: error: in {}", line.trim(), if place.is_empty() { "this file" } else { place }))
     });
     found.unwrap_or_else(|| l.to_string())
@@ -722,6 +810,7 @@ mod tests {
     #[test]
     fn reads_what_tools_print() {
         assert_eq!(coded("a.py:1:8: F401 [*] `os` imported but unused", false), "@a.py:1:8: warning: [*] `os` imported but unused [F401]");
+        assert_eq!(coded(r"C:\work\a.py:1:8: F401 [*] `os` imported but unused", false), r"@C:\work\a.py:1:8: warning: [*] `os` imported but unused [F401]");
         assert_eq!(typed("a.py:3:5: error: Bad thing  [arg-type]"), "@a.py:3:5: error: Bad thing  [arg-type]");
         assert_eq!(typed("/p/a.py:3:5 - error: Bad: thing (reportX)"), "@/p/a.py:3:5: error: Bad: thing (reportX)");
         assert_eq!(typed("a.py:3:5: error[invalid-argument] Bad"), "@a.py:3:5: error: Bad [invalid-argument]");

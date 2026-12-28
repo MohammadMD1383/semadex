@@ -62,7 +62,7 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPathBuf) -> Result<(
             }
             // Data, templates and the like, where code names them.
             let name = path.file_name().unwrap_or("");
-            let readers: Vec<usize> = (0..g.nodes.len()).filter(|n| !name.is_empty() && g.strings[*n].iter().any(|s| s.rsplit('/').next() == Some(name))).collect();
+            let readers: Vec<usize> = (0..g.nodes.len()).filter(|n| !name.is_empty() && g.strings[*n].iter().any(|s| s.rsplit(['/', '\\']).next() == Some(name))).collect();
             let is_setting = matches!(name, "pyproject.toml" | "setup.cfg" | "setup.py" | "tox.ini" | "pytest.ini" | "uv.lock" | "poetry.lock" | "Pipfile.lock") || name.starts_with("requirements");
             if is_setting {
                 notes.push(format!("{} can change how every test runs.", shown(path, cwd)));

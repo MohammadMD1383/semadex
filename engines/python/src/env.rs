@@ -92,20 +92,28 @@ pub fn chosen(root: &Path) -> Option<PathBuf> {
 }
 
 pub fn python(root: &Path) -> PathBuf {
-    let of = |p: PathBuf| ["bin/python", "bin/python3"].iter().map(|b| p.join(b)).find(|b| b.exists());
-    chosen(root).and_then(of).unwrap_or_else(|| PathBuf::from("python3"))
+    let candidates: &[&str] = if cfg!(windows) {
+        &["Scripts/python.exe", "python.exe", "bin/python", "bin/python3"]
+    } else {
+        &["bin/python", "bin/python3"]
+    };
+    let of = |p: PathBuf| candidates.iter().map(|b| p.join(b)).find(|b| b.exists());
+    chosen(root).and_then(of).unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }))
 }
 
 /// Environments that tools keep in a folder of their own.
 fn of_tool(root: &Path) -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    let data = |mac: &str, linux: &str, var: &str| match std::env::var_os(var) {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
+    let data = |mac: &str, linux: &str, var: &str, win_var: &str| match std::env::var_os(var) {
         _ if cfg!(target_os = "macos") => home.join(mac),
+        _ if cfg!(windows) => std::env::var_os(win_var).filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(linux)),
         Some(d) if !d.is_empty() => PathBuf::from(d),
         _ => home.join(linux),
     };
-    let share = data("Library/Application Support", ".local/share", "XDG_DATA_HOME");
-    let cache = data("Library/Caches", ".cache", "XDG_CACHE_HOME");
+    let share = data("Library/Application Support", ".local/share", "XDG_DATA_HOME", "LOCALAPPDATA");
+    let cache = data("Library/Caches", ".cache", "XDG_CACHE_HOME", "LOCALAPPDATA");
 
     // PDM writes the interpreter down.
     if let Ok(python) = std::fs::read_to_string(root.join(".pdm-python"))
@@ -118,14 +126,18 @@ fn of_tool(root: &Path) -> Option<PathBuf> {
     let name = pyproject.as_ref().and_then(|p| p.get("project").or_else(|| p.get("tool")?.get("poetry"))?.get("name")?.as_str()).unwrap_or("");
 
     if root.join("poetry.lock").exists() || tool("poetry").is_some() {
-        let base = std::env::var_os("POETRY_VIRTUALENVS_PATH").map_or_else(|| cache.join("pypoetry/virtualenvs"), PathBuf::from);
+        let base = std::env::var_os("POETRY_VIRTUALENVS_PATH").map_or_else(|| {
+            if cfg!(windows) { cache.join("pypoetry/Cache/virtualenvs") } else { cache.join("pypoetry/virtualenvs") }
+        }, PathBuf::from);
         let start = format!("{}-{}-py", poetry_name(name), short_hash(&root.to_string_lossy()));
         if let Some(p) = newest(&base, |n| n.starts_with(&start)) {
             return Some(p);
         }
     }
     if root.join("Pipfile").exists() {
-        let base = std::env::var_os("WORKON_HOME").map_or_else(|| home.join(".local/share/virtualenvs"), PathBuf::from);
+        let base = std::env::var_os("WORKON_HOME").map_or_else(|| {
+            if cfg!(windows) { home.join(".virtualenvs") } else { home.join(".local/share/virtualenvs") }
+        }, PathBuf::from);
         let is_ours = |p: &PathBuf| std::fs::read_to_string(p.join(".project")).is_ok_and(|t| Path::new(t.trim()) == root);
         if let Some(p) = folders(&base).into_iter().find(is_ours) {
             return Some(p);

@@ -14,11 +14,73 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+struct WinJob(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl WinJob {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, SetInformationJobObject,
+        };
+        // SAFETY: CreateJobObjectW and SetInformationJobObject take valid pointers to zero-initialized structs.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                windows_sys::Win32::Foundation::CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+
+    fn assign(&self, child: &std::process::Child) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        // SAFETY: self.0 is a live job handle and child.as_raw_handle() is a live process handle.
+        unsafe {
+            AssignProcessToJobObject(self.0, child.as_raw_handle());
+        }
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        // SAFETY: self.0 is a live job handle.
+        unsafe {
+            TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinJob {
+    fn drop(&mut self) {
+        self.terminate();
+        // SAFETY: self.0 is owned exclusively by this struct.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
 
 /// Numbers of threads, calls and values are those of debugpy times this, plus the process.
 const PROCESSES: u64 = 4096;
@@ -86,6 +148,8 @@ struct Adapter {
     start: Option<Value>,
     attaching: bool,
     child: Option<i32>,
+    #[cfg(windows)]
+    job: Option<WinJob>,
     breakpoints: BTreeMap<PathBuf, Vec<Breakpoint>>,
     next_breakpoint: u64,
     filters: Vec<Value>,
@@ -130,6 +194,8 @@ pub fn main() -> ExitCode {
         start: None,
         attaching: false,
         child: None,
+        #[cfg(windows)]
+        job: None,
         breakpoints: BTreeMap::new(),
         next_breakpoint: 1,
         filters: vec![],
@@ -145,8 +211,18 @@ pub fn main() -> ExitCode {
 /// Only programs that we started know it, so nobody else on the machine can pose as one of them.
 fn token() -> String {
     let mut b = [0u8; 24];
-    let got = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
-    got.expect("the system has random numbers");
+    #[cfg(unix)]
+    {
+        let got = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
+        got.expect("the system has random numbers");
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
+        // SAFETY: BCryptGenRandom writes b.len() random bytes into b using the system RNG.
+        let status = unsafe { BCryptGenRandom(std::ptr::null_mut(), b.as_mut_ptr(), b.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+        assert_eq!(status, 0, "the system has random numbers");
+    }
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -250,7 +326,7 @@ impl Adapter {
                 }
                 Event::Output(category, text) => self.event("output", json!({"category": category, "output": text})),
                 Event::Exited(code) => {
-                    self.child = self.child.take().inspect(|&p| end_group(p));
+                    self.end_children();
                     self.event("exited", json!({"exitCode": code}));
                     self.event("terminated", json!({}));
                     return;
@@ -267,6 +343,16 @@ impl Adapter {
         }
     }
 
+    fn end_children(&mut self) {
+        if let Some(p) = self.child.take() {
+            end_group(p);
+        }
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            job.terminate();
+        }
+    }
+
     /// Ends what we started; lets go what ran before us.
     fn end(&mut self) {
         for p in self.processes.values_mut().filter(|p| p.trusted) {
@@ -278,13 +364,10 @@ impl Adapter {
                 let _ = std::io::copy(&mut p.socket, &mut std::io::sink());
             } else if let Some(pid) = p.pid.filter(|p| *p > 1) {
                 // Also one that has left the group.
-                // SAFETY: a signal to a process that has just talked to us.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
+                terminate_pid(pid);
             }
         }
-        if let Some(p) = self.child.take() {
-            end_group(p);
-        }
+        self.end_children();
     }
 
     // The core
@@ -443,13 +526,30 @@ impl Adapter {
         let root = std::env::current_dir().unwrap_or_default();
         let folder = self.launch["cwd"].as_str().map_or(root.clone(), PathBuf::from);
         let python = env::python(&root);
-        let has_no = |env: &str| !std::env::split_paths(env).any(|d| d.join(program).exists());
+        let has_in = |env_path: &str, name: &str| run::find_in_path(env_path, name).is_some();
         // One from outside the environment sees none of the project's packages.
-        if *program == "pytest" && env::chosen(&root).is_some() && !python.with_file_name("pytest").exists() {
+        let pytest_in_venv = python.parent().is_some_and(|b| run::find_in_dir(b, "pytest").is_some());
+        if *program == "pytest" && env::chosen(&root).is_some() && !pytest_in_venv {
             return Err(format!("pytest is not installed for {}: try `semadex run install` or `semadex run add pytest`", python.display()));
         }
-        let path = self.launch["env"]["PATH"].as_str().map(str::to_owned).or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
-        let mut c = Command::new(if *program == "python" && has_no(&path) { python.as_os_str() } else { program.as_ref() });
+        let path = self.launch["env"]
+            .as_object()
+            .and_then(|env| {
+                env.get("PATH")
+                    .or_else(|| if cfg!(windows) { env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v) } else { None })
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_owned)
+            .or_else(|| std::env::var("PATH").ok())
+            .unwrap_or_default();
+        let resolved: PathBuf = if matches!(*program, "python" | "python3") && !has_in(&path, program) {
+            python.clone()
+        } else if cfg!(windows) && Path::new(program).components().count() == 1 {
+            run::find_in_path(&path, program).unwrap_or_else(|| PathBuf::from(program))
+        } else {
+            PathBuf::from(program)
+        };
+        let mut c = run::spawn_command(&resolved);
         if let Some(env) = self.launch["env"].as_object() {
             c.env_clear().envs(env.iter().filter_map(|(k, v)| Some((k, v.as_str()?))));
         }
@@ -462,7 +562,16 @@ impl Adapter {
         coverage::watch(&mut c)?;
         c.env("SEMADEX_DEBUG", self.port.to_string()).env("SEMADEX_DEBUG_TOKEN", &self.token).env("SEMADEX_DEBUGPY", debugpy()?).env("PYTHONUNBUFFERED", "1");
         // Its own group, so that all it started can be ended with it.
-        let mut child = c.process_group(0).spawn().map_err(|e| format!("{program}: {e}"))?;
+        #[cfg(unix)]
+        c.process_group(0);
+        let mut child = c.spawn().map_err(|e| format!("{program}: {e}"))?;
+        #[cfg(windows)]
+        {
+            if let Some(job) = WinJob::new() {
+                job.assign(&child);
+                self.job = Some(job);
+            }
+        }
         self.child = Some(child.id() as i32);
         let readers = [self.reader("stdout", child.stdout.take()), self.reader("stderr", child.stderr.take())];
         let to = self.to.clone();
@@ -473,7 +582,7 @@ impl Adapter {
             while Instant::now() < end && readers.iter().any(|r| !r.is_finished()) {
                 std::thread::sleep(Duration::from_millis(2));
             }
-            let code = status.and_then(|s| s.code().or_else(|| s.signal().map(|n| 128 + n)));
+            let code = status.and_then(exit_code);
             let _ = to.send(Event::Exited(code.map(i64::from)));
         });
         Ok(())
@@ -498,18 +607,20 @@ impl Adapter {
     fn inject(&mut self) -> Result<(), String> {
         let pid = self.launch["processId"].as_u64().ok_or("there is no process number")?;
         let python = interpreter(pid)?;
-        let has = |c: &str| std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(c).exists()));
+        let has = |c: &str| run::on_path(c).is_some();
         let version = Command::new(&python).args(["-I", "-S", "-c", "import sys; print(sys.version_info >= (3, 14))"]).output();
         let version = version.map_err(|e| format!("{}: {e}", python.display()))?;
         match version.stdout.trim_ascii() {
             b"True" => {}
-            b"False" if has("gdb") || has("lldb") => {}
+            b"False" if cfg!(windows) || has("gdb") || has("lldb") => {}
             b"False" => return Err("a program that runs already can be debugged with Python 3.14 or later, or where GDB or LLDB is installed".into()),
             _ => return Err(format!("process {pid} is not a Python program")),
         }
         let mut c = Command::new(python);
         c.arg("-I").arg(run::scripts()?.join("semadex_attach.py")).arg(pid.to_string()).arg(debugpy()?).arg(self.port.to_string());
-        let by = if has("gdb") && !cfg!(target_os = "macos") {
+        let by = if cfg!(windows) {
+            ""
+        } else if has("gdb") && !cfg!(target_os = "macos") {
             "gdb"
         } else if has("lldb") {
             "lldb"
@@ -534,8 +645,16 @@ impl Adapter {
                 }
                 Ok(o) => {
                     let said = String::from_utf8_lossy(&o.stderr).into_owned() + &String::from_utf8_lossy(&o.stdout);
-                    let refused = ["ptrace: Operation not permitted", "PermissionError", "Could not attach"].iter().any(|w| said.contains(w));
-                    if refused { "the system doesn't let one program look into another; on Linux `sysctl kernel.yama.ptrace_scope=0` allows it, on macOS the same user must run both".into() } else { said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("debugpy doesn't start").to_owned() }
+                    let refused = ["ptrace: Operation not permitted", "PermissionError", "Could not attach", "Access is denied"].iter().any(|w| said.contains(w));
+                    if refused {
+                        if cfg!(windows) {
+                            "the system doesn't let one program look into another; both processes must run as the same user with compatible privileges".into()
+                        } else {
+                            "the system doesn't let one program look into another; on Linux `sysctl kernel.yama.ptrace_scope=0` allows it, on macOS the same user must run both".into()
+                        }
+                    } else {
+                        said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("debugpy doesn't start").to_owned()
+                    }
                 }
                 Err(e) => e.to_string(),
             };
@@ -856,19 +975,71 @@ fn parts(message: &str) -> Vec<(&str, &str)> {
     out
 }
 
+fn exit_code(status: std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        status.code().or_else(|| status.signal().map(|n| 128 + n))
+    }
+    #[cfg(not(unix))]
+    {
+        status.code()
+    }
+}
+
 fn end_group(pid: i32) {
+    #[cfg(unix)]
     // SAFETY: a signal to a process group we made; if it is gone, nothing happens.
-    unsafe { libc::kill(-pid, libc::SIGKILL) };
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    terminate_pid(pid);
+}
+
+fn terminate_pid(pid: i32) {
+    #[cfg(unix)]
+    // SAFETY: a signal to a process that has just talked to us.
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+        // SAFETY: OpenProcess/TerminateProcess/CloseHandle are called on a valid OS PID with checked handle.
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid as u32);
+            if !handle.is_null() {
+                TerminateProcess(handle, 1);
+                CloseHandle(handle);
+            }
+        }
+    }
+}
+
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
 }
 
 /// The folder that has the package `debugpy`: beside this program, or where the tests say.
 fn debugpy() -> Result<PathBuf, String> {
-    let beside = || Some(std::env::current_exe().ok()?.canonicalize().ok()?.parent()?.join("debugpy"));
+    let beside = || Some(strip_verbatim(std::env::current_exe().ok()?.canonicalize().ok()?).parent()?.join("debugpy"));
     let folder = std::env::var_os("SEMADEX_DEBUGPY_FOLDER").map(PathBuf::from).or_else(beside).unwrap_or_default();
     if folder.join("debugpy/__init__.py").exists() { Ok(folder) } else { Err(format!("debugpy is missing in {}; install the Python plugin again", folder.display())) }
 }
 
 /// The Python that a process runs.
+#[cfg(not(windows))]
 fn interpreter(pid: u64) -> Result<PathBuf, String> {
     let gone = || format!("there is no process {pid}");
     if cfg!(target_os = "linux") {
@@ -883,6 +1054,35 @@ fn interpreter(pid: u64) -> Result<PathBuf, String> {
     let out = Command::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().map_err(|e| format!("ps: {e}"))?;
     let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     if name.is_empty() { Err(gone()) } else { Ok(PathBuf::from(name)) }
+}
+
+#[cfg(windows)]
+fn interpreter(pid: u64) -> Result<PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, GetLastError};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+
+    let gone = || format!("there is no process {pid}");
+    let pid_u32 = u32::try_from(pid).map_err(|_| gone())?;
+    // SAFETY: OpenProcess returns null on failure; QueryFullProcessImageNameW writes at most `len` UTF-16 code units.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid_u32);
+        if handle.is_null() {
+            if GetLastError() == ERROR_INVALID_PARAMETER {
+                return Err(gone());
+            }
+            return Err(format!("process {pid}: {}", std::io::Error::last_os_error()));
+        }
+        let mut buf = vec![0u16; 4096];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &raw mut len);
+        let err = std::io::Error::last_os_error();
+        CloseHandle(handle);
+        if ok == 0 {
+            return Err(format!("process {pid}: {err}"));
+        }
+        Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize])))
+    }
 }
 
 #[cfg(test)]

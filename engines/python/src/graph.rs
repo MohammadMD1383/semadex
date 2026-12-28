@@ -168,7 +168,8 @@ fn is_main_check(e: &Expr) -> bool {
 const QUIET: &[&str] = &["typing", "warnings", "functools", "contextvars", "dataclasses", "inspect", "copy", "weakref", "types", "typing_extensions"];
 
 fn is_named(db: &ProjectDatabase, file: File, names: &[&str]) -> bool {
-    let path = file.path(db).as_str().trim_end_matches(".pyi").trim_end_matches("/__init__");
+    let raw = file.path(db).as_str().replace('\\', "/");
+    let path = raw.trim_end_matches(".pyi").trim_end_matches("/__init__");
     names.contains(&path.rsplit('/').next().unwrap_or("")) || path.contains("/logging")
 }
 

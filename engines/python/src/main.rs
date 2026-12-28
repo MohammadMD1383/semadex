@@ -61,12 +61,12 @@ use ty_project::{Db as _, ProjectDatabase, SemanticDb as _};
 use ty_project::parallel::ParallelIteratorExt;
 use ty_server::extension::{Context, Extension, install};
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 /// Gives memory back soon, also while nobody asks anything. By itself it would keep some 200 MB after a check of Django.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 // SAFETY: jemalloc reads a pointer to text that ends with a zero under this name, and nothing else has it.
 #[unsafe(export_name = "_rjem_malloc_conf")]
 pub static ALLOCATOR_SETTINGS: &[u8] = b"background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:0\0";

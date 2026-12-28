@@ -537,7 +537,7 @@ fn class(c: &ast::StmtClassDef) -> Class {
 
 /// What a file has, as the module of this name.
 pub fn module(text: &str, name: &str, file: String) -> Module {
-    let is_init = file.rsplit('/').next().is_some_and(|f| f.starts_with("__init__."));
+    let is_init = file.rsplit(['/', '\\']).next().is_some_and(|f| f.starts_with("__init__."));
     let parsed = ruff_python_parser::parse_unchecked_source(text, if file.ends_with(".pyi") { ast::PySourceType::Stub } else { ast::PySourceType::Python });
     let body = &parsed.syntax().body;
     let mut m = Module { is_init, file, offered: crate::names::offered(body), is_broken: !parsed.errors().is_empty(), ..Module::default() };

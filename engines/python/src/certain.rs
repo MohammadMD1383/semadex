@@ -854,7 +854,7 @@ fn is_missing_everywhere(db: &ProjectDatabase, file: File, range: TextRange) -> 
 /// Whether nothing in the project makes or extends a class that is there to be extended, as in a
 /// library. Its methods use what subclasses have.
 fn is_for_subclasses(db: &ProjectDatabase, file: File, inside: &Expr, class: &str) -> bool {
-    if file.path(db).as_str().split('/').any(|part| ["_vendor", "vendor", "vendored", "_vendored", "third_party", "extern"].contains(&part)) {
+    if file.path(db).as_str().split(['/', '\\']).any(|part| ["_vendor", "vendor", "vendored", "_vendored", "third_party", "extern"].contains(&part)) {
         return true;
     }
     if is_named(db, class, false) {
@@ -943,7 +943,7 @@ fn may_be_of_a_subclass(db: &ProjectDatabase, model: &SemanticModel, attribute: 
     certainty::classes(model, &attribute.value).into_iter().flatten().filter_map(|all| all.first().copied()).any(|(file, class)| {
         let source = source_text(db, file);
         // These say what an object can do, not what it is.
-        if file.is_stub(db) && file.path(db).as_str().rsplit('/').next().is_some_and(|f| ["typing.pyi", "typing_extensions.pyi", "io.pyi", "_io.pyi", "abc.pyi", "_collections_abc.pyi", "numbers.pyi"].contains(&f)) {
+        if file.is_stub(db) && file.path(db).as_str().rsplit(['/', '\\']).next().is_some_and(|f| ["typing.pyi", "typing_extensions.pyi", "io.pyi", "_io.pyi", "abc.pyi", "_collections_abc.pyi", "numbers.pyi"].contains(&f)) {
             return !matches!(class.as_str(), "StringIO" | "BytesIO" | "TextIOWrapper" | "BufferedReader" | "BufferedWriter");
         }
         let is_base = |l: &str| l.starts_with("class ") && l.split_once('(').is_some_and(|(_, bases)| is_among(bases, class));

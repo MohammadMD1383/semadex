@@ -116,7 +116,7 @@ impl Reader<'_> {
         let mut out = String::new();
         let file = self.names.file(self.db, module);
         let path = file.map(|f| f.path(self.db).as_str().to_string()).unwrap_or_default();
-        let is_init = path.rsplit('/').next().is_some_and(|n| n.starts_with("__init__."));
+        let is_init = path.rsplit(['/', '\\']).next().is_some_and(|n| n.starts_with("__init__."));
         let mut entries = Vec::new();
         let mut inner = Vec::new();
         for name in self.given(module, is_init) {
