@@ -1643,7 +1643,7 @@ impl GlobalState {
         );
         globs.push("**/.kotlin-analyzer/project.json".to_owned());
         if let Some(model) = &self.project_json {
-            globs.push(model.display().to_string());
+            globs.push(model.display().to_string().replace('\\', "/"));
         }
         let watchers: Vec<lsp_types::FileSystemWatcher> = globs
             .into_iter()

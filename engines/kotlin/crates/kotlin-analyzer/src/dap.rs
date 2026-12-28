@@ -630,11 +630,16 @@ fn launch_of(arguments: &Value, working_directory: &Path) -> Result<(Launch, Pat
         .flatten()
         .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
         .collect();
-    let name = Path::new(program)
+    let lower = Path::new(program)
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    let launch = match name.as_str() {
+    let name = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".bat"))
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .unwrap_or(&lower);
+    let launch = match name {
         "gradlew" | "gradle" => Launch::Gradle {
             root: directory.clone(),
             arguments: program_arguments,

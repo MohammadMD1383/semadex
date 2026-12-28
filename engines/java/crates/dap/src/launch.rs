@@ -463,6 +463,15 @@ impl Debuggee {
                 .stderr(Stdio::null())
                 .status();
         }
+        #[cfg(windows)]
+        if self.group {
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &self.child.id().to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         let _ = self.child.kill();
     }
 

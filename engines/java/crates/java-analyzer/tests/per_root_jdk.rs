@@ -284,6 +284,8 @@ impl Workspace {
         command
             .env_remove("JAVA_HOME")
             .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("LOCALAPPDATA", home.join("AppData").join("Local"))
             .env("XDG_CACHE_HOME", home.join(".cache"))
             .env("PATH", "")
             .env("JA_STATS_SAMPLES", "100");

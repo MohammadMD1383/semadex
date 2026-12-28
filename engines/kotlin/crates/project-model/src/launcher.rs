@@ -25,7 +25,8 @@ impl BuildTool {
     /// Its program on the `PATH`.
     pub fn program(self) -> &'static str {
         match (self, cfg!(windows)) {
-            (BuildTool::Gradle, _) => "gradle",
+            (BuildTool::Gradle, true) => "gradle.bat",
+            (BuildTool::Gradle, false) => "gradle",
             (BuildTool::Maven, true) => "mvn.cmd",
             (BuildTool::Maven, false) => "mvn",
         }

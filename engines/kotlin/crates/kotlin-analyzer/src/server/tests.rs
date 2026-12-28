@@ -1077,7 +1077,7 @@ fn java_stubs_are_written_and_kept_up_to_date() {
     let answer = client.request("semadex/javaStubs", json!({ "dir": dir }));
     assert_eq!(answer["loaded"], true, "{answer}");
     let folder = dir
-        .join(root.strip_prefix("/").unwrap())
+        .join(super::java_stubs::stub_rel_path(&root))
         .join("src/main/app");
     let circle = std::fs::read_to_string(folder.join("Circle.java")).unwrap();
     assert!(circle.contains("public class Circle { //@ 1:6"), "{circle}");

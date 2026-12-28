@@ -480,7 +480,13 @@ impl Kotlinc {
     /// The `kotlinc` of the machine.
     fn installed() -> Option<Kotlinc> {
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let programs = std::env::split_paths(&path).map(|p| p.join("kotlinc"));
+        let names: &[&str] = if cfg!(windows) {
+            &["kotlinc.bat", "kotlinc.cmd", "kotlinc.exe", "kotlinc"]
+        } else {
+            &["kotlinc"]
+        };
+        let programs = std::env::split_paths(&path)
+            .flat_map(|dir| names.iter().map(move |name| dir.join(name)));
         let homes = programs.filter_map(|p| {
             let program = p.canonicalize().ok()?;
             Some(program.parent()?.parent()?.to_owned())

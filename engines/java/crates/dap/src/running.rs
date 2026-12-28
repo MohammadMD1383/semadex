@@ -34,7 +34,7 @@ enum Agent {
 
 /// The host and port at which the JVM with this number listens.
 pub fn listener(pid: u64, java: &Path) -> anyhow::Result<(String, u16)> {
-    let args = arguments(pid).with_context(|| format!("There is no process {pid}"))?;
+    let args = arguments(pid, java).with_context(|| format!("There is no process {pid}"))?;
     match agent(&args) {
         Agent::Listens(Some(at)) => Ok(at),
         Agent::Listens(None) => ask(pid, java),
@@ -57,7 +57,8 @@ pub fn listener(pid: u64, java: &Path) -> anyhow::Result<(String, u16)> {
 }
 
 /// The command line of a process, and what its environment adds for a JVM.
-fn arguments(pid: u64) -> Option<String> {
+#[cfg(not(windows))]
+fn arguments(pid: u64, _java: &Path) -> Option<String> {
     if let Ok(line) = std::fs::read(format!("/proc/{pid}/cmdline")) {
         let mut all = String::from_utf8_lossy(&line).replace('\0', " ");
         let environment = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
@@ -77,6 +78,32 @@ fn arguments(pid: u64) -> Option<String> {
         .ok()?;
     let all = String::from_utf8_lossy(&shown.stdout).into_owned();
     (!all.trim().is_empty()).then_some(all)
+}
+
+/// The command line of a process on Windows: asks `jcmd` for the JVM's arguments (including
+/// `JAVA_TOOL_OPTIONS` / `_JAVA_OPTIONS` / `JDK_JAVA_OPTIONS`), falling back to `tasklist` to
+/// distinguish a missing PID from a running non-JVM process.
+#[cfg(windows)]
+fn arguments(pid: u64, java: &Path) -> Option<String> {
+    let jcmd = java.with_file_name("jcmd.exe");
+    let mut command = Command::new(&jcmd);
+    command.args([&pid.to_string(), "VM.command_line"]);
+    if let Ok(output) = finish(command) {
+        return Some(output);
+    }
+    let filter = format!("PID eq {pid}");
+    let shown = Command::new("tasklist")
+        .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&shown.stdout);
+    let token = format!("\"{pid}\"");
+    stdout
+        .lines()
+        .any(|line| line.split(',').nth(1).is_some_and(|col| col.trim() == token))
+        .then(String::new)
 }
 
 fn agent(args: &str) -> Agent {
