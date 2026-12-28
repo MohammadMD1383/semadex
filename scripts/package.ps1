@@ -186,8 +186,9 @@ try {
             $name = "semadex-$Platform"
         }
         else {
-            $engines = if ($part -eq 'jvm') { @('java', 'kotlin') } else { @($part) }
-            & (Join-Path $PSScriptRoot 'build-engines.ps1') @engines
+            [string[]]$engines = if ($part -eq 'jvm') { @('java', 'kotlin') } else { @($part) }
+            $global:LASTEXITCODE = 0
+            & (Join-Path $PSScriptRoot 'build-engines.ps1') -Engines $engines
             if ($LASTEXITCODE -ne 0) {
                 throw "build-engines.ps1 failed for $part with exit code $LASTEXITCODE"
             }

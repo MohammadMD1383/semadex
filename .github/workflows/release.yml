@@ -125,7 +125,7 @@ jobs:
           distribution: temurin
           java-version: 21
       - run: |
-          $plugins = Get-ChildItem -Directory plugins | Sort-Object Name | Select-Object -ExpandProperty Name
+          $plugins = @(Get-ChildItem -Directory plugins | Sort-Object Name | Select-Object -ExpandProperty Name)
           pwsh -File scripts/try-release.ps1 dist @plugins
           exit $LASTEXITCODE
   publish:

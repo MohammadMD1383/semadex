@@ -73,7 +73,8 @@ try {
     [System.Environment]::SetEnvironmentVariable('XDG_DATA_HOME', $DataDir, 'Process')
     [System.Environment]::SetEnvironmentVariable('SEMADEX_PLUGIN_PATH', $null, 'Process')
 
-    & (Join-Path $DistFull 'install.ps1') @Plugins
+    $global:LASTEXITCODE = 0
+    & (Join-Path $DistFull 'install.ps1') -Plugins $Plugins
     if ($LASTEXITCODE -ne 0) {
         throw "install.ps1 failed with exit code $LASTEXITCODE"
     }
