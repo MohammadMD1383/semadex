@@ -78,7 +78,7 @@ the place, the code, the variables and the calls. The program then waits for the
 `next`, `into`, `out`, `continue`, `eval`, `show --frame 2`, `break`, `stop`. A breakpoint is
 `file:12` or the name of a function, `file:12 if n > 3`, or `file:12 log n, total`, which prints the values each time and goes
 on. At the end it says which breakpoints were never reached. `debug attach PID` does the same with a
-program that runs already, so far for Java, Kotlin, Go, Rust, PHP, Python, Node.js, Deno and Chrome, and
+program that runs already, so far for Java, Kotlin, Go, Rust, PHP, Python, Node.js, Deno, Bun and Chrome.
 `debug stop` lets that one go on.
 
 Works for:
@@ -98,7 +98,11 @@ Works for:
   runners. Attaching opens the inspector of a process with a signal, on port 9229, and closes it
   afterwards. The worker threads that run already are part of it, but not those that a worker started.
 - **Deno and Bun**, such as `debug start -- deno test` or `debug start -- bun run dev`, and what these start.
-  Bun from 1.4.5 on. Attaching works for a Deno that was started with `--inspect`.
+  Use Bun 1.4.5 or later. To attach to Deno, start it with `--inspect`.
+  To attach to Bun, open `node:inspector` on port 9229 at startup. Bun's `--inspect` speaks a
+  different protocol, and Semadex cannot open Bun's inspector with a signal. For example, put
+  `require("node:inspector").open(9229)` in `inspect.ts` and run `bun --preload ./inspect.ts server.ts`.
+  In another terminal, run `semadex debug attach PID` with the Bun process ID.
 - **Pages in Chrome, Chromium or Edge**: `debug start --at src/App.tsx:27 -- browser http://localhost:5173`
   opens the page in a browser of its own that nobody sees (`--headed` shows it), with breakpoints set
   before the first script. When the page has loaded, `debug eval 'document.querySelector("button").click()'`

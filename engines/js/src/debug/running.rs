@@ -26,7 +26,11 @@ pub fn inspector(pid: i32) -> Result<(String, bool), String> {
         return Ok((url, false));
     }
     if program(pid).is_some_and(|n| n.starts_with("bun")) {
-        return Err(format!("process {pid} is Bun, which can't be joined while it runs; start it with `debug start -- bun ..`"));
+        return Err(format!(
+            "no compatible inspector found for Bun process {pid}. A signal cannot open one for Bun. \
+             Call `require('node:inspector').open({PORT})` at startup and retry `debug attach PID`, \
+             or launch with `debug start -- bun server.ts`"
+        ));
     }
     // The signal ends a program that does not expect it.
     if !expects_signal(pid) {

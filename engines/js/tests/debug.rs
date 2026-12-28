@@ -343,6 +343,43 @@ fn a_running_program_is_attached_to_and_let_go() {
 }
 
 #[test]
+fn bun_attach_needs_a_listening_node_inspector() {
+    if !has("bun") {
+        return;
+    }
+    let _one = ATTACHING.lock().unwrap_or_else(|e| e.into_inner());
+    for inspect in [true, false] {
+        let mut a = Adapter::on(&[
+            ("inspect.ts", "require('node:inspector').open(9229)"),
+            ("server.ts", "setInterval(() => {}, 1000); console.log('up')"),
+        ]);
+        let mut bun = Command::new("bun");
+        if inspect {
+            bun.args(["--preload", "./inspect.ts"]);
+        }
+        let mut running = Running(bun.arg("server.ts").current_dir(&a.root).stdout(Stdio::piped()).spawn().unwrap());
+        let c = &mut running.0;
+        let mut line = String::new();
+        BufReader::new(c.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "up");
+        a.ask("attach", json!({"processId": c.id()}));
+        if inspect {
+            a.ask("configurationDone", json!({}));
+            assert_eq!(a.ask("evaluate", json!({"expression": "process.pid"}))["result"], c.id().to_string());
+            a.ask("disconnect", json!({"terminateDebuggee": false}));
+            assert!(a.child.wait().unwrap().success());
+        } else {
+            let r = a.answer("configurationDone", json!({}));
+            assert_eq!(r["success"], false, "{r}");
+            let message = r["message"].as_str().unwrap();
+            assert!(message.contains("signal") && message.contains("node:inspector") && message.contains("9229"), "{message}");
+            assert!(message.contains("debug attach") && message.contains("debug start -- bun"), "{message}");
+        }
+        assert!(c.try_wait().unwrap().is_none(), "the program ended");
+    }
+}
+
+#[test]
 fn a_condition_that_fails_is_told() {
     let problems = |code: &str, breakpoints: Value| -> (Value, Vec<String>) {
         let mut a = Adapter::on(&[("a.js", code)]);
