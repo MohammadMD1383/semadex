@@ -2,9 +2,9 @@ name: Rust engine
 on:
   push:
     branches: [main]
-    paths: ["engines/rust/**", "plugins/rust/**", "scripts/build-engines.sh", ".github/workflows/rust-engine.yml"]
+    paths: ["engines/rust/**", "plugins/rust/**", "scripts/build-engines.sh", "scripts/build-engines.ps1", ".github/workflows/rust-engine.yml"]
   pull_request:
-    paths: ["engines/rust/**", "plugins/rust/**", "scripts/build-engines.sh", ".github/workflows/rust-engine.yml"]
+    paths: ["engines/rust/**", "plugins/rust/**", "scripts/build-engines.sh", "scripts/build-engines.ps1", ".github/workflows/rust-engine.yml"]
 permissions:
   contents: read
 # A new push ends the checks of the one before: there are few Macs, and the newest state has all changes.
@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     # A hanging test would run for six hours.
     timeout-minutes: 60
@@ -27,11 +27,16 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: plugins/rust/bin
-          key: rust-tools-${{ runner.os }}-${{ hashFiles('engines/rust/fetch.sh', 'engines/rust/ridx.patch', 'scripts/build-engines.sh', 'engines/rust/toolchain') }}
+          key: rust-tools-${{ runner.os }}-${{ hashFiles('engines/rust/fetch.sh', 'engines/rust/ridx.patch', 'scripts/build-engines.sh', 'scripts/build-engines.ps1', 'engines/rust/toolchain') }}
       - run: rustup toolchain install stable --profile minimal --component clippy
-      - run: rustup toolchain install "$(cat engines/rust/toolchain)" --profile minimal --component rust-src,rustc-dev,llvm-tools
-      - if: steps.bin.outputs.cache-hit != 'true'
+      - if: runner.os != 'Windows'
+        run: rustup toolchain install "$(cat engines/rust/toolchain)" --profile minimal --component rust-src,rustc-dev,llvm-tools
+      - if: runner.os == 'Windows'
+        run: rustup toolchain install (Get-Content engines/rust/toolchain -Raw).Trim() --profile minimal --component rust-src,rustc-dev,llvm-tools
+      - if: steps.bin.outputs.cache-hit != 'true' && runner.os != 'Windows'
         run: scripts/build-engines.sh rust
+      - if: steps.bin.outputs.cache-hit != 'true' && runner.os == 'Windows'
+        run: pwsh -File scripts/build-engines.ps1 rust
       # At once, so that a failing test doesn't lose them.
       - if: steps.bin.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -49,6 +54,16 @@ jobs:
           echo "7597239aa3769e75058be5ed359dbfe067f5e7714a5f052c45dd81d509aec17f  $RUNNER_TEMP/samply.tar.xz" | shasum -a 256 -c
           tar xf "$RUNNER_TEMP/samply.tar.xz" -C "$RUNNER_TEMP" --strip-components 1
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - if: runner.os == 'Windows'
+        run: |
+          $llvmBin = 'C:\Program Files\LLVM\bin'
+          if (-not (Get-Command lldb-dap.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "$llvmBin\lldb-dap.exe")) {
+            choco install -y llvm --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (Test-Path $llvmBin) {
+            Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+          }
       - run: cargo test --locked
         working-directory: engines/rust
       # What macOS uses to profile, tried here because it writes the same recordings.

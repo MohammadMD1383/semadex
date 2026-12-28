@@ -2,9 +2,9 @@ name: Python engine
 on:
   push:
     branches: [main]
-    paths: ["engines/python/**", "plugins/python/**", ".github/workflows/python-engine.yml"]
+    paths: ["engines/python/**", "plugins/python/**", "scripts/build-engines.ps1", ".github/workflows/python-engine.yml"]
   pull_request:
-    paths: ["engines/python/**", "plugins/python/**", ".github/workflows/python-engine.yml"]
+    paths: ["engines/python/**", "plugins/python/**", "scripts/build-engines.ps1", ".github/workflows/python-engine.yml"]
 permissions:
   contents: read
 # A new push to a pull request ends the checks of the one before.
@@ -16,19 +16,30 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     # A hanging test would run for six hours.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy
-      - run: engines/python/fetch.sh
+      - if: runner.os != 'Windows'
+        run: engines/python/fetch.sh
+      - if: runner.os == 'Windows'
+        run: pwsh -File scripts/build-engines.ps1 -FetchOnly python
       # The debugger's tests stop in pytest, and attach to a program that runs.
-      - run: |
+      - if: runner.os != 'Windows'
+        run: |
           python3 -m venv "$RUNNER_TEMP/python"
           "$RUNNER_TEMP/python/bin/pip" install -q pytest
           echo "$RUNNER_TEMP/python/bin" >> "$GITHUB_PATH"
+      - if: runner.os == 'Windows'
+        run: |
+          python -m venv "$env:RUNNER_TEMP\python"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\python\Scripts\pip.exe" install -q pytest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_PATH -Value "$env:RUNNER_TEMP\python\Scripts"
       - if: runner.os == 'Linux'
         run: sudo sysctl kernel.yama.ptrace_scope=0 && (which gdb || (sudo apt-get update && sudo apt-get install -y gdb))
       - if: runner.os == 'macOS'

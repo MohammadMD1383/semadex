@@ -2,9 +2,9 @@ name: PHP engine
 on:
   push:
     branches: [main]
-    paths: ["engines/php/**", "plugins/php/**", ".github/workflows/php-engine.yml"]
+    paths: ["engines/php/**", "plugins/php/**", "scripts/build-engines.ps1", ".github/workflows/php-engine.yml"]
   pull_request:
-    paths: ["engines/php/**", "plugins/php/**", ".github/workflows/php-engine.yml"]
+    paths: ["engines/php/**", "plugins/php/**", "scripts/build-engines.ps1", ".github/workflows/php-engine.yml"]
 permissions:
   contents: read
 # A new push ends the checks of the one before: there are few Macs, and the newest state has all changes.
@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     # A hanging test would run for six hours.
     timeout-minutes: 60
@@ -33,7 +33,16 @@ jobs:
           echo "$bin" >> "$GITHUB_PATH"
           "$bin/pecl" install xdebug
           "$bin/php" -v | grep Xdebug
-      - run: engines/php/fetch.sh
+      - if: runner.os == 'Windows'
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.4"
+          extensions: xdebug
+          coverage: xdebug
+      - if: runner.os != 'Windows'
+        run: engines/php/fetch.sh
+      - if: runner.os == 'Windows'
+        run: pwsh -File scripts/build-engines.ps1 -FetchOnly php
       - run: cargo test --locked
         working-directory: engines/php
       - run: cargo clippy --locked --all-targets -p semadex-php -- -D warnings

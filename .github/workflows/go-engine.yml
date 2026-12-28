@@ -2,9 +2,9 @@ name: Go engine
 on:
   push:
     branches: [main]
-    paths: ["engines/go/**", "scripts/build-engines.sh", ".github/workflows/go-engine.yml"]
+    paths: ["engines/go/**", "scripts/build-engines.sh", "scripts/build-engines.ps1", ".github/workflows/go-engine.yml"]
   pull_request:
-    paths: ["engines/go/**", "scripts/build-engines.sh", ".github/workflows/go-engine.yml"]
+    paths: ["engines/go/**", "scripts/build-engines.sh", "scripts/build-engines.ps1", ".github/workflows/go-engine.yml"]
 permissions:
   contents: read
 # A new push ends the checks of the one before: there are few Macs, and the newest state has all changes.
@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     # A hanging test would run for six hours.
     timeout-minutes: 45
@@ -26,10 +26,19 @@ jobs:
         with:
           go-version: '1.27'
           cache: false
-      - run: scripts/build-engines.sh go
-      - run: go vet ./internal/server ./internal/golang ./internal/cache && go test ./internal/test/semadex ./internal/analysis/unclosed ./internal/analysis/failed ./internal/server ./internal/golang
+      - if: runner.os != 'Windows'
+        run: scripts/build-engines.sh go
+      - if: runner.os == 'Windows'
+        run: pwsh -File scripts/build-engines.ps1 go
+      - run: go vet ./internal/server ./internal/golang ./internal/cache
         working-directory: engines/go/target/gopls
-      - run: go vet . && go test -timeout 4m .
+      - run: go test ./internal/test/semadex ./internal/analysis/unclosed ./internal/analysis/failed ./internal/server ./internal/golang
+        working-directory: engines/go/target/gopls
+      - run: go vet .
         working-directory: engines/go/debug
-      - run: go vet . && go test -timeout 4m .
+      - run: go test -timeout 4m .
+        working-directory: engines/go/debug
+      - run: go vet .
+        working-directory: engines/go/nil
+      - run: go test -timeout 4m .
         working-directory: engines/go/nil
