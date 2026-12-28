@@ -1,9 +1,116 @@
 //! The real program, daemon included, on the toy engine from `examples/`.
 
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn toy_engine_bin() -> PathBuf {
+    let exe = Path::new(env!("CARGO_BIN_EXE_semadex"))
+        .parent()
+        .unwrap()
+        .join("examples")
+        .join(format!("toy_engine{}", std::env::consts::EXE_SUFFIX));
+    assert!(exe.exists(), "`cargo test` builds {}", exe.display());
+    semadex::platform::canonical(&exe).unwrap_or(exe)
+}
+
+fn toy_debugger_bin() -> PathBuf {
+    let exe = toy_engine_bin().with_file_name(format!("toy_debugger{}", std::env::consts::EXE_SUFFIX));
+    assert!(exe.exists(), "`cargo test` builds {}", exe.display());
+    exe
+}
+
+fn toml_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap()
+}
+
+fn wait_for_file(path: &Path, limit: Duration) {
+    let begin = Instant::now();
+    while !path.exists() {
+        assert!(begin.elapsed() < limit, "timed out waiting for marker {}", path.display());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn kill_pid(pid: u32, force: bool) {
+    #[cfg(unix)]
+    {
+        let sig = if force { "-9" } else { "-TERM" };
+        assert!(Command::new("kill").args([sig, &pid.to_string()]).status().unwrap().success());
+    }
+    #[cfg(windows)]
+    {
+        let _ = force;
+        assert!(
+            Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
+fn copy_executable(src: &Path, dst: &Path) {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        // Not copied by this process: what other tests start meanwhile would keep it open, "text file busy".
+        assert!(Command::new("cp").arg(src).arg(dst).status().unwrap().success());
+    }
+    #[cfg(windows)]
+    {
+        std::fs::copy(src, dst).unwrap();
+    }
+}
+
+fn sha256_hex(path: &Path) -> String {
+    let bytes = std::fs::read(path).unwrap();
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn write_tar_gz(archive: &Path, root_name: &str, src_dir: &Path) {
+    let file = std::fs::File::create(archive).unwrap();
+    let gz = GzEncoder::new(file, Compression::default());
+    let mut tar = tar::Builder::new(gz);
+    tar.append_dir_all(root_name, src_dir).unwrap();
+    tar.finish().unwrap();
+}
+
+fn write_zip(archive: &Path, root_name: &str, src_dir: &Path) {
+    fn add_dir(zip: &mut zip::ZipWriter<std::fs::File>, base: &Path, prefix: &str) {
+        for entry in std::fs::read_dir(base).unwrap().flatten() {
+            let path = entry.path();
+            let name = format!("{prefix}/{}", entry.file_name().to_string_lossy());
+            if path.is_dir() {
+                add_dir(zip, &path, &name);
+            } else {
+                let opts = zip::write::SimpleFileOptions::default();
+                #[cfg(unix)]
+                let opts = {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+                    opts.unix_permissions(mode & 0o777)
+                };
+                zip.start_file(name, opts).unwrap();
+                zip.write_all(&std::fs::read(&path).unwrap()).unwrap();
+            }
+        }
+    }
+    let file = std::fs::File::create(archive).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    add_dir(&mut zip, src_dir, root_name);
+    zip.finish().unwrap();
+}
 
 struct Project {
     dir: tempfile::TempDir,
@@ -12,11 +119,17 @@ struct Project {
 
 impl Project {
     fn new() -> Project {
+        Self::named("project")
+    }
+
+    fn named(folder: &str) -> Project {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
-        let engine = Path::new(env!("CARGO_BIN_EXE_semadex")).parent().unwrap().join("examples/toy_engine");
-        assert!(engine.exists(), "`cargo test` builds {}", engine.display());
-        let plugin = base.join("plugins/toy");
+        let base = semadex::platform::canonical(dir.path()).unwrap();
+        let engine = toy_engine_bin();
+        let debugger = toy_debugger_bin();
+        let engine_s = toml_str(&engine.display().to_string());
+        let debugger_s = toml_str(&debugger.display().to_string());
+        let plugin = base.join("plugins").join("toy");
         std::fs::create_dir_all(&plugin).unwrap();
         std::fs::create_dir_all(base.join("run")).unwrap();
         let manifest = format!(
@@ -26,25 +139,25 @@ name = "Toy"
 version = "1"
 [[engine]]
 id = "toy"
-command = ["{}"]
+command = [{engine_s}]
 languages = {{ toy = "toy" }}
 roots = ["toy.root"]
 background-progress = ["toy/"]
 [[task]]
 name = "verify"
-command = ["sh", "-c", "echo a.toy:2: bad; exit 3"]
+command = [{engine_s}, "--tool", "lines", "3", "a.toy:2: bad"]
 problems = ['^(?P<file>\S+):(?P<line>\d+): (?P<message>.+)$']
 
 [[task]]
 name = "test"
-command = ["printf", '%s\n', "a.toy:1:E7: failed", " left: 1", "right: 2", "a.toy:2:E8: failed", "", "the end"]
+command = [{engine_s}, "--tool", "lines", "0", "a.toy:1:E7: failed", " left: 1", "right: 2", "a.toy:2:E8: failed", "", "the end"]
 problems = ['^(?P<file>\S+):(?P<line>\d+):(?P<code>\w+): (?P<message>.+)$']
 details = 5
 
 [[task]]
 name = "{{script}}"
 scripts = "scripts.json"
-command = ["echo", "running", "{{script}}"]
+command = [{engine_s}, "--tool", "echo", "running", "{{script}}"]
 show = true
 
 [[task]]
@@ -54,17 +167,15 @@ about = "WORDS: asks the engine"
 
 [[debugger]]
 id = "toy"
-command = ["{}"]
+command = [{debugger_s}]
 programs = ["toy"]
 launch = {{ words = "{{args}}", folder = "{{cwd}}" }}
 attach = {{ process = "{{pid}}", folder = "{{cwd}}" }}
-"#,
-            engine.display(),
-            engine.with_file_name("toy_debugger").display()
+"#
         );
         std::fs::write(plugin.join("plugin.toml"), manifest).unwrap();
-        let root = base.join("project");
-        std::fs::create_dir(&root).unwrap();
+        let root = base.join(folder);
+        std::fs::create_dir_all(&root).unwrap();
         let p = Project { dir, root };
         p.write("toy.root", "");
         p.write("a.toy", "def one\nuse two\n");
@@ -73,7 +184,11 @@ attach = {{ process = "{{pid}}", folder = "{{cwd}}" }}
     }
 
     fn write(&self, name: &str, text: &str) {
-        std::fs::write(self.root.join(name), text).unwrap();
+        let p = self.root.join(name);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(p, text).unwrap();
     }
 
     fn read(&self, name: &str) -> String {
@@ -83,11 +198,12 @@ attach = {{ process = "{{pid}}", folder = "{{cwd}}" }}
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_semadex"));
         // On macOS the folder for temporary files is behind a link.
-        let base = self.dir.path().canonicalize().unwrap();
+        let base = semadex::platform::canonical(self.dir.path()).unwrap();
         c.args(args).current_dir(&self.root);
         c.env("SEMADEX_PLUGIN_PATH", base.join("plugins")).env("XDG_RUNTIME_DIR", base.join("run"));
         c.env("XDG_DATA_HOME", base.join("none")).env("XDG_CACHE_HOME", base.join("cache"));
-        c.env("HOME", base.join("home")).env_remove("CLAUDE_CONFIG_DIR").env_remove("CODEX_HOME").env_remove("COPILOT_HOME").env_remove("CI");
+        c.env("HOME", base.join("home")).env("USERPROFILE", base.join("home")).env("LOCALAPPDATA", base.join("local"));
+        c.env_remove("CLAUDE_CONFIG_DIR").env_remove("CODEX_HOME").env_remove("COPILOT_HOME").env_remove("CI");
         c
     }
 
@@ -173,8 +289,7 @@ fn libraries_are_found_by_name() {
     std::fs::write(lib.join("base.toy"), "def Base\ndef Base::hello\ndef x::Same\n").unwrap();
     std::fs::write(lib.join("other.toy"), "def y::Same\ndef onePlus\n").unwrap();
     p.write("child.toy", "def Child < Base\ndef Child::own\n");
-    let base = lib.join("base.toy");
-    let base = base.display();
+    let base = semadex::platform::slash(&lib.join("base.toy"));
     // The project comes first, and a library only where it has the very name.
     assert_eq!(p.ok(&["search", "one"]), "a.toy:1:5  function one\n");
     assert_eq!(p.ok(&["find", "one"]), "a.toy:1:5  function one\n", "a name agents try first");
@@ -416,7 +531,13 @@ fn the_scripts_of_a_project_are_tasks() {
     p.write("scripts.json", r#"{"scripts": {"verify": "a", "e2e:fast": "b"}}"#);
     // A plugin's own `verify` comes before the script of that name.
     let tasks = p.ok(&["tasks"]);
-    assert!(tasks.starts_with("verify  sh -c echo a.toy:2: bad; exit 3\n") && tasks.contains("\ne2e:fast  echo running e2e:fast\nask  WORDS: asks the engine\nduplicates  "), "{tasks}");
+    assert!(
+        tasks.starts_with("verify  ")
+            && tasks.contains("--tool lines 3 a.toy:2: bad\n")
+            && tasks.contains("\ne2e:fast  ")
+            && tasks.contains("--tool echo running e2e:fast\nask  WORDS: asks the engine\nduplicates  "),
+        "{tasks}"
+    );
     assert_eq!(tasks.matches("verify").count(), 1);
     assert!(p.ok(&["run", "e2e:fast", "--", "now"]).starts_with("running e2e:fast now\ne2e:fast ok in "));
     std::fs::create_dir_all(p.root.join("packages/a")).unwrap();
@@ -452,9 +573,10 @@ fn a_task_of_two_languages_goes_to_the_one_with_a_project() {
     // Before `toy` in the order of plugins, and without a project here.
     let other = p.dir.path().join("plugins/other");
     std::fs::create_dir_all(&other).unwrap();
-    let engine = r#"command = ["false"]
-languages = { other = "other" }
-roots = ["other.toml"]"#;
+    let tool = toml_str(&toy_engine_bin().display().to_string());
+    let engine = format!(
+        "command = [{tool}, \"--tool\", \"false\"]\nlanguages = {{ other = \"other\" }}\nroots = [\"other.toml\"]"
+    );
     let manifest = format!(
         "schema = 1\nid = \"other\"\nname = \"Other\"\nversion = \"1\"\n[[engine]]\nid = \"other\"\n{engine}\n[[task]]\nname = \"ask\"\nengine = \"other\"\n"
     );
@@ -656,12 +778,17 @@ fn a_program_that_runs_already_is_debugged_and_let_go() {
     // Another language could join as well, so without a breakpoint the program's name tells.
     let other = p.dir.path().join("plugins/other");
     std::fs::create_dir_all(&other).unwrap();
-    let manifest = |programs: &str| format!("schema = 1\nid = \"other\"\nname = \"Other\"\nversion = \"1\"\n[[debugger]]\nid = \"other\"\ncommand = [\"false\"]\nprograms = [{programs}]\nfiles = [\"other\"]\nlaunch = {{}}\nattach = {{}}\n");
-    let mut runs = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+    let tool = toml_str(&toy_engine_bin().display().to_string());
+    let manifest = |programs: &str| {
+        format!(
+            "schema = 1\nid = \"other\"\nname = \"Other\"\nversion = \"1\"\n[[debugger]]\nid = \"other\"\ncommand = [{tool}, \"--tool\", \"false\"]\nprograms = [{programs}]\nfiles = [\"other\"]\nlaunch = {{}}\nattach = {{}}\n"
+        )
+    };
+    let mut runs = Command::new(toy_engine_bin()).args(["--tool", "sleep", "60"]).spawn().unwrap();
     let pid = runs.id().to_string();
     std::fs::write(other.join("plugin.toml"), manifest("")).unwrap();
     assert!(p.run(&["debug", "attach", &pid]).2.contains("give a breakpoint"));
-    std::fs::write(other.join("plugin.toml"), manifest("\"sleep\"")).unwrap();
+    std::fs::write(other.join("plugin.toml"), manifest("\"toy_engine\"")).unwrap();
     let why = p.run(&["debug", "attach", &pid]).2;
     assert!(!why.contains("give a breakpoint"), "{why}");
     runs.kill().unwrap();
@@ -699,9 +826,13 @@ fn a_killed_engine_is_started_again() {
     let p = Project::new();
     p.ok(&["def", "one"]);
     let v: Value = serde_json::from_str(&p.ok(&["status", "--json"])).unwrap();
-    let pid = v["engines"][0]["pid"].to_string();
-    assert!(Command::new("kill").args(["-9", &pid]).status().unwrap().success());
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    let pid = v["engines"][0]["pid"].as_u64().unwrap() as u32;
+    kill_pid(pid, true);
+    let begin = Instant::now();
+    while semadex::platform::process_alive(pid) {
+        assert!(begin.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
     p.ok(&["def", "one"]);
 }
 
@@ -710,19 +841,35 @@ fn stop_ends_an_engine_that_is_at_work() {
     let p = Project::new();
     p.ok(&["def", "one"]);
     let v: Value = serde_json::from_str(&p.ok(&["status", "--json"])).unwrap();
-    let pid = v["engines"][0]["pid"].as_u64().unwrap().to_string();
-    let runs = || Command::new("kill").args(["-0", &pid]).stderr(Stdio::null()).status().unwrap().success();
-    assert!(runs());
-    // Sleeps for 2 seconds in the engine.
-    let asked = p.command(&["run", "ask", "--", "slowly"]).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    let daemon_pid = v["pid"].as_u64().unwrap() as u32;
+    let pid = v["engines"][0]["pid"].as_u64().unwrap() as u32;
+    assert!(semadex::platform::process_alive(pid));
+    // Synchronize via a marker written by the engine once the request is in flight (no fixed sleep).
+    let marker = p.dir.path().join("in-flight.started");
+    let asked = p
+        .command(&["run", "ask", "--", "wait", marker.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_file(&marker, Duration::from_secs(15));
     p.ok(&["stop"]);
-    assert!(!runs());
+    let begin = Instant::now();
+    while semadex::platform::process_alive(pid) {
+        assert!(begin.elapsed() < Duration::from_secs(10), "engine {pid} still alive after stop");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     // It doesn't start everything again.
     let asked = asked.wait_with_output().unwrap();
     assert!(!asked.status.success());
-    assert!(String::from_utf8(asked.stderr).unwrap().contains("stopped by `semadex stop`"));
+    let stderr = String::from_utf8(asked.stderr).unwrap();
+    assert!(stderr.contains("stopped by `semadex stop`"), "{stderr}");
     assert_eq!(p.ok(&["stop"]), "nothing was running\n");
+    // Stopping and restarting the daemon works cleanly and produces a new daemon PID.
+    assert_eq!(p.ok(&["refs", "one"]), "b.toy\n  2:5  use one\n");
+    let v2: Value = serde_json::from_str(&p.ok(&["status", "--json"])).unwrap();
+    let restarted_pid = v2["pid"].as_u64().unwrap() as u32;
+    assert_ne!(restarted_pid, daemon_pid);
 }
 
 #[test]
@@ -823,7 +970,8 @@ fn mcp_offers_the_same_answers() {
         json!({"method": "notifications/initialized"}),
         json!({"id": 2, "method": "tools/list"}),
         json!({"id": 3, "method": "tools/call", "params": {"name": "inspect", "arguments": {"at": "one", "what": "def"}}}),
-        json!({"id": 4, "method": "tools/call", "params": {"name": "inspect", "arguments": {"at": "one", "what": "stop"}}}),
+        json!({"id": 4, "method": "tools/call", "params": {"name": "related", "arguments": {"at": "one", "what": "refs"}}}),
+        json!({"id": 5, "method": "tools/call", "params": {"name": "inspect", "arguments": {"at": "one", "what": "stop"}}}),
     ] {
         writeln!(input, "{m}").unwrap();
     }
@@ -831,10 +979,11 @@ fn mcp_offers_the_same_answers() {
     let out = String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap();
     let mut replies: Vec<Value> = out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     replies.sort_by_key(|r| r["id"].as_u64());
-    assert_eq!(replies.len(), 4);
+    assert_eq!(replies.len(), 5);
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(replies[2]["result"]["content"][0]["text"], "a.toy:1:5  def one");
-    assert_eq!(replies[3]["result"]["isError"], true);
+    assert_eq!(replies[3]["result"]["content"][0]["text"], "b.toy\n  2:5  use one");
+    assert_eq!(replies[4]["result"]["isError"], true);
 }
 
 /// Adds a second language, `.tic`, whose names the first one can use.
@@ -956,47 +1105,59 @@ fn a_package_moves_with_its_folders_in_every_source_root() {
 #[test]
 fn plugins_come_from_a_release_an_archive_or_a_folder() {
     let p = Project::new();
-    let base = p.dir.path().canonicalize().unwrap();
+    let base = semadex::platform::canonical(p.dir.path()).unwrap();
     let release = base.join("release");
-    let sh = |script: &str| {
-        let o = Command::new("sh").args(["-ec", script]).current_dir(&base).output().unwrap();
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    };
-    let archive = format!("semadex-plugin-go-{}-{}.tar.gz", std::env::consts::ARCH, std::env::consts::OS);
-    sh(&format!(
-        "mkdir -p new/go/bin release; echo '#!/bin/sh' > new/go/bin/e
-        printf 'schema=1\\nid=\"go\"\\nname=\"Go\"\\nversion=\"2\"\\n[[engine]]\\nid=\"go\"\\ncommand=[\"{{plugin}}/bin/e\"]\\nlanguages={{go=\"go\"}}\\n' > new/go/plugin.toml
-        tar -czf release/{archive} -C new go; cd release; sha256sum {archive} > SHA256SUMS"
-    ));
+    std::fs::create_dir_all(&release).unwrap();
+    let src = base.join("new").join("go");
+    std::fs::create_dir_all(src.join("bin")).unwrap();
+    let bin_name = format!("e{}", std::env::consts::EXE_SUFFIX);
+    std::fs::write(src.join("bin").join(&bin_name), "#!/bin/sh\n").unwrap();
+    std::fs::write(
+        src.join("plugin.toml"),
+        "schema=1\nid=\"go\"\nname=\"Go\"\nversion=\"2\"\n[[engine]]\nid=\"go\"\ncommand=[\"{plugin}/bin/e\"]\nlanguages={go=\"go\"}\n",
+    )
+    .unwrap();
+    let ext = if cfg!(windows) { "zip" } else { "tar.gz" };
+    let archive = format!("semadex-plugin-go-{}-{}.{ext}", std::env::consts::ARCH, std::env::consts::OS);
+    let archive_path = release.join(&archive);
+    if cfg!(windows) {
+        write_zip(&archive_path, "go", &src);
+    } else {
+        write_tar_gz(&archive_path, "go", &src);
+    }
+    std::fs::write(release.join("SHA256SUMS"), format!("{}  {archive}\n", sha256_hex(&archive_path))).unwrap();
     // A program away from this checkout, which has plugins of its own.
-    let program = base.join("bin/semadex");
-    // Not copied by this process: what other tests start meanwhile would keep it open, "text file busy".
-    sh(&format!("mkdir bin; cp '{}' bin/semadex", env!("CARGO_BIN_EXE_semadex")));
+    let program = base.join("bin").join(format!("semadex{}", std::env::consts::EXE_SUFFIX));
+    copy_executable(Path::new(env!("CARGO_BIN_EXE_semadex")), &program);
     let run = |args: &[&str]| {
         let like = p.command(args);
         let mut c = Command::new(&program);
         c.args(args).current_dir(like.get_current_dir().unwrap());
         c.envs(like.get_envs().filter_map(|(k, v)| Some((k, v?))));
-        c.env("SEMADEX_PLUGINS_URL", format!("file://{}", release.display()));
+        c.env("SEMADEX_PLUGINS_URL", semadex::text::uri(&release));
         let o = c.output().unwrap();
         (o.status.code().unwrap(), String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned())
     };
     p.write("a.go", "package a\n");
     let (code, out) = run(&["outline", "a.go"]);
     assert!(code == 4 && out.contains("`semadex plugin install go`"), "{out}");
-    let to = base.join("none/semadex/plugins/go");
+    let to = base.join("none").join("semadex").join("plugins").join("go");
     assert_eq!(run(&["plugin", "install", "go"]), (0, format!("installed go 2 in {}\n", to.display())));
-    assert!(to.join("bin/e").is_file());
+    assert!(to.join("bin").join(&bin_name).is_file());
     let (_, list) = run(&["plugin", "list"]);
     assert!(list.contains(&format!("go 2  Go: go  {}\n", to.display())), "{list}");
     // A folder replaces it, and what doesn't work leaves it alone.
-    sh("sed 's/version=\"2\"/version=\"3\"/' new/go/plugin.toml > changed; mv changed new/go/plugin.toml");
+    let manifest = std::fs::read_to_string(src.join("plugin.toml")).unwrap();
+    std::fs::write(src.join("plugin.toml"), manifest.replace("version=\"2\"", "version=\"3\"")).unwrap();
     assert!(run(&["plugin", "install", "../new/go"]).1.starts_with("installed go 3, was 2 in "));
-    sh(&format!("echo more >> release/{archive}; rm new/go/bin/e"));
+    let mut broken = std::fs::read(&archive_path).unwrap();
+    broken.extend_from_slice(b"more\n");
+    std::fs::write(&archive_path, broken).unwrap();
+    std::fs::remove_file(src.join("bin").join(&bin_name)).unwrap();
     let (code, out) = run(&["plugin", "install", "go"]);
     assert!(code == 5 && out.contains("nothing was installed"), "{out}");
     let (code, out) = run(&["plugin", "install", "../new/go"]);
-    assert!(code == 3 && out.contains("lacks its program bin/e"), "{out}");
+    assert!(code == 3 && out.replace('\\', "/").contains("lacks its program bin/e"), "{out}");
     let (code, out) = run(&["plugin", "install", "rust"]);
     assert!(code == 1 && out.contains("no plugin `rust`; there: go"), "{out}");
     assert!(run(&["plugin", "list"]).1.contains("go 3  Go"));
@@ -1010,29 +1171,43 @@ fn plugins_come_from_a_release_an_archive_or_a_folder() {
 #[test]
 fn plugins_of_others_come_from_the_releases_of_their_repository() {
     let p = Project::new();
-    let base = p.dir.path().canonicalize().unwrap();
-    let sh = |script: &str| {
-        let o = Command::new("sh").args(["-ec", script]).current_dir(&base).output().unwrap();
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    };
+    let base = semadex::platform::canonical(p.dir.path()).unwrap();
     let system = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
     // `make REPOSITORY ID VERSION RELEASE SYSTEM`, in the shape of GitHub's addresses.
     let make = |repo: &str, id: &str, version: &str, release: &str, system: &str| {
-        sh(&format!(
-            "to=hub/{repo}/releases/{release}; mkdir -p $to {id}
-            printf 'schema=1\\nid=\"{id}\"\\nname=\"C\"\\nversion=\"{version}\"\\n[[engine]]\\nid=\"{id}\"\\ncommand=[\"clangd\"]\\nlanguages={{c=\"c\"}}\\n' > {id}/plugin.toml
-            tar -czf $to/semadex-plugin-{id}-{system}.tar.gz {id}; cd $to; sha256sum *.tar.gz > SHA256SUMS"
-        ));
+        let to = base.join("hub").join(repo).join("releases").join(release);
+        std::fs::create_dir_all(&to).unwrap();
+        let src = base.join("stage").join(format!("{repo}-{release}-{id}-{system}").replace('/', "_"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("plugin.toml"),
+            format!("schema=1\nid=\"{id}\"\nname=\"C\"\nversion=\"{version}\"\n[[engine]]\nid=\"{id}\"\ncommand=[\"clangd\"]\nlanguages={{c=\"c\"}}\n"),
+        )
+        .unwrap();
+        let archive = to.join(format!("semadex-plugin-{id}-{system}.tar.gz"));
+        write_tar_gz(&archive, id, &src);
+        let mut sums = String::new();
+        let mut entries: Vec<_> = std::fs::read_dir(&to)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".tar.gz")))
+            .collect();
+        entries.sort();
+        for f in entries {
+            sums += &format!("{}  {}\n", sha256_hex(&f), f.file_name().unwrap().to_string_lossy());
+        }
+        std::fs::write(to.join("SHA256SUMS"), sums).unwrap();
     };
     let run = |args: &[&str]| {
         let mut c = p.command(args);
-        let o = c.env("SEMADEX_GITHUB_URL", format!("file://{}/hub", base.display())).output().unwrap();
+        let o = c.env("SEMADEX_GITHUB_URL", semadex::text::uri(&base.join("hub"))).output().unwrap();
         (o.status.code().unwrap(), String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned())
     };
     make("some/c", "c", "1", "download/v1", "any");
     make("some/c", "c", "2", "latest/download", "any");
     make("some/c", "c", "3", "latest/download", &system);
-    let to = base.join("none/semadex/plugins/c");
+    let to = base.join("none").join("semadex").join("plugins").join("c");
     assert_eq!(run(&["plugin", "install", "some/c@v1"]), (0, format!("installed c 1 from some/c in {}\n", to.display())));
     // The latest, and the archive that is made for this system.
     assert_eq!(run(&["plugin", "install", "some/c"]), (0, format!("installed c 3 from some/c, was 1 in {}\n", to.display())));
@@ -1048,9 +1223,14 @@ fn plugins_of_others_come_from_the_releases_of_their_repository() {
     assert!(code == 3 && out.contains("other/go calls its plugin `go`, and "), "{out}");
 
     // Without checksums there is a word about it; with wrong ones nothing is installed.
-    sh("rm hub/other/c/releases/latest/download/SHA256SUMS; mkdir -p hub/api/v3/repos/other/c/releases
-        echo '{\"assets\": [{\"name\": \"semadex-plugin-c-any.tar.gz\"}]}' > hub/api/v3/repos/other/c/releases/latest
-        echo more >> hub/some/c/releases/download/v1/semadex-plugin-c-any.tar.gz");
+    std::fs::remove_file(base.join("hub/other/c/releases/latest/download/SHA256SUMS")).unwrap();
+    let api_dir = base.join("hub/api/v3/repos/other/c/releases");
+    std::fs::create_dir_all(&api_dir).unwrap();
+    std::fs::write(api_dir.join("latest"), r#"{"assets": [{"name": "semadex-plugin-c-any.tar.gz"}]}"#).unwrap();
+    let v1_archive = base.join("hub/some/c/releases/download/v1/semadex-plugin-c-any.tar.gz");
+    let mut bad = std::fs::read(&v1_archive).unwrap();
+    bad.extend_from_slice(b"more\n");
+    std::fs::write(&v1_archive, bad).unwrap();
     let (code, out) = run(&["plugin", "install", "other/c"]);
     assert!(code == 0 && out.contains("note: the download was not checked: the release has no SHA256SUMS"), "{out}");
     let (code, out) = run(&["plugin", "install", "some/c@v1"]);
@@ -1073,7 +1253,7 @@ fn an_agent_gets_a_skill_that_stays_up_to_date() {
     let printed = p.ok(&["skill"]);
     assert!(printed.starts_with("---\nname: semadex\n") && printed.contains("- `ask` WORDS: asks the engine"), "{printed}");
     let out = p.ok(&["setup", "claude-code", "codex", "cursor"]);
-    assert!(out.contains(".claude/skills/semadex\n") && out.contains("restart the agent"), "{out}");
+    assert!(out.replace('\\', "/").contains(".claude/skills/semadex\n") && out.contains("restart the agent"), "{out}");
     let (skill, toy) = (".agents/skills/semadex/SKILL.md", ".agents/skills/semadex/references/toy.md");
     assert_eq!(p.read(skill) + "\n" + &p.read(toy), printed);
     assert!(!p.ok(&["setup", "claude-code", "codex", "cursor"]).contains("now"));
@@ -1137,9 +1317,10 @@ fn a_task_asked_for_in_a_folder_is_that_of_its_project() {
     let p = Project::new();
     let other = p.dir.path().join("plugins/other");
     std::fs::create_dir_all(&other).unwrap();
-    let task = |name: &str| format!("[[task]]\nname = \"{name}\"\nwhen = \"other.toml\"\nshow = true\ncommand = [\"echo\", \"other {name}\"]\n");
+    let tool = toml_str(&toy_engine_bin().display().to_string());
+    let task = |name: &str| format!("[[task]]\nname = \"{name}\"\nwhen = \"other.toml\"\nshow = true\ncommand = [{tool}, \"--tool\", \"echo\", \"other {name}\"]\n");
     let manifest = format!(
-        "schema = 1\nid = \"other\"\nname = \"Other\"\nversion = \"1\"\n[[engine]]\nid = \"other\"\ncommand = [\"false\"]\nlanguages = {{ other = \"other\" }}\nroots = [\"other.toml\"]\n{}{}",
+        "schema = 1\nid = \"other\"\nname = \"Other\"\nversion = \"1\"\n[[engine]]\nid = \"other\"\ncommand = [{tool}, \"--tool\", \"false\"]\nlanguages = {{ other = \"other\" }}\nroots = [\"other.toml\"]\n{}{}",
         task("build"),
         task("test")
     );
@@ -1169,7 +1350,10 @@ fn a_task_that_hangs_can_be_stopped_and_shows_what_it_printed() {
     let p = Project::new();
     let other = p.dir.path().join("plugins/other");
     std::fs::create_dir_all(&other).unwrap();
-    let manifest = "schema = 1\nid = \"other\"\nname = \"Other\"\nversion = \"1\"\n[[task]]\nname = \"hang\"\ncommand = [\"sh\", \"-c\", \"echo test one; sleep 60; echo two\"]\n";
+    let tool = toml_str(&toy_engine_bin().display().to_string());
+    let manifest = format!(
+        "schema = 1\nid = \"other\"\nname = \"Other\"\nversion = \"1\"\n[[task]]\nname = \"hang\"\ncommand = [{tool}, \"--tool\", \"hang\", \"test one\"]\n"
+    );
     std::fs::write(other.join("plugin.toml"), manifest).unwrap();
     let begin = std::time::Instant::now();
     let (code, out, _) = p.run(&["run", "hang", "--within", "1"]);
@@ -1246,7 +1430,7 @@ fn errors_are_told_in_files_that_still_say_the_old_name() {
 #[test]
 fn a_folder_without_source_says_so() {
     let p = Project::new();
-    let empty = p.dir.path().canonicalize().unwrap().join("empty");
+    let empty = semadex::platform::canonical(p.dir.path()).unwrap().join("empty");
     std::fs::create_dir_all(empty.join(".git")).unwrap();
     let at = empty.to_str().unwrap();
     let (code, _, told) = p.run(&["search", "thing", "-C", at]);
@@ -1298,17 +1482,126 @@ fn an_engine_at_work_ends_with_the_background_process() {
     let p = Project::new();
     p.ok(&["refs", "one"]);
     let status: Value = serde_json::from_str(&p.ok(&["status", "--json"])).unwrap();
-    let engine = status["engines"][0]["pid"].to_string();
-    let mut asked = p.command(&["run", "ask", "--", "for", "ever"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let alive = || Command::new("kill").args(["-0", &engine]).stderr(Stdio::null()).status().unwrap().success();
-    assert!(alive() && asked.try_wait().unwrap().is_none());
-    assert!(Command::new("kill").arg(status["pid"].to_string()).status().unwrap().success());
-    let ended = (0..50).any(|_| {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        !alive()
+    let daemon = status["pid"].as_u64().unwrap() as u32;
+    let engine = status["engines"][0]["pid"].as_u64().unwrap() as u32;
+    let marker = p.dir.path().join("forever.started");
+    let mut asked = p
+        .command(&["run", "ask", "--", "wait", marker.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for_file(&marker, Duration::from_secs(15));
+    assert!(semadex::platform::process_alive(engine) && asked.try_wait().unwrap().is_none());
+    kill_pid(daemon, false);
+    let ended = (0..100).any(|_| {
+        if !semadex::platform::process_alive(engine) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        false
     });
     let _ = asked.kill();
     let _ = asked.wait();
-    assert!(ended);
+    assert!(ended, "engine {engine} survived daemon termination");
+}
+
+#[test]
+fn two_clients_starting_the_daemon_concurrently_share_it() {
+    let p = Project::new();
+    let a = p.command(&["refs", "one"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let b = p.command(&["def", "a.toy:2:two"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let a = a.wait_with_output().unwrap();
+    let b = b.wait_with_output().unwrap();
+    assert!(a.status.success(), "{}", String::from_utf8_lossy(&a.stderr));
+    assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
+    assert_eq!(String::from_utf8(a.stdout).unwrap(), "b.toy\n  2:5  use one\n");
+    assert_eq!(String::from_utf8(b.stdout).unwrap(), "b.toy:1:5  def two\n");
+    let first: Value = serde_json::from_str(&p.ok(&["status", "--json"])).unwrap();
+    let second: Value = serde_json::from_str(&p.ok(&["status", "--json"])).unwrap();
+    assert_eq!(first["pid"], second["pid"]);
+    assert_eq!(first["engines"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn in_flight_engine_request_cancellation_uses_marker() {
+    let p = Project::new();
+    let manifest_dir = semadex::platform::canonical(p.dir.path()).unwrap().join("plugins").join("toy");
+    let manifest = std::fs::read_to_string(manifest_dir.join("plugin.toml")).unwrap();
+    let plugin = semadex::plugin::parse(&manifest, &manifest_dir).unwrap();
+    let client = semadex::lsp::Client::start(&plugin.engines[0], &p.root, Stdio::null()).unwrap();
+    // Warm up with a fast request before starting the cancellable request.
+    assert_eq!(client.request("semadex/task", json!({"args": ["ping"]})).unwrap()["text"], "ping");
+    let started = p.dir.path().join("cancel.started");
+    let cancelled = p.dir.path().join("cancel.done");
+    let err = client
+        .request_within(
+            "semadex/task",
+            json!({"args": ["wait", started.to_str().unwrap(), cancelled.to_str().unwrap()]}),
+            Duration::from_millis(500),
+        )
+        .unwrap_err();
+    assert!(err.message.contains("did not answer semadex/task"), "{}", err.message);
+    assert!(started.exists(), "engine never started the in-flight request before timeout");
+    wait_for_file(&cancelled, Duration::from_secs(10));
+    // The engine remains alive and responsive after handling $/cancelRequest.
+    assert_eq!(client.request("semadex/task", json!({"args": ["after"]})).unwrap()["text"], "after");
+}
+
+#[test]
+fn paths_with_spaces_wrappers_and_zip_plugins_work() {
+    let p = Project::named("my project");
+    p.write("my file.toy", "def spaced\nuse one\n");
+    p.write("use spaced.toy", "use spaced\n");
+    assert_eq!(p.ok(&["refs", "spaced"]), "use spaced.toy\n  1:5  use spaced\n");
+    assert_eq!(p.ok(&["def", "use spaced.toy:1:spaced"]), "my file.toy:1:5  def spaced\n");
+    // Also exercise a nested directory with spaces via watched-file refresh.
+    p.write("sub dir/nested file.toy", "use spaced\n");
+    assert_eq!(p.ok(&["def", "sub dir/nested file.toy:1:spaced"]), "my file.toy:1:5  def spaced\n");
+    assert!(p.ok(&["check", "--all"]).starts_with("0 errors"));
+
+    // Verify user-local installation from a .zip plugin archive with checksum verification.
+    let base = semadex::platform::canonical(p.dir.path()).unwrap();
+    let release = base.join("zip release");
+    std::fs::create_dir_all(&release).unwrap();
+    let src = base.join("zip src").join("zippy");
+    std::fs::create_dir_all(src.join("bin")).unwrap();
+    let bin_name = format!("e{}", std::env::consts::EXE_SUFFIX);
+    std::fs::write(src.join("bin").join(&bin_name), "#!/bin/sh\n").unwrap();
+    std::fs::write(
+        src.join("plugin.toml"),
+        "schema=1\nid=\"zippy\"\nname=\"Zippy\"\nversion=\"1\"\n[[engine]]\nid=\"zippy\"\ncommand=[\"{plugin}/bin/e\"]\nlanguages={zippy=\"zippy\"}\n",
+    )
+    .unwrap();
+    let archive = format!("semadex-plugin-zippy-{}-{}.zip", std::env::consts::ARCH, std::env::consts::OS);
+    let archive_path = release.join(&archive);
+    write_zip(&archive_path, "zippy", &src);
+    std::fs::write(release.join("SHA256SUMS"), format!("{}  {archive}\n", sha256_hex(&archive_path))).unwrap();
+
+    let mut install = p.command(&["plugin", "install", "zippy"]);
+    install.env("SEMADEX_PLUGINS_URL", semadex::text::uri(&release));
+    #[cfg(windows)]
+    install.env_remove("XDG_DATA_HOME");
+    let out = install.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    #[cfg(windows)]
+    assert!(base.join("local").join("semadex").join("plugins").join("zippy").join("bin").join(&bin_name).is_file());
+    #[cfg(not(windows))]
+    assert!(base.join("none").join("semadex").join("plugins").join("zippy").join("bin").join(&bin_name).is_file());
+
+    // On Windows, verify a .cmd wrapper invoked without extension via `./wrap`.
+    #[cfg(windows)]
+    {
+        p.write("wrap.cmd", "@echo off\r\necho wrapped %*\r\n");
+        let plugin = p.dir.path().join("plugins").join("toy").join("plugin.toml");
+        let text = std::fs::read_to_string(&plugin).unwrap();
+        let extra = "\n[[task]]\nname = \"wrap\"\ncommand = [\"./wrap\", \"hello\"]\nshow = true\n";
+        std::fs::write(&plugin, text + extra).unwrap();
+        assert!(p.ok(&["run", "wrap", "--", "world"]).starts_with("wrapped hello world\nwrap ok in "));
+    }
 }

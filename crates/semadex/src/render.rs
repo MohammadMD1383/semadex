@@ -52,7 +52,7 @@ pub fn text(op: &str, v: &Value) -> String {
     match op {
         "outline" => {
             // The file is news only when a name was given.
-            if s(v, "path").starts_with('/') || v.get("inherited").is_some() {
+            if crate::platform::is_absolute_any(s(v, "path")) || v.get("inherited").is_some() {
                 let _ = writeln!(o, "{}", s(v, "path"));
             }
             outline(&v["symbols"], 0, &mut o);

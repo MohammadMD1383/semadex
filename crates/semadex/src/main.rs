@@ -540,7 +540,7 @@ fn main() {
     let here = std::env::current_dir().map_err(|e| Error::io("current folder", e));
     let code = here
         .map(|h| cli.project.as_ref().map_or(h.clone(), |p| h.join(p)))
-        .and_then(|p| p.canonicalize().map_err(|e| Error::io(p.display(), e)))
+        .and_then(|p| semadex::platform::canonical(&p).map_err(|e| Error::io(p.display(), e)))
         .and_then(|cwd| run(cli, cwd))
         .unwrap_or_else(|e| {
             if as_json {

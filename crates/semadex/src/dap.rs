@@ -2,10 +2,11 @@
 
 use crate::error::{Error, Result};
 use crate::lsp::read;
+use crate::platform;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,6 +21,7 @@ struct Shared {
 
 pub struct Client {
     child: Mutex<Child>,
+    job: Option<platform::Job>,
     shared: Arc<Shared>,
     /// The program ran before us, and goes on after us.
     attached: bool,
@@ -48,14 +50,18 @@ impl Client {
     /// Starts an adapter. `event` gets every event, with its name, `semadex/refused` when the
     /// program can't be debugged, and `terminated` at the end.
     pub fn start(command: &[String], cwd: &std::path::Path, attached: bool, log: Stdio, event: impl Fn(&str, &Value) + Send + 'static) -> Result<Client> {
-        let mut child = Command::new(&command[0])
-            .args(&command[1..])
+        let mut cmd = platform::command(&command[0], Some(cwd));
+        cmd.args(&command[1..])
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(log)
-            .spawn()
-            .map_err(|e| Error::io(&command[0], e))?;
+            .stderr(log);
+        platform::hide_window(&mut cmd);
+        let mut child = cmd.spawn().map_err(|e| Error::io(&command[0], e))?;
+        let job = (!attached).then(platform::Job::new).flatten();
+        if let Some(ref job) = job {
+            job.assign(&child);
+        }
         let (stdin, stdout) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
         let shared = Arc::new(Shared { pending: Mutex::new(Some(HashMap::new())), stdin: Mutex::new((0, stdin)) });
         let s = shared.clone();
@@ -86,7 +92,7 @@ impl Client {
             s.pending.lock().unwrap().take();
             event("terminated", &Value::Null);
         });
-        Ok(Client { child: Mutex::new(child), shared, attached })
+        Ok(Client { child: Mutex::new(child), job, shared, attached })
     }
 
     /// Sends a request whose answer is fetched later with [`Client::finish`].
@@ -131,6 +137,9 @@ impl Client {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(ref job) = self.job {
+            job.terminate();
         }
         let _ = child.kill();
         let _ = child.wait();

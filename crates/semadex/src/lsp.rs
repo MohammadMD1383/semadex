@@ -2,12 +2,12 @@
 
 use crate::error::{Error, Result};
 use crate::plugin::EngineSpec;
-use crate::{text, worktrees};
+use crate::{platform, text, worktrees};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
@@ -45,6 +45,7 @@ struct Shared {
 
 pub struct Client {
     child: Mutex<Child>,
+    job: Option<platform::Job>,
     shared: Arc<Shared>,
     next: AtomicI64,
     pub capabilities: Value,
@@ -186,17 +187,21 @@ fn serve(shared: &Shared, mut out: impl BufRead, ignore: &[String], background: 
 impl Client {
     pub fn start(spec: &EngineSpec, root: &Path, log: Stdio) -> Result<Client> {
         let program = &spec.command[0];
-        let mut child = Command::new(program)
-            .args(&spec.command[1..])
+        let mut cmd = platform::command(program, Some(root));
+        cmd.args(&spec.command[1..])
             .envs(&spec.env)
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(log)
-            .spawn()
-            .map_err(|e| {
-                Error::new(crate::error::Kind::NoEngine, format!("could not start engine `{}` ({program}): {e}", spec.id))
-            })?;
+            .stderr(log);
+        platform::hide_window(&mut cmd);
+        let mut child = cmd.spawn().map_err(|e| {
+            Error::new(crate::error::Kind::NoEngine, format!("could not start engine `{}` ({program}): {e}", spec.id))
+        })?;
+        let job = platform::Job::new();
+        if let Some(ref job) = job {
+            job.assign(&child);
+        }
         let shared = Arc::new(Shared {
             pending: Default::default(),
             incoming: Default::default(),
@@ -209,6 +214,7 @@ impl Client {
         std::thread::spawn(move || serve(&s, out, &ignore, &background));
         let mut c = Client {
             child: Mutex::new(child),
+            job,
             shared,
             next: AtomicI64::new(1),
             capabilities: Value::Null,
@@ -407,6 +413,9 @@ impl Client {
 impl Client {
     /// Ends the engine at once, whatever it is doing.
     pub fn kill(&self) {
+        if let Some(ref job) = self.job {
+            job.terminate();
+        }
         let mut child = self.child.lock().unwrap();
         let _ = child.kill();
         let _ = child.wait();
@@ -425,6 +434,9 @@ impl Drop for Client {
                 return;
             }
             std::thread::sleep(Duration::from_millis(25));
+        }
+        if let Some(ref job) = self.job {
+            job.terminate();
         }
         let _ = child.kill();
         let _ = child.wait();

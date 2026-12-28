@@ -2,44 +2,276 @@
 //! The CLI and the MCP server start it when needed; it leaves by itself when idle.
 
 use crate::error::{Error, Kind, Result};
-use crate::plugin::{CoreTask, TaskSpec};
 use crate::ops;
+use crate::platform;
+use crate::plugin::{CoreTask, TaskSpec};
 use crate::workspace::{Workspace, find_root};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const ENGINE_IDLE: u64 = 300;
 const DAEMON_IDLE: u64 = 900;
 
-/// Where the sockets live: a folder only this user can enter.
-fn runtime_dir() -> Result<PathBuf> {
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
-    let dir = match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir()) {
-        Some(d) => d.join("semadex"),
-        None => std::env::temp_dir().join(format!("semadex-{uid}")),
-    };
-    if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&dir)
-        && e.kind() != std::io::ErrorKind::AlreadyExists
-    {
-        return Err(Error::io(dir.display(), e));
+#[cfg(unix)]
+mod ipc {
+    use crate::error::{Error, Result};
+    use std::io::{self, Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::Path;
+    use std::time::Duration;
+
+    pub struct Stream(UnixStream);
+    pub struct Listener(UnixListener);
+
+    impl Stream {
+        pub fn connect(sock: &Path) -> io::Result<Stream> {
+            UnixStream::connect(sock).map(Stream)
+        }
+
+        pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+            self.0.set_read_timeout(dur)
+        }
+
+        pub fn try_clone(&self) -> io::Result<Stream> {
+            self.0.try_clone().map(Stream)
+        }
+
+        pub fn write_all(&self, buf: &[u8]) -> io::Result<()> {
+            (&self.0).write_all(buf)
+        }
+
+        pub fn read_to_string(&self, buf: &mut String) -> io::Result<usize> {
+            (&self.0).read_to_string(buf)
+        }
+
+        pub fn finish_reply(&self) {
+            let _ = self.0.shutdown(std::net::Shutdown::Write);
+        }
+
+        pub fn authenticate(&self) -> bool {
+            true
+        }
+
+        pub fn wait_client_close(&self) {}
     }
-    let m = std::fs::symlink_metadata(&dir).map_err(|e| Error::io(dir.display(), e))?;
-    if !m.is_dir() || m.uid() != uid || m.mode() & 0o077 != 0 {
-        return Err(Error::io(dir.display(), "is not a private folder of this user; remove it"));
+
+    impl Read for &Stream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            (&self.0).read(buf)
+        }
     }
-    Ok(dir)
+
+    impl Listener {
+        pub fn bind(sock: &Path) -> Result<Listener> {
+            UnixListener::bind(sock).map(Listener).map_err(|e| Error::io(sock.display(), e))
+        }
+
+        pub fn accept_each(&self, mut handle: impl FnMut(Stream)) {
+            for stream in self.0.incoming().flatten() {
+                handle(Stream(stream));
+            }
+        }
+    }
+
+    pub fn open_private(path: &Path) -> io::Result<std::fs::File> {
+        std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(path)
+    }
+
+    pub fn lock_exclusive(file: &std::fs::File) -> io::Result<()> {
+        // SAFETY: the descriptor is open for the whole call; closing the file releases the lock.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn daemon_cwd() -> PathBuf {
+        PathBuf::from("/")
+    }
+
+    use std::path::PathBuf;
+
+    fn signals_to_end() -> libc::sigset_t {
+        // SAFETY: plain system calls on a set that lives here.
+        unsafe {
+            let mut set = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                libc::sigaddset(&mut set, s);
+            }
+            set
+        }
+    }
+
+    /// Keeps the signals that end a process for `wait_for_the_end`. Threads and not programs started from here inherit it.
+    pub fn hold_the_end() {
+        // SAFETY: as above.
+        unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &signals_to_end(), std::ptr::null_mut()) };
+    }
+
+    /// An engine that is at work would go on alone, so it is ended first.
+    pub fn wait_for_the_end() {
+        let mut which = 0;
+        // SAFETY: as above.
+        unsafe { libc::sigwait(&signals_to_end(), &mut which) };
+    }
+}
+
+#[cfg(windows)]
+mod ipc {
+    use crate::error::{Error, Result};
+    use crate::platform;
+    use std::io::{self, Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    pub struct Stream {
+        inner: TcpStream,
+        expected: Option<Arc<str>>,
+    }
+
+    pub struct Listener {
+        inner: TcpListener,
+        token: Arc<str>,
+    }
+
+    fn read_endpoint(sock: &Path) -> io::Result<(u16, String)> {
+        let text = std::fs::read_to_string(sock)?;
+        let (port, token) = text
+            .trim()
+            .split_once(' ')
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed daemon endpoint"))?;
+        let port = port.parse::<u16>().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok((port, token.to_owned()))
+    }
+
+    impl Stream {
+        pub fn connect(sock: &Path) -> io::Result<Stream> {
+            let (port, token) = read_endpoint(sock)?;
+            let inner = TcpStream::connect(("127.0.0.1", port))?;
+            let _ = inner.set_nodelay(true);
+            (&inner).write_all(format!("{token}\n").as_bytes())?;
+            Ok(Stream { inner, expected: None })
+        }
+
+        pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+            self.inner.set_read_timeout(dur)
+        }
+
+        pub fn try_clone(&self) -> io::Result<Stream> {
+            self.inner.try_clone().map(|inner| Stream { inner, expected: None })
+        }
+
+        pub fn write_all(&self, buf: &[u8]) -> io::Result<()> {
+            (&self.inner).write_all(buf)
+        }
+
+        pub fn read_to_string(&self, buf: &mut String) -> io::Result<usize> {
+            (&self.inner).read_to_string(buf)
+        }
+
+        pub fn finish_reply(&self) {
+            let _ = (&self.inner).flush();
+            let _ = self.inner.shutdown(Shutdown::Write);
+        }
+
+        /// Verifies the per-daemon loopback token on the worker thread so slow peers cannot stall `accept`.
+        pub fn authenticate(&self) -> bool {
+            let Some(expected) = &self.expected else {
+                return true;
+            };
+            let _ = self.inner.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut auth = Vec::with_capacity(96);
+            let mut byte = [0u8; 1];
+            let mut ok = false;
+            while auth.len() < 128 {
+                match (&self.inner).read(&mut byte) {
+                    Ok(1) if byte[0] == b'\n' => {
+                        ok = true;
+                        break;
+                    }
+                    Ok(1) => auth.push(byte[0]),
+                    _ => break,
+                }
+            }
+            if !ok {
+                return false;
+            }
+            while auth.last() == Some(&b'\r') {
+                auth.pop();
+            }
+            let matched = platform::constant_time_eq(&auth, expected.as_bytes());
+            let _ = self.inner.set_read_timeout(None);
+            matched
+        }
+
+        /// Waits briefly for the client to observe our FIN and close, preventing WSAECONNRESET on `exit(0)`.
+        pub fn wait_client_close(&self) {
+            let _ = self.inner.set_read_timeout(Some(Duration::from_millis(250)));
+            let mut buf = [0u8; 16];
+            while matches!((&self.inner).read(&mut buf), Ok(n) if n > 0) {}
+        }
+    }
+
+    impl Read for &Stream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            (&self.inner).read(buf)
+        }
+    }
+
+    impl Listener {
+        pub fn bind(sock: &Path) -> Result<Listener> {
+            let inner = TcpListener::bind("127.0.0.1:0").map_err(|e| Error::io(sock.display(), e))?;
+            let port = inner.local_addr().map_err(|e| Error::io(sock.display(), e))?.port();
+            let token: Arc<str> = platform::random_token()?.into();
+            // Write atomically in the DACL-protected runtime folder so callers never read half an endpoint.
+            let part = sock.with_extension(format!("sock-{}", std::process::id()));
+            std::fs::write(&part, format!("{port} {token}\n")).map_err(|e| Error::io(part.display(), e))?;
+            std::fs::rename(&part, sock).map_err(|e| {
+                let _ = std::fs::remove_file(&part);
+                Error::io(sock.display(), e)
+            })?;
+            Ok(Listener { inner, token })
+        }
+
+        pub fn accept_each(&self, mut handle: impl FnMut(Stream)) {
+            for inner in self.inner.incoming().flatten() {
+                let _ = inner.set_nodelay(true);
+                handle(Stream { inner, expected: Some(self.token.clone()) });
+            }
+        }
+    }
+
+    pub fn open_private(path: &Path) -> io::Result<std::fs::File> {
+        std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)
+    }
+
+    pub fn lock_exclusive(file: &std::fs::File) -> io::Result<()> {
+        file.lock()
+    }
+
+    pub fn daemon_cwd() -> PathBuf {
+        std::env::temp_dir()
+    }
+
+    pub fn hold_the_end() {
+        platform::win::hold_the_end();
+    }
+
+    pub fn wait_for_the_end() {
+        platform::win::wait_for_the_end();
+    }
 }
 
 /// Differs by project, by build of semadex, and by the plugins installed, so a daemon
@@ -49,22 +281,24 @@ fn socket(root: &Path) -> Result<PathBuf> {
     root.hash(&mut h);
     env!("CARGO_PKG_VERSION").hash(&mut h);
     let mut stamp = |p: &Path| {
-        if let Ok(m) = std::fs::metadata(p) {
-            (p, m.mtime(), m.mtime_nsec(), m.len()).hash(&mut h);
+        if let Some(real) = platform::existing_program(p).or_else(|| p.is_file().then(|| p.to_owned()))
+            && let Some((mtime, nsec, len, _)) = platform::stamp(&real)
+        {
+            (real, mtime, nsec, len).hash(&mut h);
         }
     };
     if let Ok(exe) = std::env::current_exe() {
-        stamp(&exe);
+        stamp(&platform::normalize_path(exe));
     }
     for p in crate::plugin::discover().0 {
         stamp(&p.dir.join("plugin.toml"));
         p.engines.iter().for_each(|e| stamp(Path::new(&e.command[0])));
     }
-    Ok(runtime_dir()?.join(format!("{:016x}.sock", h.finish())))
+    Ok(platform::runtime_dir()?.join(format!("{:016x}.sock", h.finish())))
 }
 
 pub fn root_for(cwd: &Path) -> Result<PathBuf> {
-    let cwd = cwd.canonicalize().map_err(|e| Error::io(cwd.display(), e))?;
+    let cwd = platform::canonical(cwd).map_err(|e| Error::io(cwd.display(), e))?;
     if !cwd.is_dir() {
         return Err(Error::usage(format!("{} is not a folder", cwd.display())));
     }
@@ -96,7 +330,7 @@ pub fn call(root: &Path, op: &str, params: &Value) -> Result<Value> {
     let _waiting = within.is_none().then(|| tell_waiting(sock.clone()));
     // A second try covers a daemon that was just leaving.
     for _ in 0..2 {
-        let stream = match UnixStream::connect(&sock) {
+        let stream = match ipc::Stream::connect(&sock) {
             Ok(s) => s,
             Err(_) if op == "stop" => return Ok(json!({"stopped": false})),
             Err(_) => start(root, &sock)?,
@@ -105,8 +339,8 @@ pub fn call(root: &Path, op: &str, params: &Value) -> Result<Value> {
         // The answer comes in one piece, so this limits the whole wait.
         let left = within.map(|w| w.saturating_sub(begin.elapsed()).max(Duration::from_millis(1)));
         stream.set_read_timeout(left).map_err(|e| Error::io(sock.display(), e))?;
-        let sent = (&stream).write_all(request.as_bytes());
-        match sent.and_then(|()| (&stream).read_to_string(&mut answer)) {
+        let sent = stream.write_all(request.as_bytes());
+        match sent.and_then(|()| stream.read_to_string(&mut answer)) {
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 let waited = begin.elapsed().as_secs();
                 let changes = if params["apply"] == json!(true) { ", and its changes will be written" } else { "" };
@@ -127,11 +361,11 @@ pub fn call(root: &Path, op: &str, params: &Value) -> Result<Value> {
 
 /// What the engines of a running daemon are loading, and how far they are.
 fn loading(sock: &Path) -> Option<String> {
-    let stream = UnixStream::connect(sock).ok()?;
+    let stream = ipc::Stream::connect(sock).ok()?;
     stream.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
-    (&stream).write_all(b"{\"v\": 1, \"op\": \"loading\"}\n").ok()?;
+    stream.write_all(b"{\"v\": 1, \"op\": \"loading\"}\n").ok()?;
     let mut answer = String::new();
-    (&stream).read_to_string(&mut answer).ok()?;
+    stream.read_to_string(&mut answer).ok()?;
     serde_json::from_str::<Value>(&answer).ok()?["result"].as_str().map(str::to_owned)
 }
 
@@ -155,43 +389,42 @@ fn tell_waiting(sock: PathBuf) -> std::sync::mpsc::Sender<()> {
 /// This program. After an upgrade its file is gone while an MCP server still runs it, and Linux
 /// can start it again all the same.
 fn this_program() -> std::io::Result<PathBuf> {
-    let exe = std::env::current_exe()?;
-    let running = Path::new("/proc/self/exe");
-    Ok(if !exe.exists() && running.exists() { running.to_owned() } else { exe })
+    let exe = platform::normalize_path(std::env::current_exe()?);
+    #[cfg(target_os = "linux")]
+    {
+        let running = Path::new("/proc/self/exe");
+        if !exe.exists() && running.exists() {
+            return Ok(running.to_owned());
+        }
+    }
+    Ok(exe)
 }
 
-fn start(root: &Path, sock: &Path) -> Result<UnixStream> {
+fn start(root: &Path, sock: &Path) -> Result<ipc::Stream> {
     let io = |e: std::io::Error| Error::io(sock.display(), e);
-    let open = |p: PathBuf| {
-        std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&p)
-    };
-    let lock = open(sock.with_extension("lock")).map_err(io)?;
-    // SAFETY: the descriptor is open for the whole call; closing the file releases the lock.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(io(std::io::Error::last_os_error()));
-    }
-    if let Ok(s) = UnixStream::connect(sock) {
+    let lock = ipc::open_private(&sock.with_extension("lock")).map_err(io)?;
+    ipc::lock_exclusive(&lock).map_err(io)?;
+    if let Ok(s) = ipc::Stream::connect(sock) {
         return Ok(s);
     }
     let _ = std::fs::remove_file(sock);
-    let log = open(sock.with_extension("log")).map_err(io)?;
+    let log = ipc::open_private(&sock.with_extension("log")).map_err(io)?;
     log.set_len(0).map_err(io)?;
     let exe = this_program().map_err(io)?;
-    let mut child = Command::new(exe)
-        .arg("daemon")
+    let mut cmd = Command::new(exe);
+    cmd.arg("daemon")
         .arg(root)
         .arg(sock)
-        .current_dir("/")
+        .current_dir(ipc::daemon_cwd())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(log)
-        // Its own group, so Ctrl-C in the terminal does not reach it.
-        .process_group(0)
-        .spawn()
-        .map_err(io)?;
+        .stderr(log);
+    // Its own group, so Ctrl-C in the terminal does not reach it.
+    platform::isolate_process_group(&mut cmd);
+    let mut child = cmd.spawn().map_err(io)?;
     let begin = Instant::now();
     while begin.elapsed() < Duration::from_secs(10) {
-        if let Ok(s) = UnixStream::connect(sock) {
+        if let Ok(s) = ipc::Stream::connect(sock) {
             return Ok(s);
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -209,8 +442,8 @@ fn idle_secs(default: u64) -> Duration {
 
 /// The daemon itself. Returns when it has been idle long enough.
 pub fn serve(root: PathBuf, sock: &Path) -> Result<()> {
-    hold_the_end();
-    let listener = UnixListener::bind(sock).map_err(|e| Error::io(sock.display(), e))?;
+    ipc::hold_the_end();
+    let listener = ipc::Listener::bind(sock)?;
     // Changes when semadex or a plugin is replaced. Nobody calls this daemon any more then.
     let name = socket(&root)?;
     let ws = Arc::new(Workspace::new(root.clone(), Some(sock.with_extension("log"))));
@@ -234,76 +467,55 @@ pub fn serve(root: PathBuf, sock: &Path) -> Result<()> {
     {
         let (ws, sock) = (ws.clone(), sock.to_owned());
         std::thread::spawn(move || {
-            wait_for_the_end();
+            ipc::wait_for_the_end();
             leave(&ws, &sock);
         });
     }
     let waiting = Arc::new(Waiting::default());
-    for stream in listener.incoming().flatten() {
+    let next_id = AtomicU64::new(1);
+    listener.accept_each(|stream| {
         let (ws, busy, last, sock, waiting) = (ws.clone(), busy.clone(), last.clone(), sock.to_owned(), waiting.clone());
+        let id = next_id.fetch_add(1, Ordering::Relaxed);
         busy.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
-            answer(&ws, &sock, &stream, &waiting);
+            answer(&ws, &sock, id, &stream, &waiting);
             *last.lock().unwrap() = Instant::now();
             busy.fetch_sub(1, Ordering::SeqCst);
         });
-    }
+    });
     Ok(())
 }
 
 /// Who waits for an answer. Without one they would start another daemon and ask again.
 #[derive(Default)]
-struct Waiting(Mutex<HashMap<RawFd, Arc<Mutex<UnixStream>>>>);
+struct Waiting(Mutex<HashMap<u64, Arc<Mutex<ipc::Stream>>>>);
 
 impl Waiting {
-    fn add(&self, stream: &UnixStream) {
-        self.0.lock().unwrap().extend(stream.try_clone().map(|s| (stream.as_raw_fd(), Arc::new(Mutex::new(s)))));
+    fn add(&self, id: u64, stream: &ipc::Stream) {
+        self.0.lock().unwrap().extend(stream.try_clone().map(|s| (id, Arc::new(Mutex::new(s)))));
     }
 
     /// Answers one of them. A slow reader holds up nobody else.
-    fn reply(&self, mut stream: &UnixStream, reply: &str) {
-        let own = self.0.lock().unwrap().get(&stream.as_raw_fd()).cloned();
+    fn reply(&self, id: u64, stream: &ipc::Stream, reply: &str) {
+        let own = self.0.lock().unwrap().get(&id).cloned();
         let _writing = own.as_ref().map(|o| o.lock().unwrap());
-        self.0.lock().unwrap().remove(&stream.as_raw_fd());
+        self.0.lock().unwrap().remove(&id);
         let _ = stream.write_all(reply.as_bytes());
+        stream.finish_reply();
     }
 
     /// Tells all of them that no answer will come. Nobody is answered while the result is held.
-    fn stop(&self) -> std::sync::MutexGuard<'_, HashMap<RawFd, Arc<Mutex<UnixStream>>>> {
+    fn stop(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<Mutex<ipc::Stream>>>> {
         let all = self.0.lock().unwrap();
         let reply = json!({"ok": false, "error": Error::internal("stopped by `semadex stop`").to_json()}).to_string();
         for s in all.values() {
-            if let Ok(mut s) = s.try_lock() {
+            if let Ok(s) = s.try_lock() {
                 let _ = s.write_all(reply.as_bytes());
+                s.finish_reply();
             }
         }
         all
     }
-}
-
-fn signals_to_end() -> libc::sigset_t {
-    // SAFETY: plain system calls on a set that lives here.
-    unsafe {
-        let mut set = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            libc::sigaddset(&mut set, s);
-        }
-        set
-    }
-}
-
-/// Keeps the signals that end a process for `wait_for_the_end`. Threads and not programs started from here inherit it.
-fn hold_the_end() {
-    // SAFETY: as above.
-    unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &signals_to_end(), std::ptr::null_mut()) };
-}
-
-/// An engine that is at work would go on alone, so it is ended first.
-fn wait_for_the_end() {
-    let mut which = 0;
-    // SAFETY: as above.
-    unsafe { libc::sigwait(&signals_to_end(), &mut which) };
 }
 
 fn leave(ws: &Workspace, sock: &Path) -> ! {
@@ -314,7 +526,10 @@ fn leave(ws: &Workspace, sock: &Path) -> ! {
 }
 
 /// Answers one request.
-fn answer(ws: &Workspace, sock: &Path, stream: &UnixStream, waiting: &Waiting) {
+fn answer(ws: &Workspace, sock: &Path, id: u64, stream: &ipc::Stream, waiting: &Waiting) {
+    if !stream.authenticate() {
+        return;
+    }
     let mut line = String::new();
     if BufReader::new(stream).read_line(&mut line).is_err() || line.is_empty() {
         return;
@@ -327,11 +542,12 @@ fn answer(ws: &Workspace, sock: &Path, stream: &UnixStream, waiting: &Waiting) {
         let _ = std::fs::remove_file(sock);
         let _ = std::fs::remove_file(sock.with_extension("use"));
         ws.stop_all();
-        let mut out = stream;
-        let _ = out.write_all(json!({"ok": true, "result": {"stopped": true}}).to_string().as_bytes());
+        let _ = stream.write_all(json!({"ok": true, "result": {"stopped": true}}).to_string().as_bytes());
+        stream.finish_reply();
+        stream.wait_client_close();
         std::process::exit(0);
     }
-    waiting.add(stream);
+    waiting.add(id, stream);
     let result = {
         // Debugging waits for the program, which must not hold up the engines.
         let run = || if op == "debug" { crate::debug::run(ws, &request["params"]) } else { ops::run(ws, op, &request["params"]) };
@@ -342,5 +558,5 @@ fn answer(ws: &Workspace, sock: &Path, stream: &UnixStream, waiting: &Waiting) {
         Ok(v) => json!({"ok": true, "result": v}),
         Err(e) => json!({"ok": false, "error": e.to_json()}),
     };
-    waiting.reply(stream, &crate::text::legible(reply.to_string()));
+    waiting.reply(id, stream, &crate::text::legible(reply.to_string()));
 }

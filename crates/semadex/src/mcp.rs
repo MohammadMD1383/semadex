@@ -237,7 +237,7 @@ fn call(home: &Path, params: &Value) -> Result<Value, String> {
             *v = as_asked(k, &known["properties"][k], v.take())?;
         }
         let project = args["project"].as_str().map_or(home.to_owned(), |p| home.join(p));
-        let project = project.canonicalize().map_err(|e| Error::io(project.display(), e))?;
+        let project = crate::platform::canonical(&project).map_err(|e| Error::io(project.display(), e))?;
         args["cwd"] = json!(project);
         // Only values of the tool's own list reach the daemon as an operation.
         let op = match known["properties"]["what"]["enum"].as_array() {

@@ -77,7 +77,8 @@ fn main() {
         let body = match command {
             "initialize" => json!({"supportsConfigurationDoneRequest": true, "supportsLogPoints": true}),
             "launch" => {
-                p.path = format!("{}/{}", a["folder"].as_str().unwrap(), a["words"][0].as_str().unwrap());
+                let path = std::path::Path::new(a["folder"].as_str().unwrap()).join(a["words"][0].as_str().unwrap());
+                p.path = semadex::platform::canonical(&path).unwrap_or(path).to_string_lossy().into_owned();
                 p.lines = std::fs::read_to_string(&p.path).unwrap().lines().map(str::to_owned).collect();
                 Value::Null
             }
@@ -87,15 +88,20 @@ fn main() {
             }
             // A program that runs already: always c.toy.
             "attach" => {
-                p.path = format!("{}/c.toy", a["folder"].as_str().unwrap());
+                let path = std::path::Path::new(a["folder"].as_str().unwrap()).join("c.toy");
+                p.path = semadex::platform::canonical(&path).unwrap_or(path).to_string_lossy().into_owned();
                 p.lines = std::fs::read_to_string(&p.path).unwrap().lines().map(str::to_owned).collect();
                 p.lines[0] = format!("one of {}", a["process"]);
                 Value::Null
             }
             "setBreakpoints" => {
                 let all = a["breakpoints"].as_array().unwrap();
-                if a["source"]["path"] == p.path {
-                    p.breakpoints = all.clone();
+                if let Some(src) = a["source"]["path"].as_str() {
+                    let src = std::path::Path::new(src);
+                    let norm = semadex::platform::canonical(src).unwrap_or_else(|_| src.to_owned());
+                    if norm == std::path::Path::new(&p.path) {
+                        p.breakpoints = all.clone();
+                    }
                 }
                 json!({"breakpoints": all.iter().enumerate().map(|(i, b)| json!({"id": i + 1, "verified": true, "line": b["line"]})).collect::<Vec<_>>()})
             }

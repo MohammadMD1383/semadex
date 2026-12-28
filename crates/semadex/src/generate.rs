@@ -62,7 +62,7 @@ fn told(root: &Path, before: &Files, after: &Files) -> String {
     }
     let mut dirs: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for (p, s) in after {
-        let shown = p.strip_prefix(root).unwrap_or(p).display().to_string();
+        let shown = crate::platform::slash(p.strip_prefix(root).unwrap_or(p));
         let n = dirs.entry(source_root(p, &shown)).or_default();
         n.0 += 1;
         n.1 += usize::from(before.get(p) != Some(s));
@@ -80,13 +80,13 @@ fn told(root: &Path, before: &Files, after: &Files) -> String {
 fn source_root(path: &Path, shown: &str) -> String {
     let package = session::read(path).map(|t| crate::stubs::package_of(&t)).unwrap_or_default();
     let depth = if package.is_empty() { 1 } else { package.split('.').count() + 1 };
-    Path::new(shown).ancestors().nth(depth).unwrap_or(Path::new("")).display().to_string()
+    crate::platform::slash(Path::new(shown).ancestors().nth(depth).unwrap_or(Path::new("")))
 }
 
 fn gradle(ws: &Workspace, scratch: &Path) -> Result<Command> {
     let script = scratch.join("generate.gradle");
     std::fs::write(&script, SCRIPT).map_err(|e| Error::io(script.display(), e))?;
-    let mut c = Command::new(affected::gradle(ws));
+    let mut c = crate::platform::command(&affected::gradle(ws), Some(&ws.root));
     c.arg("--init-script").arg(&script).args(["--console=plain", "-q", "--continue", "--no-configuration-cache", "-Dorg.gradle.daemon.idletimeout=600000", "-Dorg.gradle.configureondemand=false", ":semadexGenerate"]);
     Ok(c)
 }
@@ -95,7 +95,7 @@ fn gradle(ws: &Workspace, scratch: &Path) -> Result<Command> {
 fn maven(ws: &Workspace) -> Command {
     let poms = session::walk(&ws.root, |p| p.ends_with("pom.xml"));
     let compiles = poms.len() > 1 || poms.iter().filter_map(|p| session::read(p).ok()).any(|t| ["annotationProcessorPaths", "processor</artifactId>", "compiler</artifactId>", "-apt</artifactId>", "org.immutables", "auto-value", "jpamodelgen", "<goal>kapt"].iter().any(|w| t.contains(w)));
-    let mut c = Command::new(affected::maven(ws));
+    let mut c = crate::platform::command(&affected::maven(ws), Some(&ws.root));
     c.args(["-B", "-q", "--fail-at-end", if compiles { "test-compile" } else { "generate-test-sources" }]);
     c
 }

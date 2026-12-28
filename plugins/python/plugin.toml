@@ -43,7 +43,7 @@ name = "test"
 when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
 command = ["{plugin}/bin/semadex-python", "run", "test"]
 about = "[--affected [--since COMMIT]] [PYTEST-ARGS]: pytest, else unittest or `manage.py test`; --affected runs only the tests that a change can break"
-problems = ['^@(?P<file>[^:]+):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>\w+): (?P<message>.+?)(?: +\[(?P<code>[^\]]+)\])?$']
+problems = ['^@(?P<file>(?:[A-Za-z]:)?[^:]+):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>\w+): (?P<message>.+?)(?: +\[(?P<code>[^\]]+)\])?$']
 details = 12
 show = true
 
@@ -52,14 +52,14 @@ name = "lint"
 when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
 command = ["{plugin}/bin/semadex-python", "run", "lint"]
 about = "the project's flake8, Pylint or Ruff"
-problems = ['^@(?P<file>[^:]+):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>\w+): (?P<message>.+?)(?: +\[(?P<code>[^\]]+)\])?$']
+problems = ['^@(?P<file>(?:[A-Za-z]:)?[^:]+):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>\w+): (?P<message>.+?)(?: +\[(?P<code>[^\]]+)\])?$']
 
 [[task]]
 name = "fix"
 when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
 command = ["{plugin}/bin/semadex-python", "run", "fix"]
 about = "[PATH..] [--unsafe-fixes]: mends what Ruff can with the project's rules, and tells what is left"
-problems = ['^@(?P<file>[^:]+):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>\w+): (?P<message>.+?)(?: +\[(?P<code>[^\]]+)\])?$']
+problems = ['^@(?P<file>(?:[A-Za-z]:)?[^:]+):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>\w+): (?P<message>.+?)(?: +\[(?P<code>[^\]]+)\])?$']
 show = true
 
 [[task]]
@@ -73,7 +73,7 @@ name = "verify"
 when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
 command = ["{plugin}/bin/semadex-python", "run", "verify"]
 about = "the type checker that the project is set up for; without one, whether every file compiles"
-problems = ['^@(?P<file>[^:]+):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>\w+): (?P<message>.+?)(?: +\[(?P<code>[^\]]+)\])?$']
+problems = ['^@(?P<file>(?:[A-Za-z]:)?[^:]+):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>\w+): (?P<message>.+?)(?: +\[(?P<code>[^\]]+)\])?$']
 
 [[task]]
 name = "install"
@@ -141,7 +141,7 @@ name = "run"
 when = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "manage.py", "tox.ini", "pytest.ini", "uv.lock", "*.py"]
 command = ["{plugin}/bin/semadex-python", "run", "run"]
 about = "[-m MODULE | FILE.py | COMMAND] [ARGS..]: in the project's environment"
-problems = ['^@(?P<file>[^:]+):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>\w+): (?P<message>.+?)(?: +\[(?P<code>[^\]]+)\])?$']
+problems = ['^@(?P<file>(?:[A-Za-z]:)?[^:]+):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>\w+): (?P<message>.+?)(?: +\[(?P<code>[^\]]+)\])?$']
 details = 3
 show = true
 

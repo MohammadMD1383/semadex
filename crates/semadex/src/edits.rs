@@ -128,7 +128,7 @@ impl Plan {
 
     pub fn diff(&self, root: &Path) -> String {
         let mut out = String::new();
-        let shown = |p: &Path| p.strip_prefix(root).unwrap_or(p).display().to_string();
+        let shown = |p: &Path| crate::platform::slash(p.strip_prefix(root).unwrap_or(p));
         for (from, to) in &self.moved {
             out += &format!("rename from {}\nrename to {}\n", shown(from), shown(to));
         }
@@ -150,7 +150,7 @@ impl Plan {
     /// Writes everything, or puts back what it had written and fails.
     pub fn apply(&self, root: &Path) -> Result<()> {
         let inside = |p: &Path| {
-            let real = p.parent().and_then(|d| d.ancestors().find_map(|a| a.canonicalize().ok()));
+            let real = p.parent().and_then(|d| d.ancestors().find_map(|a| crate::platform::canonical(a).ok()));
             if real.is_some_and(|r| r.starts_with(root)) {
                 return Ok(());
             }
@@ -256,8 +256,8 @@ fn put(p: &Path, content: Option<&str>) -> std::io::Result<()> {
         };
     };
     // A link stays a link: the file it points to is the one that changes.
-    let target = p.canonicalize().unwrap_or_else(|_| p.to_owned());
-    let dir = target.parent().unwrap_or(Path::new("/"));
+    let target = crate::platform::canonical(p).unwrap_or_else(|_| p.to_owned());
+    let dir = target.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let name = target.file_name().unwrap_or_default().to_string_lossy();
     let tmp = dir.join(format!(".{name}.semadex-{}", std::process::id()));
@@ -277,7 +277,7 @@ mod tests {
 
     fn dir() -> (tempfile::TempDir, PathBuf) {
         let d = tempfile::tempdir().unwrap();
-        let root = d.path().canonicalize().unwrap();
+        let root = crate::platform::canonical(d.path()).unwrap();
         (d, root)
     }
 

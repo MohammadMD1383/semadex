@@ -83,8 +83,8 @@ pub fn bare(text: &str) -> String {
 const DECLARING: &[&str] = &["class", "interface", "enum", "record", "object", "typealias", "fun", "val", "var"];
 /// Folders of code for tests: `src/test`, `src/jvmTest`, `src/testFixtures`.
 pub fn of_tests(path: &str) -> bool {
-    let set = path.split('/').skip_while(|p| *p != "src").nth(1).unwrap_or("");
-    set.starts_with("test") || set.ends_with("Test") || set.ends_with("Tests") || path.starts_with("test/") || path.starts_with("tests/")
+    let set = path.split(['/', '\\']).skip_while(|p| *p != "src").nth(1).unwrap_or("");
+    set.starts_with("test") || set.ends_with("Test") || set.ends_with("Tests") || path.starts_with("test/") || path.starts_with("tests/") || path.starts_with("test\\") || path.starts_with("tests\\")
 }
 
 fn read(path: PathBuf, shown: &str, module: usize) -> Option<File> {
@@ -264,7 +264,7 @@ pub fn run(ws: &Workspace, cwd: &Path, args: &[String]) -> Result<Value> {
         asked.iter().any(|a| {
             let below = file.package.strip_prefix(*a).is_some_and(|r| r.is_empty() || r.starts_with('.'));
             let path = cwd.join(a);
-            below || (path.exists() && file.path.starts_with(path.canonicalize().unwrap_or(path)))
+            below || (path.exists() && file.path.starts_with(crate::platform::canonical(&path).unwrap_or(path)))
         })
     };
     let hit: Vec<bool> = (0..files.len()).map(is_asked).collect();
@@ -426,7 +426,7 @@ mod tests {
 
     fn ask(files: &[(&str, &str)], args: &[&str]) -> (Vec<String>, bool) {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::platform::canonical(dir.path()).unwrap();
         for (name, text) in files {
             let p = root.join(name);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();

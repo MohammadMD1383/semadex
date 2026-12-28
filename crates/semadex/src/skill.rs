@@ -260,7 +260,7 @@ pub fn refresh(cli: &Command, project: &Path) {
     }
     for dir in crate::setup::skill_folders(project).into_iter().filter(|d| is_in(d)) {
         // A link in a project must not lead a file of ours to another place.
-        let elsewhere = dir.starts_with(project) && !dir.join(NAME).canonicalize().is_ok_and(|d| d.starts_with(project));
+        let elsewhere = dir.starts_with(project) && !crate::platform::canonical(&dir.join(NAME)).is_ok_and(|d| d.starts_with(project));
         if elsewhere {
             continue;
         }
@@ -271,7 +271,7 @@ pub fn refresh(cli: &Command, project: &Path) {
 }
 
 fn home() -> Option<PathBuf> {
-    PathBuf::from(std::env::var_os("HOME")?).canonicalize().ok()
+    crate::platform::home_dir().and_then(|h| crate::platform::canonical(&h).ok())
 }
 
 fn read(file: &Path) -> Result<Option<String>> {

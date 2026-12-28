@@ -12,7 +12,7 @@ pub fn inside(root: &Path) -> Vec<PathBuf> {
     let place = |of: std::fs::DirEntry| {
         let written = std::fs::read_to_string(of.path().join("gitdir")).ok()?;
         // Relative to the folder it is written in, if git was told so.
-        of.path().join(written.trim_end()).parent()?.canonicalize().ok()
+        crate::platform::canonical(of.path().join(written.trim_end()).parent()?).ok()
     };
     all.flatten().filter_map(place).filter(|w| w != root && w.starts_with(root)).collect()
 }
@@ -61,7 +61,7 @@ mod tests {
     #[test]
     fn worktrees_inside_are_found_from_either_side() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap().join("a");
+        let root = crate::platform::canonical(dir.path()).unwrap().join("a");
         std::fs::create_dir(&root).unwrap();
         let git = |args: &[&str]| crate::history::git(&root, args).unwrap();
         git(&["init", "-q"]);
@@ -75,7 +75,7 @@ mod tests {
         found.sort();
         assert_eq!(found, [one.clone(), two.clone()]);
         assert_eq!(inside(&one), [two]);
-        assert!(inside(&root.join("../beside").canonicalize().unwrap()).is_empty());
+        assert!(inside(&crate::platform::canonical(&root.join("../beside")).unwrap()).is_empty());
     }
 
     #[test]

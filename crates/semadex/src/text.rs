@@ -263,20 +263,17 @@ pub fn word_at(text: &str, line0: usize, utf16: usize) -> Option<&str> {
     Some(&rest[..end])
 }
 
-pub fn uri(path: &Path) -> String {
-    let mut s = String::from("file://");
-    for b in path.to_string_lossy().bytes() {
+fn percent_encode_path(s: &str, out: &mut String) {
+    for &b in s.as_bytes() {
+        let b = if b == b'\\' { b'/' } else { b };
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => s.push(b as char),
-            _ => s.push_str(&format!("%{b:02X}")),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
         }
     }
-    s
 }
 
-/// The path of a `file:` URI; `None` for anything else, such as a class inside a jar.
-pub fn path_of(uri: &str) -> Option<PathBuf> {
-    let raw = uri.strip_prefix("file://")?.as_bytes();
+fn percent_decode(raw: &[u8]) -> Option<String> {
     let (mut out, mut i) = (Vec::with_capacity(raw.len()), 0);
     while i < raw.len() {
         let hex = (raw[i] == b'%').then(|| raw.get(i + 1..i + 3)).flatten();
@@ -291,7 +288,85 @@ pub fn path_of(uri: &str) -> Option<PathBuf> {
             }
         }
     }
-    String::from_utf8(out).ok().map(PathBuf::from)
+    String::from_utf8(out).ok()
+}
+
+/// Converts a filesystem path into a `file:` URI, supporting Unix paths, Windows drive letters,
+/// UNC paths (`\\server\share\...`), and Windows verbatim `\\?\` paths.
+pub fn uri(path: &Path) -> String {
+    uri_str(&path.to_string_lossy())
+}
+
+pub(crate) fn uri_str(raw: &str) -> String {
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\").or_else(|| raw.strip_prefix(r"\\?\unc\")) {
+        return unc_uri(unc);
+    } else if let Some(unc) = raw.strip_prefix(r"\\") {
+        if let Some(local) = unc.strip_prefix(r"?\") {
+            local
+        } else {
+            return unc_uri(unc);
+        }
+    } else {
+        raw
+    };
+    if crate::platform::has_drive_prefix(stripped) {
+        let mut s = String::from("file:///");
+        let drive = stripped.as_bytes()[0].to_ascii_uppercase() as char;
+        s.push(drive);
+        s.push(':');
+        percent_encode_path(&stripped[2..], &mut s);
+        return s;
+    }
+    let mut s = String::from("file://");
+    percent_encode_path(stripped, &mut s);
+    s
+}
+
+fn unc_uri(after_slashes: &str) -> String {
+    let normalized = after_slashes.replace('\\', "/");
+    let mut s = String::from("file://");
+    percent_encode_path(&normalized, &mut s);
+    s
+}
+
+/// The path of a `file:` URI; `None` for anything else, such as a class inside a jar.
+pub fn path_of(uri: &str) -> Option<PathBuf> {
+    path_of_for(uri, cfg!(windows))
+}
+
+pub(crate) fn path_of_for(uri: &str, windows: bool) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let (host, path_part) = if let Some(after) = rest.strip_prefix('/') {
+        ("", after)
+    } else {
+        let (h, p) = rest.split_once('/')?;
+        (h, p)
+    };
+    let decoded = percent_decode(path_part.as_bytes())?;
+    let is_local = host.is_empty() || host.eq_ignore_ascii_case("localhost");
+    if !is_local {
+        let host = percent_decode(host.as_bytes())?;
+        if windows {
+            let p = decoded.replace('/', "\\");
+            return Some(PathBuf::from(format!(r"\\{host}\{p}")));
+        }
+        return Some(PathBuf::from(format!("//{host}/{decoded}")));
+    }
+    let with_leading = format!("/{decoded}");
+    if crate::platform::has_drive_prefix(&decoded) {
+        let mut out = String::with_capacity(decoded.len());
+        out.push(decoded.as_bytes()[0].to_ascii_uppercase() as char);
+        out.push_str(&decoded[1..]);
+        if windows {
+            out = out.replace('/', "\\");
+        }
+        return Some(PathBuf::from(out));
+    }
+    if windows {
+        Some(PathBuf::from(with_leading.replace('/', "\\")))
+    } else {
+        Some(PathBuf::from(with_leading))
+    }
 }
 
 /// The URI as `uri` writes it. Engines differ in what they escape, such as `@`, `[` or `(`.
@@ -449,11 +524,21 @@ mod tests {
         let p = Path::new("/a b/ü%/x+y.kt");
         assert_eq!(path_of(&uri(p)).unwrap(), p);
         assert_eq!(path_of("jar:file:///x.jar!/A.class"), None);
+        // Windows drive letters, verbatim prefixes, percent-encoded colons, spaces, and UNC shares.
+        assert_eq!(uri_str(r"c:\my project\a b\x.rs"), "file:///C:/my%20project/a%20b/x.rs");
+        assert_eq!(uri_str(r"\\?\C:\my project\x.rs"), "file:///C:/my%20project/x.rs");
+        assert_eq!(uri_str(r"\\server\share\a b\x.rs"), "file://server/share/a%20b/x.rs");
+        assert_eq!(uri_str(r"\\?\UNC\server\share\a b\x.rs"), "file://server/share/a%20b/x.rs");
+        assert_eq!(path_of_for("file:///c%3A/my%20project/x.rs", true).unwrap(), PathBuf::from(r"C:\my project\x.rs"));
+        assert_eq!(path_of_for("file://localhost/C:/my%20project/x.rs", true).unwrap(), PathBuf::from(r"C:\my project\x.rs"));
+        assert_eq!(path_of_for("file://server/share/a%20b/x.rs", true).unwrap(), PathBuf::from(r"\\server\share\a b\x.rs"));
+        assert_eq!(own_uri("file:///c%3A/my%20project/x.rs"), "file:///C:/my%20project/x.rs");
     }
 
     #[test]
     fn a_command_line_has_words() {
         assert_eq!(words(r#"pytest  -k 'a or b' "x \"y\" \d" '' a\ b"#), ["pytest", "-k", "a or b", r#"x "y" \d"#, "", "a b"]);
+        assert_eq!(words(r#""C:\Program Files\App\run.exe" --flag "C:\my dir\a.py""#), [r"C:\Program Files\App\run.exe", "--flag", r"C:\my dir\a.py"]);
         assert!(words("  ").is_empty());
     }
 }

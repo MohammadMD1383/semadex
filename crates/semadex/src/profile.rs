@@ -132,7 +132,7 @@ pub fn run(ws: &Workspace, cwd: &Path, args: &[String]) -> Result<Value> {
     }
     let reader = scratch.0.join("Profile.java");
     std::fs::write(&reader, READER).map_err(|e| Error::io(reader.display(), e))?;
-    let out = Command::new(jdk("java")).arg("-Xmx512m").arg(&reader).args(&files).stdin(Stdio::null()).output().map_err(|e| Error::io("java", e))?;
+    let out = crate::platform::command(&jdk("java").to_string_lossy(), None).arg("-Xmx512m").arg(&reader).args(&files).stdin(Stdio::null()).output().map_err(|e| Error::io("java", e))?;
     if !out.status.success() {
         return Err(Error::internal(format!("the recording could not be read: {}", tail(&String::from_utf8_lossy(&out.stderr), 8))));
     }
@@ -163,8 +163,9 @@ fn tests(ws: &Workspace, names: &[String]) -> Vec<String> {
 fn started(words: &[String], dir: &Path, records: &Path, scratch: &Path) -> Result<Command> {
     // Its own lines would be among those of the program.
     let flags = ["-Xlog:jfr*=off".to_owned(), format!("-XX:StartFlightRecording=filename={},dumponexit=true,settings=profile", records.display())];
-    let mut c = Command::new(&words[0]);
-    let is_gradle = Path::new(&words[0]).file_name().is_some_and(|n| n == "gradle" || n == "gradlew");
+    let mut c = crate::platform::command(&words[0], Some(dir));
+    let prog = crate::platform::program_name(&words[0]);
+    let is_gradle = crate::platform::same_program(&prog, "gradle") || crate::platform::same_program(&prog, "gradlew");
     if is_gradle {
         // Not the build, only what it starts.
         let script = scratch.join("profile.gradle");
@@ -174,7 +175,8 @@ fn started(words: &[String], dir: &Path, records: &Path, scratch: &Path) -> Resu
         c.arg("--init-script").arg(script).args(["--console=plain", "--no-configuration-cache", "-Dorg.gradle.daemon.idletimeout=600000"]);
     } else {
         let before = std::env::var("JAVA_TOOL_OPTIONS").unwrap_or_default();
-        c.env("JAVA_TOOL_OPTIONS", format!("{before} {}", flags.join(" ")).trim());
+        let opts: Vec<String> = flags.iter().map(|f| crate::coverage::java_tool_arg(f)).collect();
+        c.env("JAVA_TOOL_OPTIONS", format!("{before} {}", opts.join(" ")).trim());
     }
     c.args(&words[1..]).current_dir(dir);
     Ok(c)
@@ -184,14 +186,16 @@ fn started(words: &[String], dir: &Path, records: &Path, scratch: &Path) -> Resu
 fn watch(pid: u32, seconds: u64, records: &Path) -> Result<()> {
     let name = format!("semadex{}", std::process::id());
     let ask = |words: &[String]| -> Result<String> {
-        let o = Command::new(jdk("jcmd")).arg(pid.to_string()).args(words).stdin(Stdio::null()).output().map_err(|e| Error::io("jcmd", e))?;
+        let o = crate::platform::command(&jdk("jcmd").to_string_lossy(), None).arg(pid.to_string()).args(words).stdin(Stdio::null()).output().map_err(|e| Error::io("jcmd", e))?;
         let said = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
         // It also tells of errors with success.
         if o.status.success() && !said.contains("Exception") && !said.contains("Could not") { Ok(said) } else { Err(Error::usage(format!("{pid} could not be recorded: {}", tail(&said, 4)))) }
     };
     ask(&["JFR.start".into(), format!("name={name}"), "settings=profile".into()])?;
     std::thread::sleep(Duration::from_secs(seconds));
-    let written = ask(&["JFR.dump".into(), format!("name={name}"), format!("filename={}", records.join("running.jfr").display())]);
+    let dest = records.join("running.jfr").display().to_string();
+    let file_arg = if dest.chars().any(char::is_whitespace) { format!("filename=\"{dest}\"") } else { format!("filename={dest}") };
+    let written = ask(&["JFR.dump".into(), format!("name={name}"), file_arg]);
     ask(&["JFR.stop".into(), format!("name={name}")])?;
     written.map(drop)
 }
@@ -436,7 +440,7 @@ frame\t2\ta.MainKt\tmain\t3
     #[test]
     fn classes_of_the_jvm_lead_to_files() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::platform::canonical(dir.path()).unwrap();
         for (name, text) in [("cart.kt", "package a\nfun total() = 1\n"), ("Shop.java", "package a;\nclass Shop {}\nclass Shelf {}\nclass Shelves {}\n"), ("Named.kt", "@file:JvmName(\"Tools\")\npackage a\n")] {
             std::fs::write(root.join(name), text).unwrap();
         }

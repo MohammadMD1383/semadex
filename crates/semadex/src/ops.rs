@@ -122,11 +122,16 @@ fn from_root(root: &Path, project: &Path, said: &str) -> String {
     if inside.as_os_str().is_empty() {
         return said.to_owned();
     }
+    let inside = crate::platform::slash(inside);
     let around = |c: char| c.is_whitespace() || "`'\"(),;".contains(c);
     let whole = |word: &str| {
-        let file = word.split(':').next().unwrap_or("");
-        let there = file.contains(['/', '.']) && !file.starts_with(['/', '.']) && project.join(file).exists() && !root.join(file).exists();
-        if there { format!("{}/{word}", inside.display()) } else { word.to_owned() }
+        let file = if crate::platform::has_drive_prefix(word) { word } else { word.split(':').next().unwrap_or("") };
+        let there = file.contains(['/', '\\', '.'])
+            && !crate::platform::is_absolute_any(file)
+            && !file.starts_with('.')
+            && project.join(file).exists()
+            && !root.join(file).exists();
+        if there { format!("{inside}/{word}") } else { word.to_owned() }
     };
     said.split_inclusive(around)
         .map(|part| {
@@ -353,7 +358,7 @@ impl Call<'_> {
         let given = self.params["paths"].as_array().into_iter().flatten().filter_map(Value::as_str);
         let mut out = Vec::new();
         for g in given {
-            let dir = [self.cwd().join(g), self.ws.root.join(g)].into_iter().find_map(|d| d.canonicalize().ok().filter(|d| d.is_dir()));
+            let dir = [self.cwd().join(g), self.ws.root.join(g)].into_iter().find_map(|d| crate::platform::canonical(&d).ok().filter(|d| d.is_dir()));
             match dir {
                 Some(d) => out.extend(all(self.ws).into_iter().filter(|f| f.starts_with(&d))),
                 None => out.push(self.ws.resolve_path(g, self.cwd())?),
@@ -417,7 +422,7 @@ impl Call<'_> {
         let given = self.need("path")?;
         let (path, at) = match self.ws.resolve_path(given, self.cwd()) {
             Ok(p) => (p, None),
-            Err(e) if given.contains('/') && !given.contains('#') => return Err(e),
+            Err(e) if (given.contains('/') || crate::platform::has_drive_prefix(given) || given.starts_with(".\\") || given.starts_with("..\\")) && !given.contains('#') => return Err(e),
             Err(e) => {
                 let place = self.ws.locate(given, self.cwd()).map_err(|l| if l.kind == Kind::NotFound { e } else { l })?;
                 (place.path.clone(), Some(place))
@@ -707,7 +712,7 @@ impl Call<'_> {
         /// Engines take memory, and time to start.
         const MOST: usize = 6;
         let (path, start) = self.declaration(&s, &p)?.unwrap_or((place.path, p["position"].clone()));
-        let path = path.canonicalize().unwrap_or(path);
+        let path = crate::platform::canonical(&path).unwrap_or(path);
         let as_asked = |s, params| Ok(vec![View { session: s, params, name: None, files: Vec::new() }]);
         if !path.starts_with(&self.ws.root) || !self.ws.handles(&s.spec, &path) {
             return as_asked(s, p);
@@ -1787,7 +1792,13 @@ impl Call<'_> {
             }
             Err(_) => true,
         };
-        let file = |at: &str| at.split([':', '#']).next().and_then(|f| [self.cwd().join(f), self.ws.root.join(f)].into_iter().find(|p| p.is_file()));
+        let file = |at: &str| {
+            let f = workspace::split_position(at)
+                .map(|(f, _, _)| f)
+                .or_else(|| at.split_once('#').map(|(f, _)| f))
+                .unwrap_or(at);
+            [self.cwd().join(f), self.ws.root.join(f)].into_iter().find(|p| p.is_file())
+        };
         let asked = || self.str("at").and_then(file).is_some_and(|f| library(&f));
         match plan.paths().find(|p| library(p)) {
             Some(p) if !asked() => Err(Error::usage(format!("{} belongs to a library and would have to change; nothing was changed", self.ws.shown(p)))),
@@ -1813,11 +1824,11 @@ impl Call<'_> {
 
     /// The file or folder that `at` names, when it is one. A bare word is a symbol.
     fn file_or_folder(&self, at: &str, to: &str) -> Option<PathBuf> {
-        if !at.contains(['/', '.', '\\']) && !to.contains('/') {
+        if !at.contains(['/', '.', '\\']) && !to.contains(['/', '\\']) {
             return None;
         }
         // The name itself, even if it is a link.
-        let real = |p: PathBuf| Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?)).filter(|p| p.symlink_metadata().is_ok());
+        let real = |p: PathBuf| Some(crate::platform::canonical(p.parent()?).ok()?.join(p.file_name()?)).filter(|p| p.symlink_metadata().is_ok());
         let p = real(self.cwd().join(at)).or_else(|| real(self.ws.root.join(at)))?;
         (p.starts_with(&self.ws.root) && p != self.ws.root).then_some(p)
     }
@@ -1826,8 +1837,8 @@ impl Call<'_> {
     fn rename_file(&self, from: &Path, to: &str) -> Result<Value> {
         let name = from.file_name().unwrap_or_default();
         // Without a slash it is a new name, where the file is.
-        let mut target = if to.contains('/') { self.cwd().join(to) } else { from.with_file_name(to) };
-        if to.ends_with('/') || target.is_dir() {
+        let mut target = if to.contains(['/', '\\']) { self.cwd().join(to) } else { from.with_file_name(to) };
+        if to.ends_with(['/', '\\']) || target.is_dir() {
             target = target.join(name);
         }
         let mut plain = PathBuf::new();
@@ -1890,7 +1901,14 @@ impl Call<'_> {
                 }
             }
             // A refusal names files in full.
-            let inner = |e: Error| Error { message: e.message.replace(&format!("{}/", self.ws.root.display()), ""), ..e };
+            let inner = |e: Error| {
+                let msg = e
+                    .message
+                    .replace(&format!("{}/", self.ws.root.display()), "")
+                    .replace(&format!("{}\\", self.ws.root.display()), "")
+                    .replace(&format!("{}/", crate::platform::slash(&self.ws.root)), "");
+                Error { message: msg, ..e }
+            };
             let answer = s.query("workspace/willRenameFiles", json!({"files": moves})).map_err(inner)?;
             // Each engine speaks for its own language.
             let foreign = |p: &Path| s.spec.language_of(p).is_none() && sessions.iter().any(|o| o.spec.language_of(p).is_some());
@@ -1934,7 +1952,7 @@ impl Call<'_> {
                 continue;
             }
             let dir = f.parent().unwrap_or(&self.ws.root);
-            let Some(root) = dir.to_str().and_then(|d| d.strip_suffix(folder(&package).to_str()?)).filter(|r| r.ends_with('/')) else {
+            let Some(root) = dir.to_str().and_then(|d| d.strip_suffix(folder(&package).to_str()?)).filter(|r| r.ends_with(['/', '\\'])) else {
                 return Err(Error::usage(format!("{} says `package {package}` but is not in a folder of that name; nothing was changed", self.ws.shown(&f))));
             };
             let pair = (Path::new(root).join(folder(old)), Path::new(root).join(folder(&new)));
@@ -1954,7 +1972,7 @@ impl Call<'_> {
         // A bare word that is a folder here, unless the project also has a symbol of that name.
         let at = self.need("at")?;
         let own = || self.ws.places(at).is_ok_and(|l| l.iter().any(|p| p.path.starts_with(&self.ws.root)));
-        if !at.contains([':', '#', '/']) && self.cwd().join(at).is_dir() && self.cwd().starts_with(&self.ws.root) && !own() {
+        if !at.contains([':', '#', '/', '\\']) && self.cwd().join(at).is_dir() && self.cwd().starts_with(&self.ws.root) && !own() {
             return self.rename_file(&self.cwd().join(at), &to);
         }
         if let Some(package) = self.package_named(self.need("at")?) {
@@ -2315,7 +2333,12 @@ impl Call<'_> {
             .iter()
             .map(|p| {
                 let ext: Vec<&String> = p.engines.iter().flat_map(|e| e.languages.keys()).collect();
-                let missing: Vec<&String> = p.engines.iter().map(|e| &e.command[0]).filter(|c| c.contains('/') && !Path::new(c).exists()).collect();
+                let missing: Vec<&String> = p
+                    .engines
+                    .iter()
+                    .map(|e| &e.command[0])
+                    .filter(|c| crate::platform::has_path_syntax(c) && crate::platform::existing_program(Path::new(c)).is_none())
+                    .collect();
                 let mut o = json!({"id": p.id, "version": p.version, "files": ext, "dir": p.dir});
                 if !missing.is_empty() {
                     o["missing"] = json!(missing);

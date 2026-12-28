@@ -54,8 +54,7 @@ struct Jar {
 impl Jar {
     /// The file, from the cache of this user or Maven Central.
     fn get(&self) -> Result<PathBuf> {
-        let set = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let cache = set("XDG_CACHE_HOME").or_else(|| Some(set("HOME")?.join(".cache"))).unwrap_or_else(std::env::temp_dir).join("semadex/tools");
+        let cache = crate::platform::cache_dir().join("semadex").join("tools");
         let file = format!("{}-{VERSION}-{}.jar", self.name, self.of);
         let to = cache.join(&file);
         if self.is_right(&to) {
@@ -103,7 +102,7 @@ impl Asked {
                 "--" => asked.build = left.by_ref().cloned().collect(),
                 // The shell's own `--` is gone when nothing is before it.
                 o if o.starts_with('-') => asked.build = std::iter::once(a).chain(left.by_ref()).cloned().collect(),
-                p => asked.paths.push(cwd.join(p).canonicalize().map_err(|_| Error::not_found(format!("no such file: {p}")))?),
+                p => asked.paths.push(crate::platform::canonical(&cwd.join(p)).map_err(|_| Error::not_found(format!("no such file: {p}")))?),
             }
         }
         Ok(asked)
@@ -146,7 +145,18 @@ impl Scratch {
 
 /// The program `java`, of the JDK that is set or found.
 pub fn jdk(program: &str) -> PathBuf {
-    std::env::var_os("JAVA_HOME").map(|h| Path::new(&h).join("bin").join(program)).filter(|j| j.exists()).unwrap_or_else(|| program.into())
+    std::env::var_os("JAVA_HOME")
+        .and_then(|h| crate::platform::existing_program(&Path::new(&h).join("bin").join(program)))
+        .unwrap_or_else(|| program.into())
+}
+
+/// Quotes an argument for `JAVA_TOOL_OPTIONS` when it contains whitespace.
+pub(crate) fn java_tool_arg(arg: &str) -> String {
+    if arg.chars().any(char::is_whitespace) {
+        format!("\"{}\"", arg.replace('"', "\\\""))
+    } else {
+        arg.to_owned()
+    }
 }
 
 pub fn run(ws: &Workspace, cwd: &Path, args: &[String]) -> Result<Value> {
@@ -187,7 +197,7 @@ pub fn run(ws: &Workspace, cwd: &Path, args: &[String]) -> Result<Value> {
     let mut output = String::new();
     let mut built = true;
     for c in &to_run {
-        let mut p = if is_maven { maven(ws, c, &agent) } else { gradle(c, &agent, &scratch.0)? };
+        let mut p = if is_maven { maven(ws, c, &agent) } else { gradle(ws, c, &agent, &scratch.0)? };
         p.args(&asked.build).current_dir(&ws.root).stdin(Stdio::null()).env("NO_COLOR", "1").env("TERM", "dumb");
         let out = p.output().map_err(|e| Error::io(&c[0], e))?;
         built &= out.status.success();
@@ -262,11 +272,11 @@ pub fn gradle_tasks(ws: &Workspace) -> BTreeSet<String> {
 }
 
 fn maven(ws: &Workspace, command: &[String], agent: &str) -> Command {
-    let mut c = Command::new(&command[0]);
+    let mut c = crate::platform::command(&command[0], Some(&ws.root));
     // Tests get the agent wherever they are started; what the project sets for them stays as it is.
     c.args(&command[1..]).args(["-B", "-q", "-Dmaven.test.failure.ignore=true"]);
     let before = std::env::var("JAVA_TOOL_OPTIONS").unwrap_or_default();
-    c.env("JAVA_TOOL_OPTIONS", format!("{before} {agent}").trim());
+    c.env("JAVA_TOOL_OPTIONS", format!("{before} {}", java_tool_arg(agent)).trim());
     // Two of them would count for each other. Without its own, the project may have no `argLine` to refer to.
     let poms = session::walk(&ws.root, |p| p.ends_with("pom.xml"));
     let texts: Vec<String> = poms.iter().filter_map(|p| session::read(p).ok()).collect();
@@ -279,7 +289,7 @@ fn maven(ws: &Workspace, command: &[String], agent: &str) -> Command {
     c
 }
 
-fn gradle(command: &[String], agent: &str, scratch: &Path) -> Result<Command> {
+fn gradle(ws: &Workspace, command: &[String], agent: &str, scratch: &Path) -> Result<Command> {
     let script = scratch.join("coverage.gradle");
     // The project's own JaCoCo would count the same classes a second time.
     let text = format!(
@@ -288,7 +298,7 @@ fn gradle(command: &[String], agent: &str, scratch: &Path) -> Result<Command> {
         quoted(agent)
     );
     std::fs::write(&script, text).map_err(|e| Error::io(script.display(), e))?;
-    let mut c = Command::new(&command[0]);
+    let mut c = crate::platform::command(&command[0], Some(&ws.root));
     c.arg("--init-script").arg(&script).args(["--console=plain", "--continue", "--no-configuration-cache", "-Dorg.gradle.daemon.idletimeout=600000"]).args(&command[1..]);
     Ok(c)
 }
@@ -312,7 +322,7 @@ fn count(reader: &Path, counts: &Path, sources: &[Source], scratch: &Path) -> Re
         if classes.is_empty() {
             continue;
         }
-        let mut c = Command::new(&java);
+        let mut c = crate::platform::command(&java.to_string_lossy(), None);
         c.arg("-jar").arg(reader).arg("report");
         if counts.exists() {
             c.arg(counts);

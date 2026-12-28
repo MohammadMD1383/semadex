@@ -61,162 +61,162 @@ attach = { pid = "{pid}", cwd = "{cwd}", stepFilters = ["kotlin.*", "kotlinx.*",
 
 [[task]]
 name = "build"
-when = "gradlew"
+when = ["gradlew", "gradlew.bat"]
 command = ["./gradlew", "--console=plain", "-q", "-Dorg.gradle.daemon.idletimeout=600000", "assemble"]
-problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+problems = ['^(?P<severity>[ew]): (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
 
 [[task]]
 name = "test"
-when = "gradlew"
+when = ["gradlew", "gradlew.bat"]
 command = ["./gradlew", "--console=plain", "-Dorg.gradle.daemon.idletimeout=600000", "test"]
-problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$', '^(?P<message>\S.* > .+) FAILED$']
+problems = ['^(?P<severity>[ew]): (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$', '^(?P<message>\S.* > .+) FAILED$']
 details = 1
 
 [[task]]
 name = "lint"
-when = "gradlew"
+when = ["gradlew", "gradlew.bat"]
 command = ["./gradlew", "--console=plain", "-q", "-Dorg.gradle.daemon.idletimeout=600000", "check", "-x", "test"]
-problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+problems = ['^(?P<severity>[ew]): (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
 
 [[task]]
 name = "verify"
-when = "gradlew"
+when = ["gradlew", "gradlew.bat"]
 command = ["./gradlew", "--console=plain", "-q", "-Dorg.gradle.daemon.idletimeout=600000", "--continue", "classes", "testClasses"]
-problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+problems = ['^(?P<severity>[ew]): (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
 
 # The same without a wrapper.
 [[task]]
 name = "build"
 when = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"]
 command = ["gradle", "--console=plain", "-q", "-Dorg.gradle.daemon.idletimeout=600000", "assemble"]
-problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+problems = ['^(?P<severity>[ew]): (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
 
 [[task]]
 name = "test"
 when = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"]
 command = ["gradle", "--console=plain", "-Dorg.gradle.daemon.idletimeout=600000", "test"]
-problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$', '^(?P<message>\S.* > .+) FAILED$']
+problems = ['^(?P<severity>[ew]): (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$', '^(?P<message>\S.* > .+) FAILED$']
 details = 1
 
 [[task]]
 name = "lint"
 when = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"]
 command = ["gradle", "--console=plain", "-q", "-Dorg.gradle.daemon.idletimeout=600000", "check", "-x", "test"]
-problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+problems = ['^(?P<severity>[ew]): (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
 
 [[task]]
 name = "verify"
 when = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"]
 command = ["gradle", "--console=plain", "-q", "-Dorg.gradle.daemon.idletimeout=600000", "--continue", "classes", "testClasses"]
-problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+problems = ['^(?P<severity>[ew]): (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
 
 [[task]]
 name = "build"
-when = "mvnw"
+when = ["mvnw", "mvnw.cmd"]
 command = ["./mvnw", "-B", "-q", "package", "-DskipTests"]
-problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>/[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$', '^\[(?P<severity>ERROR|WARNING)\] file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$']
+problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$', '^\[(?P<severity>ERROR|WARNING)\] (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$']
 
 [[task]]
 name = "test"
-when = "mvnw"
+when = ["mvnw", "mvnw.cmd"]
 command = ["./mvnw", "-B", "-q", "test"]
-problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>/[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$', '^\[(?P<severity>ERROR|WARNING)\] file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^\[ERROR\]   (?P<message>\S+:\d+ .+)$']
+problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$', '^\[(?P<severity>ERROR|WARNING)\] (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^\[ERROR\]   (?P<message>\S+:\d+ .+)$']
 
 [[task]]
 name = "verify"
-when = "mvnw"
+when = ["mvnw", "mvnw.cmd"]
 command = ["./mvnw", "-B", "-q", "test-compile"]
-problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>/[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$', '^\[(?P<severity>ERROR|WARNING)\] file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$']
+problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$', '^\[(?P<severity>ERROR|WARNING)\] (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$']
 
 [[task]]
 name = "build"
 when = "pom.xml"
 command = ["mvn", "-B", "-q", "package", "-DskipTests"]
-problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>/[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$', '^\[(?P<severity>ERROR|WARNING)\] file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$']
+problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$', '^\[(?P<severity>ERROR|WARNING)\] (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$']
 
 [[task]]
 name = "test"
 when = "pom.xml"
 command = ["mvn", "-B", "-q", "test"]
-problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>/[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$', '^\[(?P<severity>ERROR|WARNING)\] file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^\[ERROR\]   (?P<message>\S+:\d+ .+)$']
+problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$', '^\[(?P<severity>ERROR|WARNING)\] (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^\[ERROR\]   (?P<message>\S+:\d+ .+)$']
 
 [[task]]
 name = "verify"
 when = "pom.xml"
 command = ["mvn", "-B", "-q", "test-compile"]
-problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>/[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$', '^\[(?P<severity>ERROR|WARNING)\] file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$']
+problems = ['^\[(?P<severity>ERROR|WARNING)\] (?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):\[(?P<line>\d+),(?P<col>\d+)\] (?P<message>.+)$', '^\[(?P<severity>ERROR|WARNING)\] (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$']
 
 [[task]]
 name = "build"
 when = ["MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE"]
 command = ["bazel", "build", "//..."]
-problems = ['^(?P<file>[^\s:]+\.(?:java|kt)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>error|warning): (?P<message>.+)$', '^(?:ERROR: )?(?P<file>[^\s:]+\.(?:bazel|bzl)|/[^\s:]*/BUILD):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^ERROR: (?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:java|kt)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>error|warning): (?P<message>.+)$', '^(?:ERROR: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:bazel|bzl)|(?:[A-Za-z]:[\\/]|/)[^\s:]*[\\/]BUILD):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^ERROR: (?P<message>.+)$']
 
 [[task]]
 name = "test"
 when = ["MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE"]
 command = ["bazel", "test", "--test_output=errors", "//..."]
-problems = ['^(?P<file>[^\s:]+\.(?:java|kt)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>error|warning): (?P<message>.+)$', '^(?:ERROR: )?(?P<file>[^\s:]+\.(?:bazel|bzl)|/[^\s:]*/BUILD):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^ERROR: (?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:java|kt)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>error|warning): (?P<message>.+)$', '^(?:ERROR: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:bazel|bzl)|(?:[A-Za-z]:[\\/]|/)[^\s:]*[\\/]BUILD):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^ERROR: (?P<message>.+)$']
 
 [[task]]
 name = "verify"
 when = ["MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE"]
 command = ["bazel", "build", "//..."]
-problems = ['^(?P<file>[^\s:]+\.(?:java|kt)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>error|warning): (?P<message>.+)$', '^(?:ERROR: )?(?P<file>[^\s:]+\.(?:bazel|bzl)|/[^\s:]*/BUILD):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^ERROR: (?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:java|kt)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<severity>error|warning): (?P<message>.+)$', '^(?:ERROR: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:bazel|bzl)|(?:[A-Za-z]:[\\/]|/)[^\s:]*[\\/]BUILD):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^ERROR: (?P<message>.+)$']
 
 [[task]]
 name = "build"
-when = "amper"
+when = ["amper", "amper.bat"]
 command = ["./amper", "build"]
-problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+problems = ['^(?P<severity>[ew]): (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
 
 [[task]]
 name = "test"
-when = "amper"
+when = ["amper", "amper.bat"]
 command = ["./amper", "test"]
-problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+problems = ['^(?P<severity>[ew]): (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
 
 [[task]]
 name = "verify"
-when = "amper"
+when = ["amper", "amper.bat"]
 command = ["./amper", "build"]
-problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+problems = ['^(?P<severity>[ew]): (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
 
 [[task]]
 name = "build"
 when = ["project.yaml", "module.yaml"]
 command = ["amper", "build"]
-problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+problems = ['^(?P<severity>[ew]): (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
 
 [[task]]
 name = "test"
 when = ["project.yaml", "module.yaml"]
 command = ["amper", "test"]
-problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+problems = ['^(?P<severity>[ew]): (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
 
 [[task]]
 name = "verify"
 when = ["project.yaml", "module.yaml"]
 command = ["amper", "build"]
-problems = ['^(?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
+problems = ['^(?P<severity>[ew]): (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$', '^(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$']
 
 [[task]]
 name = "build"
 when = "build.xml"
 command = ["ant"]
-problems = ['^\s*\[javac\] (?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$', '^\s*\[kotlinc\] (?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$']
+problems = ['^\s*\[javac\] (?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$', '^\s*\[kotlinc\] (?P<severity>[ew]): (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$']
 
 [[task]]
 name = "test"
 when = "build.xml"
 command = ["ant", "test"]
-problems = ['^\s*\[javac\] (?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$', '^\s*\[kotlinc\] (?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$']
+problems = ['^\s*\[javac\] (?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$', '^\s*\[kotlinc\] (?P<severity>[ew]): (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$']
 
 [[task]]
 name = "verify"
 when = "build.xml"
 command = ["ant", "compile"]
-problems = ['^\s*\[javac\] (?P<file>/[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$', '^\s*\[kotlinc\] (?P<severity>[ew]): file://(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$']
+problems = ['^\s*\[javac\] (?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+):(?P<line>\d+): (?P<severity>error|warning): (?P<message>.+)$', '^\s*\[kotlinc\] (?P<severity>[ew]): (?P<file>file://(?:/?[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+) (?P<message>.+)$']
 
 # Questions about libraries. All take --jar JAR to ask about jars outside of the project,
 # and --limit N.

@@ -45,21 +45,21 @@ attach = { pid = "{pid}" }
 name = "test"
 when = "vendor/bin/pest"
 command = ["php", "vendor/bin/pest", "--teamcity"]
-problems = ['''^##teamcity\[testFailed name='[^']*' message='(?P<message>(?:[^'|]|\|.)*)' details='(?:[^'|:]|\|.|:[^0-9])*?(?P<file>[^\s'|:]+\.php):(?P<line>\d+)''', '''^##teamcity\[testFailed (?P<message>.+)\]$''']
+problems = ['''^##teamcity\[testFailed name='[^']*' message='(?P<message>(?:[^'|]|\|.)*)' details='(?:[^'|:]|\|.|:[^0-9])*?(?P<file>(?:[A-Za-z]:)?[^\s'|:]+\.php):(?P<line>\d+)''', '''^##teamcity\[testFailed (?P<message>.+)\]$''']
 counts = ['''^##teamcity\[testCount count='(?P<total>\d+)' ''', '''^##teamcity\[(?P<failed>testFailed) ''', '''^##teamcity\[(?P<skipped>testIgnored) ''', '^No tests executed!']
 
 [[task]]
 name = "test"
 when = "vendor/bin/phpunit"
 command = ["php", "vendor/bin/phpunit", "--teamcity"]
-problems = ['''^##teamcity\[testFailed name='[^']*' message='(?P<message>(?:[^'|]|\|.)*)' details='(?:[^'|:]|\|.|:[^0-9])*?(?P<file>[^\s'|:]+\.php):(?P<line>\d+)''', '''^##teamcity\[testFailed (?P<message>.+)\]$''']
+problems = ['''^##teamcity\[testFailed name='[^']*' message='(?P<message>(?:[^'|]|\|.)*)' details='(?:[^'|:]|\|.|:[^0-9])*?(?P<file>(?:[A-Za-z]:)?[^\s'|:]+\.php):(?P<line>\d+)''', '''^##teamcity\[testFailed (?P<message>.+)\]$''']
 counts = ['''^##teamcity\[testCount count='(?P<total>\d+)' ''', '''^##teamcity\[(?P<failed>testFailed) ''', '''^##teamcity\[(?P<skipped>testIgnored) ''', '^No tests executed!']
 
 [[task]]
 name = "test"
 when = "vendor/bin/simple-phpunit"
 command = ["php", "vendor/bin/simple-phpunit", "--teamcity"]
-problems = ['''^##teamcity\[testFailed name='[^']*' message='(?P<message>(?:[^'|]|\|.)*)' details='(?:[^'|:]|\|.|:[^0-9])*?(?P<file>[^\s'|:]+\.php):(?P<line>\d+)''', '''^##teamcity\[testFailed (?P<message>.+)\]$''']
+problems = ['''^##teamcity\[testFailed name='[^']*' message='(?P<message>(?:[^'|]|\|.)*)' details='(?:[^'|:]|\|.|:[^0-9])*?(?P<file>(?:[A-Za-z]:)?[^\s'|:]+\.php):(?P<line>\d+)''', '''^##teamcity\[testFailed (?P<message>.+)\]$''']
 counts = ['''^##teamcity\[testCount count='(?P<total>\d+)' ''', '''^##teamcity\[(?P<failed>testFailed) ''', '''^##teamcity\[(?P<skipped>testIgnored) ''', '^No tests executed!']
 
 # Style: Pint, PHP-CS-Fixer, PHP_CodeSniffer, Mago.
@@ -80,13 +80,13 @@ problems = ['^\s+\d+\) (?P<file>\S+\.php)(?P<message>.*)$']
 name = "lint"
 when = "vendor/bin/phpcs"
 command = ["php", "vendor/bin/phpcs", "--report=emacs", "-q"]
-problems = ['^(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning) - (?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning) - (?P<message>.+)$']
 
 [[task]]
 name = "lint"
 when = "mago.toml"
 command = ["mago", "lint", "--reporting-format", "emacs"]
-problems = ['^(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):\s*(?P<severity>\w+)\s*[-:]\s*(?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+):\s*(?P<severity>\w+)\s*[-:]\s*(?P<message>.+)$']
 
 [[task]]
 name = "format"
@@ -115,31 +115,31 @@ command = ["mago", "format"]
 name = "verify"
 when = "phpstan.neon"
 command = ["php", "vendor/bin/phpstan", "analyse", "--error-format=raw", "--no-progress", "--memory-limit=1G"]
-problems = ['^(?P<file>[^:]+?\.php)(?: \(in context of [^)]*\))?:(?P<line>\d+):(?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^:]+?\.php)(?: \(in context of [^)]*\))?:(?P<line>\d+):(?P<message>.+)$']
 
 [[task]]
 name = "verify"
 when = "phpstan.neon.dist"
 command = ["php", "vendor/bin/phpstan", "analyse", "--error-format=raw", "--no-progress", "--memory-limit=1G"]
-problems = ['^(?P<file>[^:]+?\.php)(?: \(in context of [^)]*\))?:(?P<line>\d+):(?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^:]+?\.php)(?: \(in context of [^)]*\))?:(?P<line>\d+):(?P<message>.+)$']
 
 [[task]]
 name = "verify"
 when = "phpstan.dist.neon"
 command = ["php", "vendor/bin/phpstan", "analyse", "--error-format=raw", "--no-progress", "--memory-limit=1G"]
-problems = ['^(?P<file>[^:]+?\.php)(?: \(in context of [^)]*\))?:(?P<line>\d+):(?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^:]+?\.php)(?: \(in context of [^)]*\))?:(?P<line>\d+):(?P<message>.+)$']
 
 [[task]]
 name = "verify"
 when = "psalm.xml"
 command = ["php", "vendor/bin/psalm", "--output-format=emacs", "--no-progress"]
-problems = ['^(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):(?P<severity>\w+) - (?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+):(?P<severity>\w+) - (?P<message>.+)$']
 
 [[task]]
 name = "verify"
 when = "psalm.xml.dist"
 command = ["php", "vendor/bin/psalm", "--output-format=emacs", "--no-progress"]
-problems = ['^(?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):(?P<severity>\w+) - (?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+):(?P<severity>\w+) - (?P<message>.+)$']
 
 [[task]]
 name = "verify"
@@ -282,7 +282,7 @@ name = "{script}"
 scripts = "composer.json"
 when = "composer.json"
 command = ["composer", "run-script", "--no-ansi", "{script}", "--"]
-problems = ['^(?P<file>[^\s:][^:]*\.php):(?P<line>\d+)(?::(?P<col>\d+))?: ?(?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^\s:][^:]*\.php):(?P<line>\d+)(?::(?P<col>\d+))?: ?(?P<message>.+)$']
 
 # Last, so that a script of the same name wins.
 [[task]]

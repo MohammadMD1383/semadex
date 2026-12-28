@@ -1301,7 +1301,7 @@ const ABOVE: &str = ", as above";
 
 /// Whether a path is that of a test, by the habits of all languages.
 fn of_tests(path: &str) -> bool {
-    path.split('/').any(|p| {
+    path.split(['/', '\\']).any(|p| {
         let name = p.split('.').next().unwrap_or(p);
         matches!(name, "test" | "tests" | "__tests__") || name.ends_with("Test") || name.ends_with("Tests") || name.ends_with("_test") || name.starts_with("test_") || p.contains(".test.") || p.contains(".spec.")
     })

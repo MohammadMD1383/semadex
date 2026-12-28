@@ -43,13 +43,13 @@ attach = { pid = "{pid}", cwd = "{cwd}" }
 name = "build"
 when = "Cargo.toml"
 command = ["cargo", "build", "--workspace", "--message-format=short"]
-problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
 
 [[task]]
 name = "test"
 when = "Cargo.toml"
 command = ["cargo", "test", "--workspace", "--message-format=short"]
-problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<message>thread .+ panicked) at (?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<message>thread .+ panicked) at (?P<file>(?:[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+):$']
 counts = ['^test result: .*? (?P<passed>\d+) passed; (?P<failed>\d+) failed; (?P<skipped>\d+) ignored']
 details = 8
 
@@ -57,13 +57,13 @@ details = 8
 name = "lint"
 when = "Cargo.toml"
 command = ["cargo", "clippy", "--workspace", "--all-targets", "--message-format=short"]
-problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
 
 [[task]]
 name = "verify"
 when = "Cargo.toml"
 command = ["cargo", "check", "--workspace", "--all-targets", "--keep-going", "--message-format=short"]
-problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
 
 [[task]]
 name = "format"
@@ -74,13 +74,13 @@ command = ["cargo", "fmt", "--all"]
 name = "doc"
 when = "Cargo.toml"
 command = ["cargo", "doc", "--workspace", "--no-deps", "--message-format=short"]
-problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$']
 
 [[task]]
 name = "bench"
 when = "Cargo.toml"
 command = ["cargo", "bench", "--workspace", "--message-format=short"]
-problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$']
 
 # Takes cargo's arguments: semadex run run -- --bin server
 [[task]]
@@ -88,7 +88,7 @@ name = "run"
 when = "Cargo.toml"
 command = ["cargo", "run"]
 show = true
-problems = ['^(?P<message>thread .+ panicked) at (?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):$']
+problems = ['^(?P<message>thread .+ panicked) at (?P<file>(?:[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+):$']
 details = 8
 
 [[task]]
@@ -170,13 +170,13 @@ command = ["cargo", "clean"]
 name = "build"
 when = ["*.rs", "src/main.rs", "src/lib.rs", "rust-project.json"]
 command = ["{plugin}/bin/rust-engine", "cargo", "build", "--workspace", "--message-format=short"]
-problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
 
 [[task]]
 name = "test"
 when = ["*.rs", "src/main.rs", "src/lib.rs", "rust-project.json"]
 command = ["{plugin}/bin/rust-engine", "cargo", "test", "--workspace", "--message-format=short"]
-problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<message>thread .+ panicked) at (?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<message>thread .+ panicked) at (?P<file>(?:[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+):$']
 counts = ['^test result: .*? (?P<passed>\d+) passed; (?P<failed>\d+) failed; (?P<skipped>\d+) ignored']
 details = 8
 
@@ -184,13 +184,13 @@ details = 8
 name = "lint"
 when = ["*.rs", "src/main.rs", "src/lib.rs", "rust-project.json"]
 command = ["{plugin}/bin/rust-engine", "cargo", "clippy", "--workspace", "--all-targets", "--message-format=short"]
-problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
 
 [[task]]
 name = "verify"
 when = ["*.rs", "src/main.rs", "src/lib.rs", "rust-project.json"]
 command = ["{plugin}/bin/rust-engine", "cargo", "check", "--workspace", "--all-targets", "--keep-going", "--message-format=short"]
-problems = ['^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<severity>error|warning)(?:\[(?P<code>\w+)\])?: (?P<message>.*)$', '^(?P<severity>error): (?P<message>.+)$']
 
 [[task]]
 name = "format"
@@ -203,7 +203,7 @@ name = "run"
 when = ["*.rs", "src/main.rs", "src/lib.rs", "rust-project.json"]
 command = ["{plugin}/bin/rust-engine", "cargo", "run"]
 show = true
-problems = ['^(?P<message>thread .+ panicked) at (?P<file>[^:]+):(?P<line>\d+):(?P<col>\d+):$']
+problems = ['^(?P<message>thread .+ panicked) at (?P<file>(?:[A-Za-z]:)?[^:]+):(?P<line>\d+):(?P<col>\d+):$']
 details = 8
 
 [[task]]

@@ -32,7 +32,7 @@ const FRAMES: &[&str] = &[
 ];
 
 /// Any other place in a line, such as `panicked at src/cart.rs:12:5` or `in /app/Cart.php on line 12`.
-const ELSEWHERE: &str = r#"(?P<file>[^\s:()'"`<>\[\]]+\.\w+)(?::|\(| on line )(?P<line>\d+)(?:[:,](?P<col>\d+))?"#;
+const ELSEWHERE: &str = r#"(?P<file>(?:[A-Za-z]:)?[^\s:()'"`<>\[\]]+\.\w+)(?::|\(| on line )(?P<line>\d+)(?:[:,](?P<col>\d+))?"#;
 /// The function that Go and Rust print above the place.
 const ABOVE: &str = r"^(?:\s*\d+:\s+(?:0x[0-9a-f]+ - )?(?P<rust>\S.*)|(?:created by )?(?P<go>[\w./\-~]+\.[^\s]+?)(?:\([^()]*\))?(?: in goroutine \d+)?)$";
 
@@ -88,7 +88,7 @@ fn frame(c: &Captures) -> Option<Frame> {
 /// `file:///app/a.ts?t=1`, `http://localhost:3000/src/a.ts` and `webpack://shop/./src/a.ts` as paths.
 fn plain(file: &str) -> String {
     if let Some(p) = text::path_of(file) {
-        return p.display().to_string();
+        return crate::platform::slash(&p);
     }
     let file = match file.split_once("://") {
         Some((_, rest)) => rest.split_once('/').map_or("", |(_, path)| path).split('?').next().unwrap_or(""),
@@ -132,7 +132,7 @@ impl Finder<'_> {
             return Vec::new();
         }
         let direct = [Path::new(&given).to_owned(), self.cwd.join(&given), self.ws.root.join(&given)];
-        let direct = direct.iter().filter_map(|p| p.canonicalize().ok()).find(|p| p.is_file() && p.starts_with(&self.ws.root));
+        let direct = direct.iter().filter_map(|p| crate::platform::canonical(p).ok()).find(|p| p.is_file() && p.starts_with(&self.ws.root));
         if let Some(p) = direct {
             let ours = !of_library(&self.ws.shown(&p)) && (self.files.contains(&p) || self.map(&p).is_some());
             return if ours { vec![p] } else { Vec::new() };
@@ -155,7 +155,7 @@ impl Finder<'_> {
             return vec![p];
         }
         // `/app/src/a.py` in a container, `github.com/acme/shop/main.go` from a trimmed build.
-        let whole = Path::new(&f.file).is_absolute() || f.file.contains("://") || given[0].contains('.');
+        let whole = crate::platform::is_absolute_any(&f.file) || f.file.contains("://") || given[0].contains('.');
         let mut best = (0, Vec::new());
         for p in &self.files {
             let shown = self.ws.shown(p);
@@ -254,7 +254,7 @@ impl Map {
     fn read(p: &Path) -> Option<Map> {
         let v: Value = serde_json::from_str(&session::read(p).ok()?).ok()?;
         let base = p.parent()?.join(v["sourceRoot"].as_str().unwrap_or(""));
-        let source = |s: &Value| base.join(plain(s.as_str().unwrap_or(""))).canonicalize().unwrap_or_default();
+        let source = |s: &Value| crate::platform::canonical(&base.join(plain(s.as_str().unwrap_or("")))).unwrap_or_default();
         let sources = v["sources"].as_array()?.iter().map(source).collect();
         let mut at = [0; 4];
         let mut lines = Vec::new();
@@ -305,7 +305,7 @@ mod tests {
     /// `path:line function` of each place found; `+N` for calls elsewhere.
     fn found(files: &[(&str, &str)], trace: &str) -> Vec<String> {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::platform::canonical(dir.path()).unwrap();
         for (name, text) in files {
             let p = root.join(name);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();

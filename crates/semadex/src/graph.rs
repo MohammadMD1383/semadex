@@ -247,7 +247,7 @@ impl Graph {
 
     /// Those of `files` that arguments name; all without any.
     pub fn below(&self, cwd: &Path, asked: &[&str]) -> Vec<bool> {
-        let paths: Vec<PathBuf> = asked.iter().map(|a| cwd.join(a)).map(|p| p.canonicalize().unwrap_or(p)).collect();
+        let paths: Vec<PathBuf> = asked.iter().map(|a| cwd.join(a)).map(|p| crate::platform::canonical(&p).unwrap_or(p)).collect();
         self.files.iter().map(|f| paths.is_empty() || paths.iter().any(|p| f.path.starts_with(p))).collect()
     }
 }

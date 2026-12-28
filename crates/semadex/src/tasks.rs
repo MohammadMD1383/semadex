@@ -2,11 +2,12 @@
 //! and with their problems read out of the output.
 
 use crate::error::{Error, Result};
+use crate::platform;
 use crate::plugin::TaskSpec;
+use crate::text;
 use crate::workspace::Workspace;
 use serde_json::{Value, json};
 use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,7 +28,7 @@ pub fn run(ws: &Workspace, t: &TaskSpec, extra: Vec<String>, within: Option<Dura
     let begin = std::time::Instant::now();
     let program = &t.command[0];
     let dir = t.dir.as_ref().unwrap_or(&ws.root);
-    let mut c = Command::new(program);
+    let mut c = platform::command(program, Some(dir));
     c.args(&t.command[1..]).args(extra).current_dir(dir).env("NO_COLOR", "1").env("TERM", "dumb");
     let ran = execute(c, within, GRACE)?;
     let (ok, text) = (ran.code == Some(0) && !ran.stopped, ran.output);
@@ -79,9 +80,15 @@ pub fn execute(mut c: Command, limit: Option<Duration>, grace: Duration) -> Resu
     let name = c.get_program().to_string_lossy().into_owned();
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if limit.is_some() {
-        c.process_group(0);
+        platform::isolate_process_group(&mut c);
+    } else {
+        platform::hide_window(&mut c);
     }
+    let job = limit.and_then(|_| platform::Job::new());
     let mut child = c.spawn().map_err(|e| Error::io(name, e))?;
+    if let Some(j) = &job {
+        j.assign(&child);
+    }
     let last: Arc<Mutex<String>> = Default::default();
     let read = |mut from: Box<dyn Read + Send>| {
         let last = last.clone();
@@ -98,10 +105,11 @@ pub fn execute(mut c: Command, limit: Option<Duration>, grace: Duration) -> Resu
         })
     };
     let (out, err) = (read(Box::new(child.stdout.take().expect("piped"))), read(Box::new(child.stderr.take().expect("piped"))));
-    let group = -(child.id() as i32);
+    let pid = child.id();
+    #[cfg(unix)]
     let signal = |s: i32| {
         // SAFETY: only sends a signal, to the group that was made for this program.
-        unsafe { libc::kill(group, s) }
+        unsafe { libc::kill(-(pid as i32), s) }
     };
     let begin = Instant::now();
     let (mut end, mut news) = (limit.map(|l| begin + l), begin + NEWS);
@@ -112,7 +120,21 @@ pub fn execute(mut c: Command, limit: Option<Duration>, grace: Duration) -> Resu
             break s;
         }
         if end.is_some_and(|e| Instant::now() > e) {
-            signal(if stopped { libc::SIGKILL } else { libc::SIGTERM });
+            #[cfg(unix)]
+            {
+                signal(if stopped { libc::SIGKILL } else { libc::SIGTERM });
+            }
+            #[cfg(windows)]
+            {
+                if stopped {
+                    if let Some(j) = &job {
+                        j.terminate();
+                    }
+                    let _ = child.kill();
+                } else {
+                    platform::send_ctrl_break(pid);
+                }
+            }
             stopped = true;
             end = Some(Instant::now() + grace);
         }
@@ -126,13 +148,24 @@ pub fn execute(mut c: Command, limit: Option<Duration>, grace: Duration) -> Resu
         pause = (pause * 2).min(Duration::from_millis(30));
     };
     if stopped {
-        // What it started can need a moment longer.
-        let until = Instant::now() + grace;
-        while signal(0) == 0 && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(30));
+        #[cfg(unix)]
+        {
+            // What it started can need a moment longer.
+            let until = Instant::now() + grace;
+            while signal(0) == 0 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            signal(libc::SIGKILL);
         }
-        signal(libc::SIGKILL);
+        #[cfg(windows)]
+        {
+            if let Some(j) = &job {
+                j.terminate();
+            }
+        }
     }
+    #[cfg(windows)]
+    drop(job);
     let output = out.join().unwrap_or_default() + &err.join().unwrap_or_default();
     Ok(Ran { code: status.code(), stopped, output })
 }
@@ -174,7 +207,14 @@ fn parse<'a>(ws: &Workspace, t: &TaskSpec, output: &'a str) -> (Vec<Value>, Vec<
         };
         let mut o = json!({});
         if let Some(f) = get("file") {
-            o["path"] = json!(ws.shown(&dir.join(f)));
+            let path = if f.starts_with("file://") {
+                text::path_of(f).unwrap_or_else(|| dir.join(f))
+            } else if cfg!(windows) && f.starts_with('/') && platform::has_drive_prefix(&f[1..]) {
+                platform::normalize_path(std::path::PathBuf::from(&f[1..]))
+            } else {
+                platform::normalize_path(dir.join(f))
+            };
+            o["path"] = json!(ws.shown(&path));
         }
         for k in ["line", "col"] {
             if let Some(n) = num(k) {
