@@ -9,7 +9,11 @@ pub fn of_tree(pid: u32) -> u64 {
     let mut i = 0;
     while i < tree.len() {
         let at = tree[i];
-        tree.extend(parents.iter().filter(|(_, p)| *p == at).map(|(c, _)| *c));
+        for &(c, p) in &parents {
+            if p == at && !tree.contains(&c) {
+                tree.push(c);
+            }
+        }
         i += 1;
     }
     tree.iter().map(|p| of(*p)).sum()

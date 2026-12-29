@@ -50,7 +50,9 @@ function Test-EngineDiagnostic {
         [Parameter(Mandatory = $true)][string]$Label,
         [Parameter(Mandatory = $true)][string]$RelativeFile
     )
-    Write-Output "== $Label"
+    [Console]::Out.WriteLine("== $Label")
+    [Console]::Out.Flush()
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
@@ -59,11 +61,14 @@ function Test-EngineDiagnostic {
     finally {
         $ErrorActionPreference = $prevEap
     }
-    Write-Output $out.TrimEnd()
+    $sw.Stop()
+    [Console]::Out.WriteLine($out.TrimEnd())
+    [Console]::Out.WriteLine("   ($($sw.Elapsed.TotalSeconds.ToString('F1'))s)")
+    [Console]::Out.Flush()
     $normOut = $out.Replace('\', '/')
     $normFile = $RelativeFile.Replace('\', '/')
     $pattern = '(?s)' + [regex]::Escape("${normFile}:") + '.*error'
-    return ($normOut -match $pattern)
+    return [bool]($normOut -match $pattern)
 }
 
 try {
@@ -121,6 +126,13 @@ try {
             }
         }
         if ($failed.Count -gt 0) {
+            $runDir = Join-Path $DataDir 'semadex\run'
+            if (Test-Path -LiteralPath $runDir) {
+                Get-ChildItem -LiteralPath $runDir -Filter '*.log' -File -ErrorAction SilentlyContinue | ForEach-Object {
+                    [Console]::Error.WriteLine("--- daemon log: $($_.Name) ---")
+                    [Console]::Error.WriteLine([System.IO.File]::ReadAllText($_.FullName))
+                }
+            }
             [Console]::Error.WriteLine("not found by: $($failed -join ' ')")
             exit 1
         }

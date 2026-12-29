@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -96,6 +95,28 @@ mod ipc {
 
     pub fn daemon_cwd() -> PathBuf {
         PathBuf::from("/")
+    }
+
+    pub struct DaemonChild(std::process::Child);
+
+    impl DaemonChild {
+        pub fn try_exited(&mut self) -> Option<String> {
+            self.0.try_wait().ok().flatten().map(|s| s.to_string())
+        }
+    }
+
+    pub fn spawn_daemon(exe: &Path, root: &Path, sock: &Path, log: std::fs::File) -> io::Result<DaemonChild> {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("daemon")
+            .arg(root)
+            .arg(sock)
+            .current_dir(daemon_cwd())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(log);
+        // Its own group, so Ctrl-C in the terminal does not reach it.
+        crate::platform::isolate_process_group(&mut cmd);
+        cmd.spawn().map(DaemonChild)
     }
 
     use std::path::PathBuf;
@@ -265,6 +286,173 @@ mod ipc {
         std::env::temp_dir()
     }
 
+    pub struct DaemonChild(std::os::windows::io::OwnedHandle);
+
+    impl DaemonChild {
+        pub fn try_exited(&mut self) -> Option<String> {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::{HANDLE, STILL_ACTIVE};
+            use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+            let mut code = 0u32;
+            // SAFETY: handle is owned by `self` and `code` is a valid out-pointer.
+            let ok = unsafe { GetExitCodeProcess(self.0.as_raw_handle() as HANDLE, &mut code) };
+            (ok != 0 && code != STILL_ACTIVE as u32).then(|| format!("exit code: {code}"))
+        }
+    }
+
+    struct AttrList {
+        _storage: Vec<u64>,
+        ptr: windows_sys::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST,
+    }
+
+    impl Drop for AttrList {
+        fn drop(&mut self) {
+            // SAFETY: `self.ptr` was initialized by `InitializeProcThreadAttributeList`.
+            unsafe {
+                windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList(self.ptr);
+            }
+        }
+    }
+
+    /// Spawns the detached daemon while restricting handle inheritance strictly to `NUL` and the
+    /// daemon log file. Without `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, `std::process::Command`
+    /// passes `bInheritHandles = TRUE` for all inheritable handles, causing callers capturing
+    /// `semadex` stdout/stderr via pipes (PowerShell, CI, MCP, tests) to block until daemon exit.
+    pub fn spawn_daemon(exe: &Path, root: &Path, sock: &Path, log: std::fs::File) -> io::Result<DaemonChild> {
+        use std::ffi::OsStr;
+        use std::mem::{size_of, size_of_val, zeroed};
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::Foundation::{
+            DUPLICATE_SAME_ACCESS, DuplicateHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+        use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+        use windows_sys::Win32::System::Threading::{
+            CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT,
+            GetCurrentProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+            UpdateProcThreadAttribute,
+        };
+
+        let wide = |s: &OsStr| -> Vec<u16> { s.encode_wide().chain([0]).collect() };
+
+        // SAFETY: Win32 handles are wrapped in OwnedHandle immediately after creation and cleaned up on drop.
+        unsafe {
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: null_mut(),
+                bInheritHandle: 1,
+            };
+            let nul_path = wide(OsStr::new("NUL"));
+            let nul_raw = CreateFileW(
+                nul_path.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &sa,
+                OPEN_EXISTING,
+                0,
+                null_mut(),
+            );
+            if nul_raw.is_null() || nul_raw == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let nul = OwnedHandle::from_raw_handle(nul_raw as RawHandle);
+
+            let mut log_dup_raw: HANDLE = null_mut();
+            let cur = GetCurrentProcess();
+            if DuplicateHandle(
+                cur,
+                log.as_raw_handle() as HANDLE,
+                cur,
+                &mut log_dup_raw,
+                0,
+                1,
+                DUPLICATE_SAME_ACCESS,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let log_dup = OwnedHandle::from_raw_handle(log_dup_raw as RawHandle);
+
+            let mut attr_bytes: usize = 0;
+            let _ = InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attr_bytes);
+            if attr_bytes == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut storage = vec![0u64; attr_bytes.div_ceil(size_of::<u64>())];
+            let list_ptr = storage.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+            if InitializeProcThreadAttributeList(list_ptr, 1, 0, &mut attr_bytes) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let _attr_guard = AttrList { _storage: storage, ptr: list_ptr };
+
+            let mut inherit_handles: [HANDLE; 2] = [
+                nul.as_raw_handle() as HANDLE,
+                log_dup.as_raw_handle() as HANDLE,
+            ];
+            if UpdateProcThreadAttribute(
+                list_ptr,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                inherit_handles.as_mut_ptr().cast(),
+                size_of_val(&inherit_handles),
+                null_mut(),
+                null_mut(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+
+            let mut cmdline: Vec<u16> = Vec::new();
+            for (i, arg) in [exe.as_os_str(), OsStr::new("daemon"), root.as_os_str(), sock.as_os_str()]
+                .into_iter()
+                .enumerate()
+            {
+                if i > 0 {
+                    cmdline.push(b' ' as u16);
+                }
+                let units: Vec<u16> = arg.encode_wide().collect();
+                super::quote_windows_units(&units, &mut cmdline);
+            }
+            cmdline.push(0);
+
+            let exe_w = wide(exe.as_os_str());
+            let cwd_w = wide(daemon_cwd().as_os_str());
+
+            let mut si: STARTUPINFOEXW = zeroed();
+            si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            si.StartupInfo.hStdInput = nul.as_raw_handle() as HANDLE;
+            si.StartupInfo.hStdOutput = nul.as_raw_handle() as HANDLE;
+            si.StartupInfo.hStdError = log_dup.as_raw_handle() as HANDLE;
+            si.lpAttributeList = list_ptr;
+
+            let mut pi: PROCESS_INFORMATION = zeroed();
+            let flags = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT;
+            let ok = CreateProcessW(
+                exe_w.as_ptr(),
+                cmdline.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                flags,
+                null(),
+                cwd_w.as_ptr(),
+                &si.StartupInfo,
+                &mut pi,
+            );
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if !pi.hThread.is_null() {
+                let _thread = OwnedHandle::from_raw_handle(pi.hThread as RawHandle);
+            }
+            Ok(DaemonChild(OwnedHandle::from_raw_handle(pi.hProcess as RawHandle)))
+        }
+    }
+
     pub fn hold_the_end() {
         platform::win::hold_the_end();
     }
@@ -411,23 +599,13 @@ fn start(root: &Path, sock: &Path) -> Result<ipc::Stream> {
     let log = ipc::open_private(&sock.with_extension("log")).map_err(io)?;
     log.set_len(0).map_err(io)?;
     let exe = this_program().map_err(io)?;
-    let mut cmd = Command::new(exe);
-    cmd.arg("daemon")
-        .arg(root)
-        .arg(sock)
-        .current_dir(ipc::daemon_cwd())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(log);
-    // Its own group, so Ctrl-C in the terminal does not reach it.
-    platform::isolate_process_group(&mut cmd);
-    let mut child = cmd.spawn().map_err(io)?;
+    let mut child = ipc::spawn_daemon(&exe, root, sock, log).map_err(io)?;
     let begin = Instant::now();
     while begin.elapsed() < Duration::from_secs(10) {
         if let Ok(s) = ipc::Stream::connect(sock) {
             return Ok(s);
         }
-        if let Ok(Some(status)) = child.try_wait() {
+        if let Some(status) = child.try_exited() {
             let why = std::fs::read_to_string(sock.with_extension("log")).unwrap_or_default();
             return Err(Error::internal(format!("the background process stopped ({status}): {}", why.trim())));
         }
@@ -559,4 +737,52 @@ fn answer(ws: &Workspace, sock: &Path, id: u64, stream: &ipc::Stream, waiting: &
         Err(e) => json!({"ok": false, "error": e.to_json()}),
     };
     waiting.reply(id, stream, &crate::text::legible(reply.to_string()));
+}
+
+#[cfg(any(windows, test))]
+fn quote_windows_units(units: &[u16], out: &mut Vec<u16>) {
+    let needs_quotes = units.is_empty() || units.iter().any(|&c| c == b' ' as u16 || c == b'\t' as u16 || c == b'"' as u16);
+    if !needs_quotes {
+        out.extend_from_slice(units);
+        return;
+    }
+    out.push(b'"' as u16);
+    let mut backslashes = 0usize;
+    for &c in units {
+        if c == b'\\' as u16 {
+            backslashes += 1;
+        } else if c == b'"' as u16 {
+            out.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2 + 1));
+            out.push(b'"' as u16);
+            backslashes = 0;
+        } else {
+            out.extend(std::iter::repeat_n(b'\\' as u16, backslashes));
+            backslashes = 0;
+            out.push(c);
+        }
+    }
+    out.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2));
+    out.push(b'"' as u16);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quote_windows_units;
+
+    fn quoted(s: &str) -> String {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let mut out = Vec::new();
+        quote_windows_units(&units, &mut out);
+        String::from_utf16(&out).unwrap()
+    }
+
+    #[test]
+    fn windows_daemon_arguments_are_quoted() {
+        assert_eq!(quoted("daemon"), "daemon");
+        assert_eq!(quoted(r"C:\app\semadex.exe"), r"C:\app\semadex.exe");
+        assert_eq!(quoted(r"C:\my app\semadex.exe"), r#""C:\my app\semadex.exe""#);
+        assert_eq!(quoted(r"C:\my app\"), r#""C:\my app\\""#);
+        assert_eq!(quoted(r#"a "b" c"#), r#""a \"b\" c""#);
+        assert_eq!(quoted(""), r#""""#);
+    }
 }
