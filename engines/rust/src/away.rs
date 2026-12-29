@@ -592,12 +592,7 @@ fn cache() -> Option<PathBuf> {
         .or_else(|| set("HOME").or_else(|| set("USERPROFILE")).map(|h| h.join(".cache")))?;
     std::fs::create_dir_all(&dir).ok()?;
     // Compilers name files by their true path.
-    let real = dir.canonicalize().ok()?;
-    #[cfg(windows)]
-    if let Some(s) = real.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-        return Some(PathBuf::from(s));
-    }
-    Some(real)
+    crate::text::canonical(&dir).ok()
 }
 
 /// Removes the copies of projects that are gone.

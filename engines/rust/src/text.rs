@@ -118,6 +118,33 @@ pub fn path_of(uri: &str) -> Option<PathBuf> {
     Some(PathBuf::from(decoded))
 }
 
+/// Strips Windows extended-length (`\\?\`, `\\?\UNC\`) prefixes so paths compare equal with LSP URIs.
+pub fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\").or_else(|| s.strip_prefix(r"\\?\unc\")) {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    p
+}
+
+/// Canonicalizes a path without the Windows `\\?\` verbatim prefix.
+pub fn canonical(p: &Path) -> std::io::Result<PathBuf> {
+    p.canonicalize().map(strip_verbatim)
+}
+
+/// Whether two paths name the same location across verbatim prefixes, separators, and Windows case.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        let p = canonical(p).unwrap_or_else(|_| strip_verbatim(p.to_path_buf()));
+        let s = p.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_owned();
+        if cfg!(windows) { s.to_ascii_lowercase() } else { s }
+    };
+    norm(a) == norm(b)
+}
+
 /// The files of a project, without those that git leaves out and those that Cargo made.
 pub fn files_below(root: &Path) -> impl Iterator<Item = PathBuf> {
     let all = ignore::WalkBuilder::new(root)
@@ -164,5 +191,7 @@ mod tests {
         assert_eq!(drive.to_string_lossy().replace('\\', "/"), "C:/my app/a.rs");
         let unc = path_of("file://server/share/a%20b.rs").unwrap();
         assert_eq!(unc, PathBuf::from(r"\\server\share\a b.rs"));
+        assert!(same_path(Path::new(r"\\?\C:\work\proj"), Path::new("C:/work/proj/")));
+        assert_eq!(strip_verbatim(PathBuf::from(r"\\?\UNC\server\share\x")), PathBuf::from(r"\\server\share\x"));
     }
 }

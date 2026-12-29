@@ -390,7 +390,7 @@ impl Engine {
         let mut idle: Option<Instant> = None;
         loop {
             let s = ridx.request("ridx/status", json!({}), LIMIT).map_err(|e| e["message"].as_str().unwrap_or("").to_owned())?;
-            if let Some(r) = s["roots"].as_array().into_iter().flatten().find(|r| r["root"].as_str().is_some_and(|p| Path::new(p) == root))
+            if let Some(r) = s["roots"].as_array().into_iter().flatten().find(|r| r["root"].as_str().is_some_and(|p| text::same_path(Path::new(p), root)))
             {
                 let busy = r["building"] == json!(true) || r["pendingChanges"] == json!(true);
                 if r["indexed"] == json!(true) && !busy {

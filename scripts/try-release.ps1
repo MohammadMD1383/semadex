@@ -142,11 +142,11 @@ try {
     }
 }
 finally {
-    if (Test-Path -LiteralPath $SemadexExe) {
+    if ((Test-Path -LiteralPath $SemadexExe) -and (Test-Path -LiteralPath $ProjectDir)) {
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            & $SemadexExe stop *> $null
+            & $SemadexExe -C $ProjectDir stop *> $null
         }
         finally {
             $ErrorActionPreference = $prevEap

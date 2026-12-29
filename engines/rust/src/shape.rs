@@ -59,7 +59,7 @@ impl Asked {
         }
         for p in plain {
             let p = cwd.join(p);
-            asked.paths.push(p.canonicalize().map_err(|e| format!("{}: {e}; put a pattern in single quotes", p.display()))?);
+            asked.paths.push(text::canonical(&p).map_err(|e| format!("{}: {e}; put a pattern in single quotes", p.display()))?);
         }
         Ok(asked)
     }

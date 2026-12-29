@@ -61,7 +61,7 @@ impl Asked {
                 continue;
             }
             let p = cwd.join(a);
-            asked.paths.push(p.canonicalize().map_err(|e| format!("{}: {e}; what is for `cargo test` goes after `--`", p.display()))?);
+            asked.paths.push(crate::text::canonical(&p).map_err(|e| format!("{}: {e}; what is for `cargo test` goes after `--`", p.display()))?);
         }
         all.next_if(|a| **a == "--");
         let rest: Vec<String> = all.map(|a| a.to_string()).collect();

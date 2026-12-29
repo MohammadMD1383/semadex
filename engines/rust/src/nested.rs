@@ -142,7 +142,7 @@ impl Engine {
             return Ok(*stale);
         }
         let known = ridx.request("ridx/status", json!({}), LIMIT)?;
-        Ok(!known["roots"].as_array().into_iter().flatten().any(|r| r["root"].as_str().is_some_and(|p| Path::new(p) == w)))
+        Ok(!known["roots"].as_array().into_iter().flatten().any(|r| r["root"].as_str().is_some_and(|p| text::same_path(Path::new(p), w))))
     }
 
     /// Makes the first index of a large workspace on the side, and says so until it is there.
