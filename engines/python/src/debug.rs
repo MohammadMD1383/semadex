@@ -605,7 +605,7 @@ impl Adapter {
 
     /// Puts debugpy into a program that runs already.
     fn inject(&mut self) -> Result<(), String> {
-        let pid = self.launch["processId"].as_u64().ok_or("there is no process number")?;
+        let pid = resolve_python_pid(self.launch["processId"].as_u64().ok_or("there is no process number")?);
         let python = interpreter(pid)?;
         let has = |c: &str| run::on_path(c).is_some();
         let version = Command::new(&python).args(["-I", "-S", "-c", "import sys; print(sys.version_info >= (3, 14))"]).output();
@@ -1083,6 +1083,105 @@ fn interpreter(pid: u64) -> Result<PathBuf, String> {
         }
         Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize])))
     }
+}
+
+/// On Windows, a virtualenv's `Scripts\python.exe` is a small launcher stub (`venvlauncher.exe`)
+/// that spawns the real interpreter without loading `python3XX.dll` itself. When given such a
+/// launcher PID, follow to its child Python process that actually hosts the Python runtime.
+#[cfg(not(windows))]
+fn resolve_python_pid(pid: u64) -> u64 {
+    pid
+}
+
+#[cfg(windows)]
+fn resolve_python_pid(pid: u64) -> u64 {
+    use std::collections::{HashSet, VecDeque};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_BAD_LENGTH, GetLastError, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPMODULE,
+        TH32CS_SNAPMODULE32, TH32CS_SNAPPROCESS,
+    };
+
+    fn wide_str(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    fn has_python_dll(pid: u32) -> bool {
+        for _ in 0..3 {
+            // SAFETY: ToolHelp snapshot handle is checked against INVALID_HANDLE_VALUE and closed before return.
+            let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
+            if snap == INVALID_HANDLE_VALUE {
+                if unsafe { GetLastError() } == ERROR_BAD_LENGTH {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                return false;
+            }
+            let mut entry: MODULEENTRY32W = unsafe { std::mem::zeroed() };
+            entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
+            let mut found = false;
+            if unsafe { Module32FirstW(snap, &raw mut entry) } != 0 {
+                loop {
+                    let name = wide_str(&entry.szModule).to_ascii_lowercase();
+                    if name.starts_with("python") && name.ends_with(".dll") {
+                        found = true;
+                        break;
+                    }
+                    if unsafe { Module32NextW(snap, &raw mut entry) } == 0 {
+                        break;
+                    }
+                }
+            }
+            unsafe { CloseHandle(snap) };
+            return found;
+        }
+        false
+    }
+
+    let Ok(start) = u32::try_from(pid) else { return pid };
+    if has_python_dll(start) {
+        return pid;
+    }
+
+    // SAFETY: Process snapshot handle is checked against INVALID_HANDLE_VALUE and closed before return.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE {
+        return pid;
+    }
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    if unsafe { Process32FirstW(snap, &raw mut entry) } != 0 {
+        loop {
+            let exe = wide_str(&entry.szExeFile).to_ascii_lowercase();
+            if exe.contains("python") {
+                children.entry(entry.th32ParentProcessID).or_default().push(entry.th32ProcessID);
+            }
+            if unsafe { Process32NextW(snap, &raw mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    unsafe { CloseHandle(snap) };
+
+    let mut seen = HashSet::from([start]);
+    let mut queue = VecDeque::from([(start, 0u8)]);
+    while let Some((cur, depth)) = queue.pop_front() {
+        if depth >= 4 {
+            continue;
+        }
+        for &child in children.get(&cur).into_iter().flatten() {
+            if !seen.insert(child) {
+                continue;
+            }
+            if has_python_dll(child) {
+                return u64::from(child);
+            }
+            queue.push_back((child, depth + 1));
+        }
+    }
+    pid
 }
 
 #[cfg(test)]

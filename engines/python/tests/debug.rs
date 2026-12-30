@@ -528,7 +528,7 @@ while n < 3000:
         std::thread::sleep(Duration::from_millis(200));
         assert!(program.try_wait().unwrap().is_none(), "it ends with the debugger");
     }
-    program.kill().unwrap();
+    kill_tree(&mut program);
     let said = program.wait_with_output().unwrap();
     let said = String::from_utf8_lossy(&said.stderr);
     assert!(!said.contains("Traceback"), "{said}");
@@ -563,7 +563,15 @@ threading.Event().wait()
         d.child.wait().unwrap();
         std::thread::sleep(Duration::from_millis(200));
         assert!(program.try_wait().unwrap().is_none(), "it ends with the debugger");
-        program.kill().unwrap();
-        program.wait().unwrap();
+        kill_tree(&mut program);
+        let _ = program.wait();
     }
+}
+
+fn kill_tree(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    let _ = child.kill();
 }
