@@ -103,6 +103,7 @@ pub fn main_file(cli: &Command) -> String {
     let about = about.split_once("\n\n").map_or("", |(_, rest)| rest);
     let mcp: Vec<String> = crate::mcp::renamed().map(|(tool, ops)| format!("- `{tool}` with `what`: {}", ops.join(", "))).collect();
     TEMPLATE
+        .replace("\r\n", "\n")
         .replace("{marker}", &marker(None))
         .replace("{mcp}", &mcp.join("\n"))
         .replace("{repository}", env!("CARGO_PKG_REPOSITORY"))

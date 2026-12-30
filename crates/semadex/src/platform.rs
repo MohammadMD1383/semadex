@@ -394,17 +394,16 @@ pub fn process_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         // SAFETY: signal 0 only checks whether the process exists and is reachable.
-        if unsafe { libc::kill(pid as i32, 0) } != 0 {
-            return false;
-        }
+        let exists = unsafe { libc::kill(pid as i32, 0) } == 0;
         #[cfg(target_os = "linux")]
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        if exists
+            && let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
             && let Some(after) = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start())
             && after.starts_with('Z')
         {
             return false;
         }
-        true
+        exists
     }
     #[cfg(windows)]
     {

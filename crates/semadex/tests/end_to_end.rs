@@ -675,7 +675,7 @@ fn another_worktree_inside_the_project_is_left_alone() {
     p.write("a.toy", "def one\n");
     p.write("b.toy", "use one\n");
     let git = |args: &[&str]| {
-        let who = ["-c", "user.name=Toy", "-c", "user.email=toy@localhost", "-c", "commit.gpgsign=false"];
+        let who = ["-c", "user.name=Toy", "-c", "user.email=toy@localhost", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"];
         assert!(Command::new("git").args(who).args(args).current_dir(&p.root).output().unwrap().status.success());
     };
     git(&["init", "-q"]);
