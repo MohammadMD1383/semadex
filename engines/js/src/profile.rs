@@ -412,7 +412,7 @@ fn told(root: &Path, seen: &Seen, ran: &Ran, asked: Option<u64>) -> Value {
         if let Some((_, r)) = s.rsplit_once("/node_modules/") {
             return r.to_owned();
         }
-        Path::new(f).strip_prefix(root).map_or_else(|_| s, crate::platform::slash)
+        Path::new(f).strip_prefix(root).map_or(s, crate::platform::slash)
     };
     let share = |t: u64| format!("{:>5.1}%", t as f64 * 100.0 / seen.total.max(1) as f64);
     let ms = |t: u64| (t as f64 / 100.0).round() / 10.0;
