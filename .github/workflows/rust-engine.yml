@@ -63,8 +63,16 @@ jobs:
           }
           if (Test-Path $llvmBin) {
             Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+            $env:PATH = "$llvmBin;$env:PATH"
           }
-      - run: cargo test --locked
+          $dap = Get-Command lldb-dap.exe -ErrorAction SilentlyContinue
+          if ($dap) {
+            Write-Host "lldb-dap: $($dap.Source)"
+            & $dap.Source --version
+          } else {
+            Write-Host "lldb-dap.exe not found on PATH"
+          }
+      - run: cargo test --locked --no-fail-fast
         working-directory: engines/rust
       # What macOS uses to profile, tried here because it writes the same recordings.
       - name: Profile with samply

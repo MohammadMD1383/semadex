@@ -131,6 +131,24 @@ impl Adapter {
         }
     }
 
+    fn wait_initialized(&mut self, request: i64) {
+        if let Some(i) = self.events.iter().position(|e| e["event"] == json!("initialized")) {
+            self.events.remove(i);
+            return;
+        }
+        loop {
+            let m = self.read();
+            if m["type"] == json!("response") && m["request_seq"] == json!(request) {
+                assert_eq!(m["success"], json!(true), "request {request} failed before initialized: {m}");
+                continue;
+            }
+            if m["event"] == json!("initialized") {
+                return;
+            }
+            self.events.push(m);
+        }
+    }
+
     fn start(&mut self, command: &[&str], breakpoints: Value) {
         self.start_with(command, &[("src/lib.rs", breakpoints)]);
     }
@@ -138,20 +156,37 @@ impl Adapter {
     fn start_with(&mut self, command: &[&str], breakpoints: &[(&str, Value)]) {
         self.ask("initialize", json!({}));
         let mut env = serde_json::Map::new();
-        for key in ["PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "TEMP", "TMP", "CARGO_HOME", "RUSTUP_HOME"] {
+        for key in [
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "SYSTEMROOT",
+            "SYSTEMDRIVE",
+            "WINDIR",
+            "COMSPEC",
+            "PATHEXT",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
+            "COMMONPROGRAMFILES",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "TEMP",
+            "TMP",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+        ] {
             if let Ok(v) = std::env::var(key) {
                 env.insert(key.into(), json!(v));
             }
         }
         let launch = json!({"command": command, "cwd": self.root, "env": env});
         let launched = self.send("launch", launch);
-        self.event("initialized");
+        self.wait_initialized(launched);
         for (file, at) in breakpoints {
             self.ask("setBreakpoints", json!({"source": {"path": self.root.join(file)}, "breakpoints": at}));
         }
         self.ask("setExceptionBreakpoints", json!({"filters": ["panic"]}));
         self.ask("configurationDone", json!({}));
-        let _ = launched;
     }
 
     /// Function, line and variables of where it stopped.
@@ -188,7 +223,10 @@ fn not_forever(pid: u32) {
 
 impl Drop for Adapter {
     fn drop(&mut self) {
-        self.send("disconnect", json!({}));
+        self.seq += 1;
+        let b = json!({"seq": self.seq, "type": "request", "command": "disconnect", "arguments": {}}).to_string();
+        let _ = write!(self.stdin, "Content-Length: {}\r\n\r\n{b}", b.len());
+        let _ = self.stdin.flush();
         let _ = self.child.wait();
     }
 }
@@ -366,12 +404,11 @@ fn a_running_program_is_joined_and_let_go() {
 
         a.ask("initialize", json!({}));
         let attached = a.send("attach", json!({"pid": p.id(), "cwd": a.root}));
-        a.event("initialized");
+        a.wait_initialized(attached);
         let source = json!({"path": a.root.join("src/lib.rs")});
         a.ask("setBreakpoints", json!({"source": source, "breakpoints": [{"line": 3}]}));
         a.ask("setExceptionBreakpoints", json!({"filters": ["panic"]}));
         a.ask("configurationDone", json!({}));
-        let _ = attached;
         let s = a.event("stopped");
         assert_eq!(s["reason"], json!("breakpoint"), "{s}");
         let (function, line, v) = a.place(&s["threadId"]);
