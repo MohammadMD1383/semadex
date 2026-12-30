@@ -10417,7 +10417,7 @@ index 0000000..11beb29
 +/// A file as the user knows it.
 +fn shown(uri: &str, root: Option<&Path>) -> String {
 +    let Some(path) = crate::util::uri_to_path(uri) else { return uri.to_string() };
-+    root.and_then(|r| path.strip_prefix(r).ok()).unwrap_or(&path).display().to_string()
++    root.and_then(|r| path.strip_prefix(r).ok()).unwrap_or(&path).display().to_string().replace('\\', "/")
 +}
 +
 +pub(crate) fn shown_place(uri: &str, content: &str, offset: usize, root: Option<&Path>) -> String {
@@ -13820,6 +13820,15 @@ diff --git a/src/lib.rs b/src/lib.rs
 index 7202006..01b148a 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
+@@ -203,7 +203,7 @@
+ /// thread that reaches [`update_ast`](Backend::update_ast) or the type
+ /// resolver must therefore set this explicitly. 8 MB matches the stack
+ /// `mago` itself uses for the same parser.
+-pub const PARSE_WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
++pub const PARSE_WORKER_STACK_SIZE: usize = if cfg!(windows) { 16 * 1024 * 1024 } else { 8 * 1024 * 1024 };
+ 
+ /// Tune the global allocator for a language-server workload.
+ ///
 @@ -352,6 +352,7 @@ mod parallel;
  mod parser;
  pub(crate) mod pest;

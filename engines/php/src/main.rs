@@ -71,33 +71,41 @@ fn main() -> std::process::ExitCode {
     }
     phpantom_lsp::configure_allocator();
     std::thread::spawn(end_with_the_client);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_stack_size(phpantom_lsp::PARSE_WORKER_STACK_SIZE)
-        .build()
-        .expect("threads can be started");
-    runtime.block_on(async {
-        let (service, socket) = LspService::build(Backend::new)
-            .custom_method(RENAMED[0].1, diagnostic)
-            .custom_method(RENAMED[1].1, project::diagnostic)
-            .custom_method(RENAMED[2].1, hover)
-            .custom_method(RENAMED[3].1, resolve_code_action)
-            .custom_method(RENAMED[4].1, moves::will_rename)
-            .custom_method(RENAMED[5].1, built_in::workspace_symbols)
-            .custom_method(RENAMED[6].1, built_in::type_hierarchy)
-            .custom_method(RENAMED[7].1, built_in::supertypes)
-            .custom_method(RENAMED[8].1, built_in::subtypes)
-            .custom_method(RENAMED[9].1, built_in::definition)
-            .custom_method(RENAMED[10].1, built_in::type_definition)
-            .custom_method(RENAMED[11].1, nearest::code_action)
-            .custom_method("semadex/builtIn", built_in::ask)
-            .custom_method("semadex/task", task)
-            .finish();
-        Server::new(tokio::io::stdin(), tokio::io::stdout(), socket)
-            .concurrency_level(phpantom_lsp::LSP_CONCURRENCY)
-            .serve(Renaming { inner: service, changes: None })
-            .await;
-    });
+    const STACK_SIZE: usize = if cfg!(windows) { 16 * 1024 * 1024 } else { phpantom_lsp::PARSE_WORKER_STACK_SIZE };
+    let server = std::thread::Builder::new()
+        .name("semadex-php-main".into())
+        .stack_size(STACK_SIZE)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(STACK_SIZE)
+                .build()
+                .expect("threads can be started");
+            runtime.block_on(async {
+                let (service, socket) = LspService::build(Backend::new)
+                    .custom_method(RENAMED[0].1, diagnostic)
+                    .custom_method(RENAMED[1].1, project::diagnostic)
+                    .custom_method(RENAMED[2].1, hover)
+                    .custom_method(RENAMED[3].1, resolve_code_action)
+                    .custom_method(RENAMED[4].1, moves::will_rename)
+                    .custom_method(RENAMED[5].1, built_in::workspace_symbols)
+                    .custom_method(RENAMED[6].1, built_in::type_hierarchy)
+                    .custom_method(RENAMED[7].1, built_in::supertypes)
+                    .custom_method(RENAMED[8].1, built_in::subtypes)
+                    .custom_method(RENAMED[9].1, built_in::definition)
+                    .custom_method(RENAMED[10].1, built_in::type_definition)
+                    .custom_method(RENAMED[11].1, nearest::code_action)
+                    .custom_method("semadex/builtIn", built_in::ask)
+                    .custom_method("semadex/task", task)
+                    .finish();
+                Server::new(tokio::io::stdin(), tokio::io::stdout(), socket)
+                    .concurrency_level(phpantom_lsp::LSP_CONCURRENCY)
+                    .serve(Renaming { inner: service, changes: None })
+                    .await;
+            });
+        })
+        .expect("server thread can be started");
+    let _ = server.join();
     // The thread that reads stdin would keep the process alive.
     std::process::exit(0)
 }
