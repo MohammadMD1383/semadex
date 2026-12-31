@@ -59,7 +59,7 @@ const DROPPED: [&str; 14] = ["--junit-path", "--clean", "--watch", "--watchAll",
 fn from_script(script: &str) -> Option<Runner> {
     script.split(['&', ';', '|']).find_map(|part| {
         let words: Vec<String> = part.split_whitespace().map(|w| w.trim_matches(['"', '\'']).to_owned()).collect();
-        let base = |w: &str| w.rsplit('/').next().unwrap_or(w).trim_end_matches(".js").to_owned();
+        let base = |w: &str| w.rsplit(['/', '\\']).next().unwrap_or(w).trim_end_matches(".js").to_owned();
         let found = words.iter().enumerate().find_map(|(i, w)| {
             let next = words.get(i + 1).map_or("", String::as_str);
             match (base(w).as_str(), next) {
@@ -643,7 +643,7 @@ pub fn run(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
     for (i, (r, files)) in by_runner.iter().enumerate() {
         let left = Duration::from_secs(limit).saturating_sub(begin.elapsed());
         if left.is_zero() {
-            let dirs: Vec<String> = by_runner.keys().skip(i).map(|r| r.dir.strip_prefix(e.root()).unwrap_or(&r.dir).display().to_string()).collect();
+            let dirs: Vec<String> = by_runner.keys().skip(i).map(|r| crate::platform::slash(r.dir.strip_prefix(e.root()).unwrap_or(&r.dir))).collect();
             broken.push(format!("Not started any more: the tests of {}", dirs.join(", ")));
             break;
         }
@@ -673,7 +673,7 @@ pub fn run(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
         0 => format!("{} passed in {}{skipped} ({}, {seconds} s).\n", count(ran, "test"), count(all.files, "file"), names.join(", ")),
         n => format!("{n} of {} failed{skipped} ({}, {seconds} s).\n", count(ran, "test"), names.join(", ")),
     };
-    let short = |p: &Path| p.strip_prefix(e.root()).unwrap_or(p).display().to_string();
+    let short = |p: &Path| crate::platform::slash(p.strip_prefix(e.root()).unwrap_or(p));
     let mut data = Vec::new();
     for (i, f) in all.failed.iter().enumerate() {
         let own = |p: &PathBuf| p.starts_with(e.root()) && !p.components().any(|c| c.as_os_str() == "node_modules");

@@ -766,7 +766,7 @@ fn find_uses<'a>(e: &Engine, changed: &BTreeMap<&'a str, Place>) -> (BTreeMap<&'
             }
             let look = || refactor::with_file(e, &uri, |f| uses_in(f, &names, &by_place));
             let Ok(Ok(found)) = catch_unwind(AssertUnwindSafe(look)) else { continue };
-            let shown = file.strip_prefix(e.root()).unwrap_or(&file).display().to_string();
+            let shown = crate::platform::slash(file.strip_prefix(e.root()).unwrap_or(&file));
             for (n, at) in found {
                 used.entry(n).or_default().push((shown.clone(), source[..at.min(source.len())].matches('\n').count() + 1));
             }

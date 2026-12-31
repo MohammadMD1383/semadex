@@ -46,6 +46,12 @@ pub fn slash(path: &Path) -> String {
     if cfg!(windows) { s.replace('\\', "/") } else { s.into_owned() }
 }
 
+/// Filesystem root suitable for TypeScript `rootDir` (`C:/` on Windows drive paths, `/` on Unix).
+pub fn root_dir(path: &Path) -> String {
+    let s = slash(path);
+    if has_drive_prefix(&s) { s[..3].to_owned() } else { "/".into() }
+}
+
 /// Path formatted for `NODE_OPTIONS` (`--require "..."`): Node parses `\` inside double quotes as
 /// an escape sequence, so forward slashes avoid corrupted Windows paths.
 pub fn node_options_path(path: &Path) -> String {

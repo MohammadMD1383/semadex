@@ -40,7 +40,8 @@ pub struct Imports {
 
 /// `lib` for `@me/lib.js`.
 fn name_for(module: &str, m: &Module) -> String {
-    let last = module.trim_end_matches(".js").trim_end_matches("/index").rsplit('/').find(|p| !p.starts_with('.')).unwrap_or("module");
+    let norm = module.replace('\\', "/");
+    let last = norm.trim_end_matches(".js").trim_end_matches("/index").rsplit('/').find(|p| !p.starts_with('.')).unwrap_or("module");
     let mut name = String::new();
     let mut upper = false;
     for c in last.chars() {

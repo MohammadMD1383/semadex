@@ -167,7 +167,7 @@ fn translated(fs: &Arc<dyn FS>, path: &str, text: &str) -> Option<String> {
     let parsed = parsed?;
     let lost = text.contains("\"extends\"") && errors.iter().chain(&parsed.errors).any(|d| BASE_IS_MISSING.contains(&d.code()));
     let options = parsed.parsed_config.compiler_options?;
-    let mut set = if lost { unknown_base(&options) } else { settings(&options, version(dir)) };
+    let mut set = if lost { unknown_base(dir, &options) } else { settings(dir, &options, version(dir)) };
     let extra_paths = crate::pnp::deno_paths(dir).or_else(|| {
         crate::flow::config::for_path(dir, &crate::flow::root()).map(|c| c.ts_paths()).filter(|m| !m.is_empty())
     });
@@ -201,7 +201,7 @@ pub const BASE_IS_MISSING: [i32; 2] = [5083, 6053];
 
 /// The options to write into a config that extends one which isn't there, mostly in a package that
 /// isn't installed. What the config does not say itself is as it causes the fewest errors.
-fn unknown_base(options: &CompilerOptions) -> Map<String, Value> {
+fn unknown_base(dir: &Path, options: &CompilerOptions) -> Map<String, Value> {
     let mut set = Map::new();
     let mut unless = |known: bool, name: &str, value: Value| {
         if !known {
@@ -213,12 +213,12 @@ fn unknown_base(options: &CompilerOptions) -> Map<String, Value> {
     unless(options.types.is_some(), "types", json!(["*"]));
     unless(options.jsx != JsxEmit::NONE, "jsx", "preserve".into());
     unless(!options.allow_importing_ts_extensions.is_unknown(), "allowImportingTsExtensions", true.into());
-    unless(!options.root_dir.is_empty() || options.composite.is_true(), "rootDir", "/".into());
+    unless(!options.root_dir.is_empty() || options.composite.is_true(), "rootDir", crate::platform::root_dir(dir).into());
     set
 }
 
 /// The options to write into a config whose own and inherited ones are `options`.
-fn settings(options: &CompilerOptions, typescript: Option<u32>) -> Map<String, Value> {
+fn settings(dir: &Path, options: &CompilerOptions, typescript: Option<u32>) -> Map<String, Value> {
     let mut set = Map::new();
     if !options.base_url.is_empty() {
         let absolute = |t: &String| if t.starts_with('/') || crate::platform::has_drive_prefix(t) { t.clone() } else { format!("{}/{t}", options.base_url.trim_end_matches('/')) };
@@ -245,7 +245,7 @@ fn settings(options: &CompilerOptions, typescript: Option<u32>) -> Map<String, V
         set.insert("types".into(), options.types.as_ref().map_or_else(|| json!(["*"]), |t| json!(t)));
         if options.root_dir.is_empty() && !options.composite.is_true() {
             // It was the folder that all files have in common.
-            set.insert("rootDir".into(), "/".into());
+            set.insert("rootDir".into(), crate::platform::root_dir(dir).into());
         }
         if commonjs {
             set.insert("module".into(), "commonjs".into());

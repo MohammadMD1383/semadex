@@ -96,7 +96,7 @@ fn read(f: &mut File, from: &str, names: &[&str]) -> Result<Vec<Entry>, String> 
     let mut out = Vec::new();
     // The package itself, when it can be called or created.
     let itself = module.exports().and_then(|x| SymbolTable::get(&x, "export=")).map(|s| f.checker.skip_alias(s));
-    let own = from.rsplit('/').next().unwrap_or(from);
+    let own = from.rsplit(['/', '\\']).next().unwrap_or(from);
     if (names.is_empty() || names.contains(&own)) && let Some(mut x) = itself.and_then(|s| entry(own, s)) {
         if !x.signature.contains(" = ") {
             x.signature = format!("export = {}", x.signature);

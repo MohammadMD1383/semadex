@@ -65,7 +65,7 @@ fn in_order(e: &Engine, asked: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 fn shown(e: &Engine, p: &Path) -> String {
-    p.strip_prefix(e.root()).unwrap_or(p).display().to_string()
+    crate::platform::slash(p.strip_prefix(e.root()).unwrap_or(p))
 }
 
 fn preview(e: &Engine, files: &[PathBuf]) -> Answer {

@@ -85,7 +85,7 @@ fn by_folder(g: &Graph, files: &[usize]) -> Vec<(String, usize)> {
     for &i in files {
         let whole = folders(i).filter(|d| ours[d] > 5 && ours[d] == all[d]).last();
         match whole {
-            Some(d) => out.insert(d.strip_prefix(g.root()).unwrap_or(d).to_string_lossy().into_owned(), ours[d]),
+            Some(d) => out.insert(crate::platform::slash(d.strip_prefix(g.root()).unwrap_or(d)), ours[d]),
             None => out.insert(g.name(i), 1),
         };
     }
@@ -191,7 +191,7 @@ fn unused(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
         text += &format!("{} used in their own file only, so `export` can go. JSON output lists them.\n", count(only_here.len(), "export"));
     }
     let packages: Vec<_> = crate::packages::unused(g.root()).into_iter().filter(|u| folders.is_empty() || folders.iter().any(|f| u.file.starts_with(f))).collect();
-    let place = |u: &crate::packages::Unused| u.file.strip_prefix(g.root()).unwrap_or(&u.file).display().to_string();
+    let place = |u: &crate::packages::Unused| crate::platform::slash(u.file.strip_prefix(g.root()).unwrap_or(&u.file));
     if !packages.is_empty() {
         text += &format!("Packages that a package.json lists and no file names ({}):\n", packages.len());
         for u in packages.iter().take(SHOWN) {
@@ -505,7 +505,7 @@ fn affected(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
     let settings: Vec<String> = paths
         .iter()
         .filter(|p| g.at(p).is_none() && p.extension().is_some_and(|x| ["json", "yaml", "yml", "toml", "lock"].iter().any(|k| x == *k)))
-        .map(|p| p.strip_prefix(e.root()).unwrap_or(p).display().to_string())
+        .map(|p| crate::platform::slash(p.strip_prefix(e.root()).unwrap_or(p)))
         .collect();
     let reached: HashSet<usize> = from.keys().map(|n| n.0).collect();
     let typed: BTreeSet<String> = with_types.keys().filter(|n| g.files[n.0].test && !reached.contains(&n.0)).map(|n| g.name(n.0)).collect();

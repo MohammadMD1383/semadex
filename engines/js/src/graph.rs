@@ -400,7 +400,7 @@ impl Graph {
 
     pub fn name(&self, i: usize) -> String {
         let p = &self.files[i].path;
-        p.strip_prefix(&self.root).unwrap_or(p).to_string_lossy().into_owned()
+        crate::platform::slash(p.strip_prefix(&self.root).unwrap_or(p))
     }
 
     /// The files that others start, or that a tool or a user of the package reads.

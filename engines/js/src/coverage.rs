@@ -281,7 +281,7 @@ impl<'a> Asked<'a> {
         let (named, paths) = crate::tasks::options(&own, &["--since", "--timeout"])?;
         let last = |n: &str| named.iter().rfind(|(k, _)| *k == n).map(|(_, v)| *v);
         let limit = last("--timeout").map_or(Ok(540), |t| t.parse().map_err(|_| failure("--timeout takes seconds")))?;
-        let real = |p: &str| cwd.join(p).canonicalize().map_err(|e| failure(format!("{p}: {e}")));
+        let real = |p: &str| crate::platform::canonical(&cwd.join(p)).map_err(|e| failure(format!("{p}: {e}")));
         let mut asked = Asked { paths: paths.into_iter().map(real).collect::<Result<_, _>>()?, since: last("--since"), all, limit, ..Asked::default() };
         let mut before = "";
         for a in args[cut..].iter().skip(1) {
@@ -446,7 +446,7 @@ pub fn run(e: &Engine, cwd: &Path, args: &[&str]) -> Answer {
 }
 
 fn short(root: &Path, f: &Path) -> String {
-    f.strip_prefix(root).unwrap_or(f).display().to_string()
+    crate::platform::slash(f.strip_prefix(root).unwrap_or(f))
 }
 
 fn told(root: &Path, files: &BTreeMap<PathBuf, Lines>, asked: &Asked, failed: &[String], problems: &[String], unloaded: Option<&BTreeSet<String>>) -> Value {

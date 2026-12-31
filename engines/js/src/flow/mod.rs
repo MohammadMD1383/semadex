@@ -1024,7 +1024,7 @@ pub fn verify_projects(root: &Path, all_files: &[PathBuf]) -> (Vec<Value>, Vec<S
     let (mut problems, mut notes) = (Vec::new(), Vec::new());
     let mut lacking = Vec::new();
     let mut checked = 0usize;
-    let shown = |p: &Path| p.strip_prefix(root).unwrap_or(p).display().to_string();
+    let shown = |p: &Path| crate::platform::slash(p.strip_prefix(root).unwrap_or(p));
 
     for dir in &dirs {
         let Some(bin) = find_flow_bin(root, dir) else {

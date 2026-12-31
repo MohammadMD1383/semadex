@@ -218,6 +218,9 @@ impl Engine {
     }
 
     fn server_says(&self, mut m: Value) {
+        if cfg!(windows) {
+            text::normalize_uris(&mut m);
+        }
         if m.get("method").is_none() {
             if let Some(tx) = m["id"].as_str().and_then(|i| self.pending.lock().unwrap().remove(i)) {
                 let _ = tx.send(match m.get("error") {

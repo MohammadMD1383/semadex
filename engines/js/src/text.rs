@@ -161,6 +161,43 @@ pub fn path_of(uri: &str) -> Option<PathBuf> {
     Some(PathBuf::from(decoded))
 }
 
+/// Canonicalizes `file://` URIs (e.g. `file:///c%3A/...` from tsrs) in both string values and object keys.
+pub fn normalize_uris(v: &mut Value) {
+    match v {
+        Value::String(s) => {
+            if s.starts_with("file://")
+                && !s.contains(char::is_whitespace)
+                && let Some(p) = path_of(s)
+            {
+                *s = uri(&p);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(normalize_uris),
+        Value::Object(o) => {
+            if o.keys().any(|k| k.starts_with("file://") && !k.contains(char::is_whitespace)) {
+                let entries: Vec<(String, Value)> = std::mem::take(o)
+                    .into_iter()
+                    .map(|(k, mut val)| {
+                        normalize_uris(&mut val);
+                        let nk = if k.starts_with("file://") && !k.contains(char::is_whitespace) {
+                            path_of(&k).map(|p| uri(&p)).unwrap_or(k)
+                        } else {
+                            k
+                        };
+                        (nk, val)
+                    })
+                    .collect();
+                for (k, val) in entries {
+                    o.insert(k, val);
+                }
+            } else {
+                o.values_mut().for_each(normalize_uris);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,5 +229,9 @@ mod tests {
         assert_eq!(path_of("file:///c%3A/my%20proj/a.ts").unwrap().to_string_lossy().replace('\\', "/"), "C:/my proj/a.ts");
         assert_eq!(uri(Path::new(r"\\server\share\a b.ts")), "file://server/share/a%20b.ts");
         assert_eq!(path_of("file://server/share/a%20b.ts").unwrap().to_string_lossy().replace('\\', "/"), "//server/share/a b.ts");
+        let mut v = json!({"uri": "file:///c%3A/my%20proj/a.ts", "changes": {"file:///c%3A/b.ts": [{"newText": "x"}]}});
+        normalize_uris(&mut v);
+        assert_eq!(v["uri"], "file:///C:/my%20proj/a.ts");
+        assert!(v["changes"].get("file:///C:/b.ts").is_some());
     }
 }

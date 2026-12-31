@@ -13,7 +13,9 @@ pub fn file(url: &str) -> Option<PathBuf> {
         return crate::text::path_of(base);
     }
     if base.starts_with('/') || crate::platform::has_drive_prefix(base) {
-        return Some(crate::platform::normalize_path(PathBuf::from(percent(base))));
+        let raw = percent(base);
+        let p = if cfg!(windows) && crate::platform::has_drive_prefix(&raw) { PathBuf::from(raw.replace('/', "\\")) } else { PathBuf::from(raw) };
+        return Some(crate::platform::normalize_path(p));
     }
     None
 }

@@ -261,6 +261,21 @@ fn text(p: &Path) -> String {
     crate::platform::slash(p)
 }
 
+/// Lexically resolves `.` and `..` in a filesystem path without prepending `/` before a Windows drive letter.
+fn clean(p: &Path) -> String {
+    let s = text(p);
+    let (prefix, rest) = if crate::platform::has_drive_prefix(&s) { (&s[..2], &s[2..]) } else { ("", s.as_str()) };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => _ = parts.pop(),
+            part => parts.push(part),
+        }
+    }
+    format!("{prefix}/{}", parts.join("/"))
+}
+
 /// The start of a name such as `npm:a`, if it is one that only Deno has.
 pub fn is_module(name: &str) -> bool {
     SCHEMES.iter().any(|s| name.starts_with(s))
@@ -348,13 +363,13 @@ impl Deno {
         for f in walk.flatten().map(ignore::DirEntry::into_path).filter(|p| p.extension().is_some_and(|x| matches!(x.to_str(), Some("ts" | "tsx" | "mts" | "js" | "jsx" | "mjs")))) {
             let (Ok(source), Some(dir)) = (std::fs::read_to_string(&f), f.parent()) else { continue };
             for (types, name) in typed_imports(&source) {
-                let types = if types.starts_with('.') { join("file://", &text(&dir.join(types)))["file://".len()..].to_owned() } else { types.to_owned() };
+                let types = if types.starts_with('.') { clean(&dir.join(types)) } else { types.to_owned() };
                 if !name.starts_with('.') {
                     self.typed.entry(name.to_owned()).or_insert(types);
                     continue;
                 }
                 // `a.d.ts` comes before `a.js`.
-                let file = join("file://", &text(&dir.join(name)))["file://".len()..].to_owned();
+                let file = clean(&dir.join(name));
                 let Some(beside) = declaration_of(&file).filter(|b| !Path::new(b).is_file() && *b != types) else { continue };
                 let (from, has_default) = (json!(types), !Path::new(&types).is_absolute() || std::fs::read_to_string(&types).is_ok_and(|t| t.contains("export default") || t.contains("as default") || t.contains("export =")));
                 self.texts.insert(beside, format!("export * from {from};\n{}", if has_default { format!("export {{ default }} from {from};\n") } else { String::new() }));
@@ -438,7 +453,7 @@ impl Deno {
                 let at = if folder { Some(format!("{}/{}", *STORE, to.replacen("://", "/", 1))) } else { self.found(i, &to) };
                 paths.extend(at.map(|at| whole(&at)));
             } else if to.starts_with(['.', '/']) {
-                paths.extend([whole(&join("file://", &text(&base.join(&to)))["file://".len()..])]);
+                paths.extend([whole(&clean(&base.join(&to)))]);
             }
         }
         // Types for packages without any are found by name.
@@ -469,7 +484,7 @@ impl Deno {
         let mut options = json!({
             "strict": true, "noImplicitOverride": true, "allowJs": true, "allowImportingTsExtensions": true, "noEmit": true,
             "target": "esnext", "module": "esnext", "moduleResolution": "bundler", "moduleDetection": "force", "isolatedModules": true,
-            "resolveJsonModule": true, "skipLibCheck": true, "customConditions": ["deno", "node"], "jsx": "react", "rootDir": "/", "libReplacement": true,
+            "resolveJsonModule": true, "skipLibCheck": true, "customConditions": ["deno", "node"], "jsx": "react", "rootDir": crate::platform::root_dir(&dir), "libReplacement": true,
         });
         let set = options.as_object_mut().expect("just made");
         for c in [top, own] {
@@ -847,7 +862,8 @@ pub fn name_endings(asked: &Value, edits: &mut Value) {
 
 fn with_endings(text: &str, dir: &Path, new: &[PathBuf]) -> Option<String> {
     let full = |spec: &str| {
-        let at = PathBuf::from(&join("file://", &self::text(&dir.join(spec)))["file://".len()..]);
+        let cleaned = clean(&dir.join(spec));
+        let at = if cfg!(windows) { PathBuf::from(cleaned.replace('/', "\\")) } else { PathBuf::from(cleaned) };
         let is_there = |f: &PathBuf| f.is_file() || new.contains(f);
         if !spec.starts_with("./") && !spec.starts_with("../") || is_there(&at) {
             return None;

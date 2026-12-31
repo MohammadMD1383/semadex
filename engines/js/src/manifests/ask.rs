@@ -105,7 +105,7 @@ impl<'a> Manifest<'a> {
             Thing::Dependency(d) => {
                 let there = self.r.installed(self.dir, &d.key).or_else(|| self.r.named(&d.key).cloned())?;
                 // One of the repository is a link in `node_modules`.
-                let real = std::fs::canonicalize(&there).ok().filter(|p| p.starts_with(self.r.root.as_path()) && !p.components().any(|c| c.as_os_str() == "node_modules"));
+                let real = crate::platform::canonical(&there).ok().filter(|p| p.starts_with(self.r.root.as_path()) && !p.components().any(|c| c.as_os_str() == "node_modules"));
                 (real.unwrap_or(there).join("package.json"), text::range("", 0, 0))
             }
             Thing::File(f) => (f.clone(), text::range("", 0, 0)),

@@ -24,7 +24,9 @@ pub fn errors(file: &Path, source: &str) -> Vec<Value> {
     // Everything the parser allocates is freed with the region.
     let region = Region::new(64 << 10);
     let _scope = region.enter();
-    let options = SourceFileParseOptions { file_name: file.to_string_lossy().into_owned(), ..Default::default() };
+    let raw = crate::platform::slash(file);
+    let file_name = if raw.starts_with('/') || crate::platform::has_drive_prefix(&raw) { raw } else { format!("/{raw}") };
+    let options = SourceFileParseOptions { file_name, ..Default::default() };
     let parsed = tsrs_parser::parse_source_file_owned(options, parse_text.to_owned(), kind);
     let mut found: Vec<Value> = parsed
         .diagnostics()

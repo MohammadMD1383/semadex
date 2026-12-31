@@ -26,7 +26,9 @@ impl Parsed {
     pub fn of(name: &str, text: &str, kind: ScriptKind) -> Parsed {
         let region = Region::new(64 << 10);
         let scope = region.enter();
-        let options = SourceFileParseOptions { file_name: name.to_owned(), ..Default::default() };
+        let raw = name.replace('\\', "/");
+        let file_name = if raw.starts_with('/') || crate::platform::has_drive_prefix(&raw) { raw } else { format!("/{raw}") };
+        let options = SourceFileParseOptions { file_name, ..Default::default() };
         let file = tsrs_parser::parse_source_file_owned(options, text.to_owned(), kind);
         drop(scope);
         Parsed { file, _region: region }
