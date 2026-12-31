@@ -65,13 +65,35 @@ jobs:
             Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
             $env:PATH = "$llvmBin;$env:PATH"
           }
+          # Official Windows LLVM builds link liblldb.dll dynamically against a specific python3XX.dll.
+          if ((Test-Path "$llvmBin\llvm-readobj.exe") -and (Test-Path "$llvmBin\liblldb.dll")) {
+            $pyDll = (& "$llvmBin\llvm-readobj.exe" --coff-imports "$llvmBin\liblldb.dll" | Select-String -Pattern 'Name:\s*(python3\d+\.dll)' | ForEach-Object { $_.Matches[0].Groups[1].Value } | Select-Object -First 1)
+            if ($pyDll) {
+              Write-Host "liblldb.dll imports $pyDll"
+              $roots = @('C:\hostedtoolcache\windows\Python', 'C:\Python310', 'C:\Python311', 'C:\Python312', 'C:\Python313') | Where-Object { Test-Path $_ }
+              $found = $roots | ForEach-Object { Get-ChildItem -Path $_ -Filter $pyDll -Recurse -ErrorAction SilentlyContinue } | Where-Object { $_.FullName -notmatch '\\x86\\' } | Select-Object -First 1
+              if (-not $found -and $pyDll -match '^python(3\d+)\.dll$') {
+                $pkg = "python$($Matches[1])"
+                Write-Host "Installing $pkg for $pyDll"
+                choco install -y $pkg --no-progress
+                $found = @('C:\Python310', 'C:\Python311', 'C:\Python312', 'C:\Python313', 'C:\tools') | Where-Object { Test-Path $_ } | ForEach-Object { Get-ChildItem -Path $_ -Filter $pyDll -Recurse -ErrorAction SilentlyContinue } | Select-Object -First 1
+              }
+              if ($found) {
+                Write-Host "Adding $($found.DirectoryName) to PATH for $pyDll"
+                Add-Content -Path $env:GITHUB_PATH -Value $found.DirectoryName
+                $env:PATH = "$($found.DirectoryName);$env:PATH"
+              }
+            }
+          }
           $dap = Get-Command lldb-dap.exe -ErrorAction SilentlyContinue
           if ($dap) {
             Write-Host "lldb-dap: $($dap.Source)"
             & $dap.Source --version
+            Write-Host "lldb-dap --version exit: $LASTEXITCODE"
           } else {
             Write-Host "lldb-dap.exe not found on PATH"
           }
+          exit 0
       - run: cargo test --locked --no-fail-fast
         working-directory: engines/rust
       # What macOS uses to profile, tried here because it writes the same recordings.
