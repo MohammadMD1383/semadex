@@ -356,7 +356,7 @@ impl Deno {
                 // `a.d.ts` comes before `a.js`.
                 let file = join("file://", &text(&dir.join(name)))["file://".len()..].to_owned();
                 let Some(beside) = declaration_of(&file).filter(|b| !Path::new(b).is_file() && *b != types) else { continue };
-                let (from, has_default) = (json!(types), !types.starts_with('/') || std::fs::read_to_string(&types).is_ok_and(|t| t.contains("export default") || t.contains("as default") || t.contains("export =")));
+                let (from, has_default) = (json!(types), !Path::new(&types).is_absolute() || std::fs::read_to_string(&types).is_ok_and(|t| t.contains("export default") || t.contains("as default") || t.contains("export =")));
                 self.texts.insert(beside, format!("export * from {from};\n{}", if has_default { format!("export {{ default }} from {from};\n") } else { String::new() }));
             }
         }
@@ -415,7 +415,7 @@ impl Deno {
             let whole = |s: &str| if folder && key.ends_with('/') { (format!("{key}*"), json!([format!("{}/*", s.trim_end_matches('/'))])) } else { (key.clone(), json!([s])) };
             if let Some(types) = self.typed.get(&key).cloned() {
                 self.typed.insert(to.clone(), types.clone());
-                let at = if types.starts_with('/') { Some(types) } else { self.found(i, &types) };
+                let at = if Path::new(&types).is_absolute() { Some(types) } else { self.found(i, &types) };
                 if let Some(at) = at {
                     paths.extend([whole(&at)]);
                     continue;
@@ -618,7 +618,7 @@ impl Deno {
 
     fn find(&self, i: usize, spec: &str) -> Option<String> {
         if let Some(types) = self.typed.get(spec).filter(|t| *t != spec) {
-            return if types.starts_with('/') { Some(types.clone()) } else { self.found(i, types) };
+            return if Path::new(types).is_absolute() { Some(types.clone()) } else { self.found(i, types) };
         }
         if spec.starts_with("http:") || spec.starts_with("https:") {
             return self.remote(spec, 0);

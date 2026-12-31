@@ -162,7 +162,7 @@ pub fn path_in(url: &str) -> String {
 
 /// The path of a source that a map names, seen from the URL of the map or of its script.
 pub fn beside(base: &str, root: &str, source: &str) -> String {
-    let full = |s: &str| s.contains("://") || s.starts_with('/');
+    let full = |s: &str| s.contains("://") || s.starts_with('/') || crate::platform::has_drive_prefix(s);
     if full(source) {
         return path_in(source);
     }

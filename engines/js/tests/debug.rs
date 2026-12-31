@@ -92,7 +92,8 @@ impl Adapter {
     }
 
     fn run(&mut self, command: &[&str], file: &str, breakpoints: Value) {
-        let (root, env) = (self.root.clone(), json!({"PATH": std::env::var("PATH").unwrap()}));
+        let root = self.root.clone();
+        let env: Value = std::env::vars().map(|(k, v)| (k, json!(v))).collect::<serde_json::Map<_, _>>().into();
         self.ask("launch", json!({"command": command, "cwd": root, "env": env}));
         self.ask("setBreakpoints", json!({"source": {"path": root.join(file)}, "breakpoints": breakpoints}));
         self.ask("setExceptionBreakpoints", json!({"filters": ["uncaught"]}));
@@ -116,7 +117,7 @@ impl Adapter {
     fn place(&mut self, stop: &Value) -> (String, Value) {
         let stack = self.ask("stackTrace", json!({"threadId": stop["threadId"]}));
         let f = &stack["stackFrames"][0];
-        let file = f["source"]["path"].as_str().unwrap().rsplit('/').next().unwrap();
+        let file = f["source"]["path"].as_str().unwrap().rsplit(['/', '\\']).next().unwrap();
         let place = format!("{} {file}:{}", f["name"].as_str().unwrap(), f["line"]);
         let scopes = self.ask("scopes", json!({"frameId": f["id"]}));
         assert_eq!(scopes["scopes"][0]["name"], "Locals");
@@ -452,7 +453,14 @@ fn workers_that_run_already_are_attached_to() {
 
 /// Whether a program can be tried here. CI has them all.
 fn has(program: &str) -> bool {
-    let there = Command::new(program).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", program]);
+        c
+    } else {
+        Command::new(program)
+    };
+    let there = cmd.arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
     assert!(there || std::env::var_os("CI").is_none(), "no {program}");
     there
 }

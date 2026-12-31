@@ -221,7 +221,7 @@ fn unknown_base(options: &CompilerOptions) -> Map<String, Value> {
 fn settings(options: &CompilerOptions, typescript: Option<u32>) -> Map<String, Value> {
     let mut set = Map::new();
     if !options.base_url.is_empty() {
-        let absolute = |t: &String| if t.starts_with('/') { t.clone() } else { format!("{}/{t}", options.base_url.trim_end_matches('/')) };
+        let absolute = |t: &String| if t.starts_with('/') || crate::platform::has_drive_prefix(t) { t.clone() } else { format!("{}/{t}", options.base_url.trim_end_matches('/')) };
         let own = options.paths.iter().flat_map(|p| p.iter());
         let mut paths: Map<String, Value> = own.map(|(k, to)| (k.clone(), to.iter().flatten().map(absolute).collect())).collect();
         paths.entry("*").or_insert_with(|| json!([absolute(&"*".to_owned())]));

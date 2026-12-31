@@ -364,7 +364,7 @@ impl Adapter {
                 let frames = &self.processes.get(process).ok_or("no such process")?.frames;
                 let list: Vec<Value> = frames.iter().enumerate().map(|(i, f)| {
                     let mut o = json!({"id": process * 1000 + i + 1, "name": f.name, "line": f.line + 1, "column": f.column + 1});
-                    if f.source.starts_with('/') {
+                    if Path::new(&f.source).is_absolute() {
                         o["source"] = json!({"path": f.source});
                     } else if !f.source.is_empty() {
                         o["source"] = json!({"name": f.source});
@@ -445,7 +445,19 @@ impl Adapter {
             c.current_dir(d);
         }
         if let Some(env) = self.launch["env"].as_object() {
-            c.env_clear().envs(env.iter().filter_map(|(k, v)| Some((k, v.as_str()?))));
+            c.env_clear();
+            #[cfg(windows)]
+            for key in [
+                "SystemRoot", "WINDIR", "ComSpec", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "ProgramFiles",
+                "ProgramFiles(x86)", "CommonProgramFiles", "OS",
+            ] {
+                if !env.keys().any(|k| k.eq_ignore_ascii_case(key))
+                    && let Some(val) = std::env::var_os(key)
+                {
+                    c.env(key, val);
+                }
+            }
+            c.envs(env.iter().filter_map(|(k, v)| Some((k, v.as_str()?))));
         }
         let mut before = self.launch["env"]["NODE_OPTIONS"].as_str().unwrap_or("").to_owned();
         if !before.contains(".pnp.cjs") && let Some(o) = self.launch["cwd"].as_str().and_then(|d| crate::pnp::node_options(Path::new(d))) {
@@ -1143,7 +1155,7 @@ impl Adapter {
                 let e = &p["exceptionDetails"];
                 let text = e["exception"]["description"].as_str().map_or_else(|| self.shown(i, &e["exception"]), |d| d.lines().take_while(|l| !l.trim_start().starts_with("at ")).collect::<Vec<_>>().join("\n"));
                 let frames = e["stackTrace"]["callFrames"].as_array().cloned().unwrap_or_default();
-                let at = frames.iter().map(|f| self.original(i, f)).find(|(file, ..)| file.starts_with('/') && !file.contains("/node_modules/"));
+                let at = frames.iter().map(|f| self.original(i, f)).find(|(file, ..)| Path::new(file).is_absolute() && !file.replace('\\', "/").contains("/node_modules/"));
                 let at = at.map_or_else(String::new, |(file, line, _)| format!(" at {file}:{}", line + 1));
                 self.told(&format!("{} {text}{at}", e["text"].as_str().filter(|t| !t.is_empty()).unwrap_or("Uncaught")));
             }
