@@ -365,7 +365,11 @@ impl Project {
         let mut names = Vec::new();
         for root in roots {
             for f in ignore::WalkBuilder::new(root).build().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "py")) {
-                names.extend_from_slice(f.path().strip_prefix(&self.root).unwrap_or(f.path()).as_os_str().as_encoded_bytes());
+                let rel = f.path().strip_prefix(&self.root).unwrap_or(f.path());
+                #[cfg(windows)]
+                names.extend_from_slice(rel.to_string_lossy().replace('\\', "/").as_bytes());
+                #[cfg(not(windows))]
+                names.extend_from_slice(rel.as_os_str().as_encoded_bytes());
                 names.push(0);
             }
         }
