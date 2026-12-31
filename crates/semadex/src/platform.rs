@@ -403,6 +403,20 @@ pub fn process_alive(pid: u32) -> bool {
         {
             return false;
         }
+        #[cfg(target_os = "macos")]
+        if exists
+            && let Ok(out) = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+        {
+            let stat = String::from_utf8_lossy(&out.stdout);
+            let stat = stat.trim();
+            if stat.is_empty() || stat.starts_with('Z') {
+                return false;
+            }
+        }
         exists
     }
     #[cfg(windows)]
