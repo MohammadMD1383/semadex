@@ -146,7 +146,7 @@ func sources(packages []string) (map[string]string, error) {
 }
 
 var (
-	place    = regexp.MustCompile(`([^\s/\\:` + "`" + `"]+[/\\][^\s/\\:]+\.go):(\d+)(:\d+)?`)
+	place    = regexp.MustCompile(`((?:[A-Za-z]:)?[^\s:` + "`" + `"'()]+[/\\][^\s/\\:` + "`" + `"'()]+\.go):(\d+)(:\d+)?`)
 	assigned = regexp.MustCompile("to `[^`]+` at (\\S+?);?(?: |$)")
 	head     = regexp.MustCompile(`^(.+?\.go):(\d+)(:\d+)?: (warning: possible nil: .*)$`)
 )
@@ -170,10 +170,16 @@ func tidy(lines []string, files map[string]string) []string {
 		file, text := filepath.ToSlash(m[1]), m[4]
 		text = place.ReplaceAllStringFunc(text, func(s string) string {
 			p := place.FindStringSubmatch(s)
-			if full := files[filepath.ToSlash(p[1])]; full != "" {
+			norm := strings.ReplaceAll(p[1], "\\", "/")
+			parts := strings.Split(norm, "/")
+			short := norm
+			if len(parts) >= 2 {
+				short = parts[len(parts)-2] + "/" + parts[len(parts)-1]
+			}
+			if full := files[short]; full != "" {
 				return full + ":" + p[2] + p[3]
 			}
-			return s
+			return norm + ":" + p[2] + p[3]
 		})
 		if _, err := os.Stat(filepath.FromSlash(file)); err != nil {
 			for _, p := range regexp.MustCompile(`((?:[A-Za-z]:)?\S+\.go):(\d+)`).FindAllStringSubmatch(text, -1) {
