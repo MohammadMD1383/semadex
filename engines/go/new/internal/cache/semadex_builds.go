@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -683,6 +684,9 @@ func (d *viewDefinition) semadexEnv(path string, content []byte) map[string]stri
 		env := make(map[string]string)
 		if p != home {
 			env["GOOS"], env["GOARCH"] = p.GOOS, p.GOARCH
+			if !cgo && !assume && p.GOOS == runtime.GOOS && p.GOARCH == runtime.GOARCH {
+				env["CGO_ENABLED"] = "0"
+			}
 		} else if !cgo {
 			env["CGO_ENABLED"] = "0"
 		}

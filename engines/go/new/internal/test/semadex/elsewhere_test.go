@@ -3,6 +3,7 @@
 package semadex
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 
@@ -11,6 +12,10 @@ import (
 
 // What is missing in a build that the project can't mean is no error.
 func TestNotMeant(t *testing.T) {
+	otherOS := "windows"
+	if runtime.GOOS == "windows" {
+		otherOS = "linux"
+	}
 	const files = `
 -- go.mod --
 module example.com/m
@@ -77,7 +82,7 @@ func Show() {
 	template.Must(template.New("b").Parse(string(bad.Text))).Execute(io.Discard, 1)
 }
 `
-	WithOptions(options()).Run(t, files, func(t *testing.T, env *Env) {
+	WithOptions(options()).Run(t, strings.ReplaceAll(files, "windows", otherOS), func(t *testing.T, env *Env) {
 		compare(t, checkAll(t, env), `
 res/r.go:12 unexpected {{end}}
 vm/user/u_ziren.go:7 undefined: vm.Nowhere

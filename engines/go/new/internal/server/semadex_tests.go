@@ -620,6 +620,9 @@ func whatFailed(text, cwd string) (kept []string, path string, line int) {
 			}
 		} else if m := placeInText.FindStringSubmatch(l); m != nil {
 			take(m[1], m[2])
+			if slash := filepath.ToSlash(m[1]); slash != m[1] {
+				l = strings.Replace(l, m[1], slash, 1)
+			}
 		}
 		l = strings.ReplaceAll(l, cwd+string(filepath.Separator), "")
 		if slashCwd := filepath.ToSlash(cwd) + "/"; slashCwd != cwd+string(filepath.Separator) {
