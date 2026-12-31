@@ -131,34 +131,39 @@ impl FS for WithAdded {
     }
 
     fn file_exists(&self, path: &str) -> bool {
-        self.0.file_exists(path) || is_config(path) && ADDED.read().unwrap().texts.contains_key(path)
+        let key = path.replace('\\', "/");
+        self.0.file_exists(path) || is_config(&key) && ADDED.read().unwrap().texts.contains_key(&key)
     }
 
     fn read_file(&self, path: &str) -> Option<String> {
-        if !is_config(path) {
+        let key = path.replace('\\', "/");
+        if !is_config(&key) {
             return self.0.read_file(path);
         }
         let added = ADDED.read().unwrap();
-        if let Some(t) = added.texts.get(path) {
+        if let Some(t) = added.texts.get(&key) {
             return Some(t.clone());
         }
         let text = self.0.read_file(path)?;
-        Some(added.references.get(path).and_then(|r| with_references(&text, r)).unwrap_or(text))
+        Some(added.references.get(&key).and_then(|r| with_references(&text, r)).unwrap_or(text))
     }
 }
 
 fn is_config(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    name.ends_with(".json") && (name.starts_with("tsconfig") || name.starts_with("jsconfig")) && !path.contains("/node_modules/")
+    let norm = path.replace('\\', "/");
+    let name = norm.rsplit('/').next().unwrap_or(&norm);
+    name.ends_with(".json") && (name.starts_with("tsconfig") || name.starts_with("jsconfig")) && !norm.contains("/node_modules/")
 }
 
 fn translated(fs: &Arc<dyn FS>, path: &str, text: &str) -> Option<String> {
     let dir = Path::new(path).parent()?;
+    let dir_slash = crate::platform::slash(dir);
+    let path_slash = path.replace('\\', "/");
     // Everything the parser allocates is freed with the region.
     let region = Region::new(64 << 10);
     let _scope = region.enter();
-    let host = Host { fs: WithoutFolders(fs.clone()), dir: dir.to_string_lossy().into_owned() };
-    let (parsed, errors) = tsrs_tsoptions::get_parsed_command_line_of_config_file(path, None, None, &host, None);
+    let host = Host { fs: WithoutFolders(fs.clone()), dir: dir_slash.clone() };
+    let (parsed, errors) = tsrs_tsoptions::get_parsed_command_line_of_config_file(&path_slash, None, None, &host, None);
     let parsed = parsed?;
     let lost = text.contains("\"extends\"") && errors.iter().chain(&parsed.errors).any(|d| BASE_IS_MISSING.contains(&d.code()));
     let options = parsed.parsed_config.compiler_options?;
@@ -168,8 +173,8 @@ fn translated(fs: &Arc<dyn FS>, path: &str, text: &str) -> Option<String> {
     });
     if let Some(more) = extra_paths {
         let own = options.paths.iter().flat_map(|p| p.iter());
-        let base = options.get_paths_base_path(&dir.to_string_lossy());
-        let absolute = |t: &String| if t.starts_with('/') { t.clone() } else { format!("{}/{t}", base.trim_end_matches('/')) };
+        let base = options.get_paths_base_path(&dir_slash);
+        let absolute = |t: &String| if t.starts_with('/') || crate::platform::has_drive_prefix(t) { t.clone() } else { format!("{}/{t}", base.trim_end_matches('/')) };
         let own = own.map(|(k, to)| (k.clone(), to.iter().flatten().map(absolute).collect()));
         let mut paths: Map<String, Value> = more.into_iter().chain(own).collect();
         if let Some(Value::Object(new)) = set.remove("paths") {

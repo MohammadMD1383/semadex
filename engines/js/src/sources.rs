@@ -120,13 +120,14 @@ fn read(path: &str, text: &str) -> Option<String> {
 }
 
 /// The package, and the file or folder in it, of a path into a folder that a build would make.
-fn unbuilt(path: &str) -> Option<(&Path, &str)> {
-    let at = ["/dist/", "/build/", "/lib/", "/esm/", "/cjs/", "/out/", "/types/"].iter().filter_map(|d| path.find(d)).min();
-    let at = at.or_else(|| path.ends_with("/dist").then(|| path.len() - 5))?;
-    if path.contains("/node_modules/") {
+fn unbuilt(path: &str) -> Option<(PathBuf, String)> {
+    let norm = path.replace('\\', "/");
+    let at = ["/dist/", "/build/", "/lib/", "/esm/", "/cjs/", "/out/", "/types/"].iter().filter_map(|d| norm.find(d)).min();
+    let at = at.or_else(|| norm.ends_with("/dist").then(|| norm.len() - 5))?;
+    if norm.contains("/node_modules/") {
         return None;
     }
-    let (package, rest) = (Path::new(&path[..at]), &path[at + 1..]);
+    let (package, rest) = (PathBuf::from(&norm[..at]), norm[at + 1..].to_owned());
     let folder = package.join(rest.split('/').next()?);
     (!folder.exists() && package.join("package.json").is_file()).then_some((package, rest))
 }
@@ -134,7 +135,7 @@ fn unbuilt(path: &str) -> Option<(&Path, &str)> {
 /// What `./dist/a.d.ts` says for who names it by its path, as tests do: all that `./src/a.ts` offers.
 fn stand_in(path: &str) -> Option<String> {
     let (package, rest) = path.ends_with(".d.ts").then(|| unbuilt(path))??;
-    let source = written(package, rest)?.into_iter().next()?;
+    let source = written(&package, &rest)?.into_iter().next()?;
     let source = source.strip_prefix("./")?;
     let text = std::fs::read_to_string(package.join(source)).ok()?;
     let up = "../".repeat(rest.matches('/').count());
@@ -148,7 +149,8 @@ fn stand_in(path: &str) -> Option<String> {
 /// tsrs reads `exports` when a package imports itself by name, also where the settings say that
 /// nobody does. `geist` adds to its own modules that way, and to none if they are not found.
 fn without_exports(path: &str, text: &str) -> Option<String> {
-    if !crate::compat::has_node10() || !path.contains("/node_modules/") || !text.contains("\"exports\"") {
+    let norm = path.replace('\\', "/");
+    if !crate::compat::has_node10() || !norm.contains("/node_modules/") || !text.contains("\"exports\"") {
         return None;
     }
     let json: Value = serde_json::from_str(text).ok()?;
@@ -186,7 +188,8 @@ impl FS for WithSources {
 
     fn read_file(&self, path: &str) -> Option<String> {
         let Some(text) = self.0.read_file(path) else { return stand_in(path) };
-        Some(if path.ends_with("/package.json") { read(path, &text).or_else(|| without_exports(path, &text)).unwrap_or(text) } else { text })
+        let is_pkg = path.replace('\\', "/").ends_with("/package.json");
+        Some(if is_pkg { read(path, &text).or_else(|| without_exports(path, &text)).unwrap_or(text) } else { text })
     }
 
     fn get_accessible_entries(&self, path: &str) -> Entries {

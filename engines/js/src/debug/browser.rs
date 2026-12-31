@@ -157,7 +157,7 @@ pub fn path_in(url: &str) -> String {
         rest
     };
     let index = if rest.ends_with('/') { "index.html" } else { "" };
-    normal(Path::new(&format!("{rest}{index}"))).display().to_string()
+    crate::platform::slash(&normal(Path::new(&format!("{rest}{index}"))))
 }
 
 /// The path of a source that a map names, seen from the URL of the map or of its script.
@@ -169,7 +169,7 @@ pub fn beside(base: &str, root: &str, source: &str) -> String {
     let from = path_in(base);
     let folder = Path::new(&from).parent().unwrap_or(Path::new("/"));
     let folder = if full(root) { PathBuf::from(path_in(&format!("{}/.", root.trim_end_matches('/')))) } else { folder.join(root) };
-    normal(&folder.join(percent(source.split('?').next().unwrap_or(source)))).display().to_string()
+    crate::platform::slash(&normal(&folder.join(percent(source.split('?').next().unwrap_or(source)))))
 }
 
 /// The files of the project, for what a browser knows only by URL.

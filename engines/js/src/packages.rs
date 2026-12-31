@@ -343,13 +343,13 @@ pub fn unused(root: &Path) -> Vec<Unused> {
     }
 
     // What no file has to say.
-    let names: Vec<(&Path, &str)> = files.iter().map(|f| (f.as_path(), f.strip_prefix(root).ok().and_then(|p| p.to_str()).unwrap_or(""))).collect();
+    let names: Vec<(&Path, String)> = files.iter().map(|f| (f.as_path(), f.strip_prefix(root).map(crate::platform::slash).unwrap_or_default())).collect();
     let typescript = files.iter().any(|f| matches!(f.extension().and_then(|x| x.to_str()), Some("ts" | "tsx" | "mts" | "cts")));
     let configs: String = names.iter().filter(|(_, n)| last(n).starts_with("tsconfig") || last(n).contains("babel") || last(n) == "package.json").filter_map(|(p, _)| std::fs::read_to_string(p).ok()).collect();
     // `prettier` for `.prettierrc.json`, `husky` for `.husky/pre-commit`.
     let settings: HashSet<String> = names
         .iter()
-        .map(|(_, n)| *n)
+        .map(|(_, n)| n.as_str())
         .filter(|n| n.starts_with('.') || n.contains("/.") || n.contains("config") || last(n).split('.').next().is_some_and(|b| b.ends_with("rc")) || last(n).ends_with("file"))
         .flat_map(|n| n.split('/').filter(|p| p.starts_with('.') || *p == last(n)).flat_map(|p| p.split(['.', '-', '_'])))
         .flat_map(|w| [w.to_ascii_lowercase(), w.trim_end_matches("rc").trim_end_matches("file").to_ascii_lowercase()])
