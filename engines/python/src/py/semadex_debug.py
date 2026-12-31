@@ -58,7 +58,6 @@ def attach(folder, port, token):
     sys.modules["semadex_debug"] = module
     os.environ.setdefault("PYDEVD_DISABLE_FILE_VALIDATION", "1")
     place = os.path.join(folder, "debugpy", "server")
-    sys.path.insert(0, place)
     # debugpy logs the kind of processor, for which Python starts `uname`. LLDB gives up when the program starts another meanwhile.
     import platform
 
@@ -67,18 +66,28 @@ def attach(folder, port, token):
     if processor:
         processor.get = staticmethod(lambda: "")
     try:
-        import attach_pid_injected
+        sys.path.insert(0, folder)
+        try:
+            import debugpy.server.api
+        finally:
+            if folder in sys.path:
+                sys.path.remove(folder)
+            if folder not in sys.path:
+                sys.path.append(folder)
+        install()
+        sys.path.insert(0, place)
+        try:
+            import attach_pid_injected
 
-        attach_pid_injected.attach({"mode": "connect", "address": ["127.0.0.1", port], "adapter_access_token": token, "wait_for_client": False, "log_to": None})
+            attach_pid_injected.attach({"mode": "connect", "address": ["127.0.0.1", port], "adapter_access_token": token, "wait_for_client": False, "log_to": None})
+        finally:
+            if place in sys.path:
+                sys.path.remove(place)
     finally:
-        sys.path.remove(place)
         if processor:
             processor.get = get
             # So that the program itself still learns it.
             platform._uname_cache = None
-    if folder not in sys.path:
-        sys.path.append(folder)
-    install()
 
 
 def install():
