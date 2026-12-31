@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -488,9 +489,16 @@ func main() { Unused() }
 `
 
 func TestOtherBuilds(t *testing.T) {
-	WithOptions(options()).Run(t, systems, func(t *testing.T, env *Env) {
+	otherOS := "windows"
+	if runtime.GOOS == "windows" {
+		otherOS = "linux"
+	}
+	otherFile := fmt.Sprintf("disk/free_%s.go", otherOS)
+	otherTag := "GOOS=" + otherOS
+	fixture := strings.ReplaceAll(systems, "windows", otherOS)
+	WithOptions(options()).Run(t, fixture, func(t *testing.T, env *Env) {
 		all := check(t, env)
-		if got := all["disk/disk.go"]; len(got) != 1 || !strings.Contains(got[0], "GOOS=windows") {
+		if got := all["disk/disk.go"]; len(got) != 1 || !strings.Contains(got[0], otherTag) {
 			t.Errorf("disk.go: %q", got)
 		}
 		if got := all["slow.go"]; len(got) != 1 {
@@ -527,25 +535,25 @@ func TestOtherBuilds(t *testing.T) {
 		if got, want := files(env.References(env.RegexpSearch("disk/disk.go", "func (Free)"))), "disk/disk.go:3 slow.go:7"; got != want {
 			t.Errorf("got %s, want %s", got, want)
 		}
-		if got, want := files(env.References(env.RegexpSearch("disk/disk.go", "func (limit)"))), "disk/disk.go:3 disk/disk.go:5 disk/free_windows.go:3"; got != want {
+		if got, want := files(env.References(env.RegexpSearch("disk/disk.go", "func (limit)"))), "disk/disk.go:3 disk/disk.go:5 "+otherFile+":3"; got != want {
 			t.Errorf("got %s, want %s", got, want)
 		}
 		if _, refused := refactor(t, env, "disk/disk.go", "func (Unused)", "refactor.delete.safe", ""); !strings.Contains(refused, "-tags=slow") {
 			t.Errorf("Unused is used: %q", refused)
 		}
 
-		// Windows has an error of its own, which must not keep its files from being renamed.
+		// The other OS build has an error of its own, which must not keep its files from being renamed.
 		env.Rename(env.RegexpSearch("disk/disk.go", "(Label)\\("), "Name")
-		env.OpenFile("disk/free_windows.go")
-		if text := env.BufferText("disk/free_windows.go"); !strings.Contains(text, "(drive) Name()") {
-			t.Errorf("free_windows.go:\n%s", text)
+		env.OpenFile(otherFile)
+		if text := env.BufferText(otherFile); !strings.Contains(text, "(drive) Name()") {
+			t.Errorf("%s:\n%s", otherFile, text)
 		}
-		env.CloseBuffer("disk/free_windows.go")
+		env.CloseBuffer(otherFile)
 
 		// From one system's file through the call to the other's.
 		env.OpenFile("disk/free_other.go")
 		env.Rename(env.RegexpSearch("disk/free_other.go", "func (free)"), "room")
-		for _, f := range []string{"disk/disk.go", "disk/free_other.go", "disk/free_windows.go"} {
+		for _, f := range []string{"disk/disk.go", "disk/free_other.go", otherFile} {
 			env.OpenFile(f)
 			if text := env.BufferText(f); strings.Contains(text, "free(") || !strings.Contains(text, "room(") {
 				t.Errorf("%s:\n%s", f, text)
