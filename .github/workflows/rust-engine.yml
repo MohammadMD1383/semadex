@@ -64,31 +64,26 @@ jobs:
           }
           if (-not $dapWorks) {
             # Preinstalled Windows LLVM (e.g. 22.1.3/22.1.4) crashes in lldb-dap.exe with 0xC0000409 (LLVM #193971).
-            # Official LLVM 23.1.7 fixes the crash and uses Python's stable C API (python3.dll).
-            $llvmArchive = Join-Path $env:RUNNER_TEMP 'llvm-23.1.7.tar.zst'
+            # Official LLVM-23.1.7-win64.msi includes LLDB/lldb-dap (clang+llvm tarballs omit lldb), fixes the crash,
+            # and uses Python's stable C API (python3.dll).
+            $llvmMsi = Join-Path $env:RUNNER_TEMP 'LLVM-23.1.7-win64.msi'
             $llvmDir = Join-Path $env:RUNNER_TEMP 'llvm-23.1.7'
-            Invoke-WebRequest -Uri 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/clang%2Bllvm-23.1.7-x86_64-pc-windows-msvc.tar.zst' -OutFile $llvmArchive
-            $llvmHash = (Get-FileHash -Algorithm SHA256 -Path $llvmArchive).Hash.ToLowerInvariant()
-            if ($llvmHash -ne '525654af41500b4ead89a02f1657d23fc1351ffb3950a936155fd19bf77c5322') {
+            Invoke-WebRequest -Uri 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/LLVM-23.1.7-win64.msi' -OutFile $llvmMsi
+            $llvmHash = (Get-FileHash -Algorithm SHA256 -Path $llvmMsi).Hash.ToLowerInvariant()
+            if ($llvmHash -ne 'cd0b22824b56c238f1049d87d62e849469b1cc8e8101b594e1d96d66d12ddbac') {
               Write-Error "llvm sha256 mismatch: $llvmHash"
               exit 1
             }
             New-Item -ItemType Directory -Force -Path $llvmDir | Out-Null
-            $zstd = Get-Command zstd.exe -ErrorAction SilentlyContinue
-            if (-not $zstd) {
-              choco install -y zstandard --no-progress
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/a', $llvmMsi, '/qn', "TARGETDIR=$llvmDir") -Wait -PassThru
+            if ($proc.ExitCode -ne 0) {
+              Write-Error "msiexec /a failed with exit code $($proc.ExitCode)"
+              exit $proc.ExitCode
             }
-            $llvmTar = Join-Path $env:RUNNER_TEMP 'llvm-23.1.7.tar'
-            & zstd -d --long=31 -f $llvmArchive -o $llvmTar
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & tar.exe -xf $llvmTar -C $llvmDir --exclude='*.lib' --exclude='*.a'
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Remove-Item -Force -ErrorAction SilentlyContinue $llvmTar
-            Remove-Item -Force -ErrorAction SilentlyContinue $llvmArchive
+            Remove-Item -Force -ErrorAction SilentlyContinue $llvmMsi
             $dapFound = Get-ChildItem -Path $llvmDir -Filter 'lldb-dap.exe' -Recurse | Select-Object -First 1
             if (-not $dapFound) {
-              Write-Error "lldb-dap.exe not found in extracted LLVM archive"
+              Write-Error "lldb-dap.exe not found in extracted LLVM MSI"
               exit 1
             }
             $llvmBin = $dapFound.DirectoryName
