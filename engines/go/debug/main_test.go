@@ -431,7 +431,10 @@ func TestSession(t *testing.T) {
 		if err := running.Start(); err != nil {
 			t.Fatal(err)
 		}
-		defer running.Process.Kill()
+		defer func() {
+			_ = running.Process.Kill()
+			_ = running.Wait()
+		}()
 		c := begin(t, program, dir, "attach", map[string]any{"pid": running.Process.Pid, "cwd": dir}, map[string]any{"line": 12})
 		stop := c.until("stopped")
 		id, name, line := c.top(stop)
@@ -457,6 +460,8 @@ func TestSession(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			otherPID = 4
 		}
+		// attach() calls os.Chdir(r.Cwd); use t.Chdir so the test process restores cwd before t.TempDir cleanup.
+		t.Chdir(dir)
 		for _, bad := range []struct {
 			pid int
 			why string
