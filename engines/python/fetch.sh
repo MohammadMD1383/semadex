@@ -6,7 +6,7 @@
 set -eu
 cd "$(dirname "$0")"
 debugpy=1.8.23
-if [ "$(cat debugpy/.semadex-stamp 2>/dev/null || true)" != "$debugpy" ]; then
+if [ "$(cat debugpy/.semadex-stamp 2>/dev/null || true)" != "$debugpy-win" ]; then
     rm -rf debugpy
     mkdir debugpy
     curl -fsSL --retry 5 --retry-all-errors -o debugpy/wheel.zip \
@@ -15,10 +15,10 @@ if [ "$(cat debugpy/.semadex-stamp 2>/dev/null || true)" != "$debugpy" ]; then
     [ "${sum%% *}" = 3de923cdca73124a59f380cef34fbfd7c04d1b9640128247551959f85a9c9813 ] || { echo "debugpy is not the one expected" >&2; exit 1; }
     unzip -q debugpy/wheel.zip -d debugpy
     mv "debugpy/debugpy-$debugpy.dist-info/licenses/LICENSE" debugpy/LICENSE
-    # Only for Windows, or for people at a terminal.
+    # Keep Windows attach helpers (.dll, .exe, winappdbg, windows), dropping only MSVC debug symbols.
     attach=debugpy/debugpy/_vendored/pydevd/pydevd_attach_to_process
-    rm -rf debugpy/wheel.zip "debugpy/debugpy-$debugpy.dist-info" "$attach/winappdbg" "$attach/windows" "$attach"/*.pdb "$attach"/*.dll "$attach"/*.exe
-    echo "$debugpy" > debugpy/.semadex-stamp
+    rm -rf debugpy/wheel.zip "debugpy/debugpy-$debugpy.dist-info" "$attach"/*.pdb
+    echo "$debugpy-win" > debugpy/.semadex-stamp
 fi
 # Salsa, which remembers for ty what it has worked out, with salsa.patch.
 salsa=0.29.0
@@ -42,6 +42,7 @@ if [ "$(cat ruff/.semadex-stamp 2>/dev/null || true)" = "$stamp" ]; then
 fi
 rm -rf ruff
 git init -q ruff
+git -C ruff config core.autocrlf false
 git -C ruff fetch -q --depth 1 https://github.com/astral-sh/ruff "$rev"
 git -C ruff checkout -q FETCH_HEAD
 git -C ruff apply ../ruff.patch

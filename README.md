@@ -33,12 +33,18 @@ $ semadex debug start --at 'src/cart.ts:12 if n > 3' -- npx vitest run cart.test
 curl -fsSL https://github.com/MohammadMD1383/semadex/releases/latest/download/install.sh | sh -s -- jvm js
 ```
 
-This puts the program in `~/.local/bin` and adds the plugins named. Languages come and go with
+On Windows (PowerShell):
+
+```powershell
+& ([scriptblock]::Create((irm https://github.com/MohammadMD1383/semadex/releases/latest/download/install.ps1))) jvm js
+```
+
+This puts the program in `~/.local/bin` (`%LOCALAPPDATA%\semadex\bin` on Windows) and adds the plugins named. Languages come and go with
 `semadex plugin install php`, `semadex plugin list` and `semadex plugin remove php`; `install` also
 takes the address or path of an archive or folder. Anyone can write a plugin for another language in a repository of
 their own: `semadex plugin install owner/repository` gets it from there ([how](docs/plugins.md#publishing-a-plugin)).
 [`examples/plugin-cpp`](examples/plugin-cpp) is a sample to copy: C and C++ with clangd. Linux on x86-64 and ARM64, macOS on Apple and Intel
-processors. The tests of all languages run on Linux and on macOS with an Apple processor. No release has been
+processors, and Windows on x86-64. The tests of all languages run on Linux, macOS (Apple silicon), and Windows x64. No release has been
 published yet, so for now build it:
 
 ## Build
@@ -46,6 +52,13 @@ published yet, so for now build it:
 ```sh
 cargo build --release
 scripts/build-engines.sh     # all engines, several minutes each; or one: build-engines.sh js
+```
+
+On Windows (PowerShell):
+
+```powershell
+cargo build --release
+pwsh -File scripts/build-engines.ps1   # all engines, or one: build-engines.ps1 js
 ```
 
 ## MCP

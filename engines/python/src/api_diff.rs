@@ -505,10 +505,17 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Result<Scratch, String> {
-        use std::os::unix::fs::DirBuilderExt;
         let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let dir = std::env::temp_dir().join(format!("semadex-python-{}-{time:x}", std::process::id()));
-        std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        #[cfg(not(unix))]
+        let _ = &mut builder;
+        builder.create(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         Ok(Scratch(dir))
     }
 }
@@ -555,7 +562,7 @@ fn folder(at: &Path, title: String, roots: &[String]) -> Result<Side, String> {
     for e in walk.flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file())) {
         let Some(path) = e.path().strip_prefix(at).ok().and_then(Path::to_str).filter(|p| is_code(p)) else { continue };
         if let Ok(t) = std::fs::read(e.path()) {
-            files.push((path.to_string(), String::from_utf8_lossy(&t).into_owned()));
+            files.push((path.replace('\\', "/"), String::from_utf8_lossy(&t).into_owned()));
         }
     }
     let read = |f: &str| std::fs::read_to_string(at.join(f)).unwrap_or_default();
@@ -665,14 +672,12 @@ fn download(name: &str, version: &str) -> Result<Side, String> {
         return Err(format!("`{name}=={version}` is no version of a package"));
     }
     let to = Scratch::new()?;
-    let has_uv = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("uv").exists()));
-    let mut c = if has_uv {
-        let mut c = Command::new("uv");
+    let mut c = if let Some(uv) = crate::run::on_path("uv") {
+        let mut c = Command::new(uv);
         c.args(["pip", "install", "-q", "--no-config"]);
         c
     } else {
-        let own = std::env::var_os("VIRTUAL_ENV").map(|v| PathBuf::from(v).join("bin/python")).filter(|p| p.exists());
-        let mut c = Command::new(own.unwrap_or_else(|| "python3".into()));
+        let mut c = Command::new(crate::env::python(&to.0));
         c.args(["-m", "pip", "install", "-q", "--disable-pip-version-check", "--no-compile", "--ignore-requires-python"]);
         c
     };
@@ -696,7 +701,12 @@ struct Asked<'a> {
 
 impl Asked<'_> {
     fn side(&self, asked: &str) -> Result<Side, String> {
-        let version = asked.split_once("==").or_else(|| asked.split_once(':').filter(|(n, _)| !n.contains(['/', '\\'])));
+        let version = asked.split_once("==").or_else(|| {
+            asked.split_once(':').filter(|(n, v)| {
+                !n.contains(['/', '\\'])
+                    && !(n.len() == 1 && n.as_bytes()[0].is_ascii_alphabetic() && v.starts_with(['/', '\\']))
+            })
+        });
         if let Some((name, version)) = version {
             return download(name.trim(), version.trim());
         }

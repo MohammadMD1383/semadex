@@ -746,7 +746,7 @@ ARMED = []
 
 
 def in_library(spec):
-    path = "%s/%s" % (spec.GetDirectory() or "", spec.GetFilename() or "")
+    path = ("%s/%s" % (spec.GetDirectory() or "", spec.GetFilename() or "")).replace("\\", "/")
     return not spec.IsValid() or "/library/" in path or path.startswith("/rustc/") or "cargo/registry/" in path
 
 

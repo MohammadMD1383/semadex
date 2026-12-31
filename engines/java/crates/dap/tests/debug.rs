@@ -4944,7 +4944,8 @@ public class Shop {
 fn kotlin_compiler() -> Option<(Vec<PathBuf>, PathBuf)> {
     let cache = match std::env::var_os("GRADLE_USER_HOME") {
         Some(home) => PathBuf::from(home),
-        None => PathBuf::from(std::env::var_os("HOME")?).join(".gradle"),
+        None => PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?)
+            .join(".gradle"),
     };
     let cache = cache.join("caches/modules-2/files-2.1");
     let kotlin = cache.join("org.jetbrains.kotlin");

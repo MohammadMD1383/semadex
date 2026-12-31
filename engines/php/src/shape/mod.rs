@@ -60,7 +60,7 @@ impl Asked {
         }
         for p in plain {
             let p = cwd.join(p);
-            asked.paths.push(p.canonicalize().map_err(|e| format!("{}: {e}; put a pattern in single quotes", p.display()))?);
+            asked.paths.push(crate::process::try_canonical(&p).map_err(|e| format!("{}: {e}; put a pattern in single quotes", p.display()))?);
         }
         Ok(asked)
     }
@@ -770,7 +770,7 @@ pub async fn run(b: &Backend, replaces: bool, args: Vec<String>, cwd: PathBuf) -
         return Err("the engine is stopping".into());
     }
     let root = b.workspace_root().read().clone().unwrap_or_else(|| cwd.clone());
-    let shown = |f: &Path| f.strip_prefix(&root).unwrap_or(f).display().to_string();
+    let shown = |f: &Path| crate::process::slash(f.strip_prefix(&root).unwrap_or(f));
 
     let (mut found, new) = tokio::task::block_in_place(|| -> Result<_, String> {
         for (name, class) in &mut asked.types {

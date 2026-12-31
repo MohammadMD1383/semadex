@@ -80,6 +80,9 @@ impl Checks {
         let text = tsrs_lsproto::json::marshal(&found).map_err(failure)?;
         drop(found);
         let mut out: Value = serde_json::from_str(&text).map_err(|e| failure(e.to_string()))?;
+        if cfg!(windows) {
+            crate::text::normalize_uris(&mut out);
+        }
         let found = refactor::with_checker_of(&service, &name, &context, more)?;
         if let Some(items) = out["items"].as_array_mut() {
             items.extend(found);

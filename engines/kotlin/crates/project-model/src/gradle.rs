@@ -260,10 +260,10 @@ mod tests {
     #[test]
     fn a_build_runs_its_own_wrapper_else_gradle_on_the_path() {
         let root = scratch("wrapper");
-        assert_eq!(launcher(&root), Launcher::OnPath("gradle"));
+        assert_eq!(launcher(&root), Launcher::OnPath(BuildTool::Gradle.program()));
         assert_eq!(
             command(&root, &JavaEnvironment::default()).get_program(),
-            "gradle"
+            BuildTool::Gradle.program()
         );
         std::fs::write(root.join(WRAPPER), "").unwrap();
         make_executable(&root.join(WRAPPER));

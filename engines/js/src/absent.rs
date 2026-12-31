@@ -116,7 +116,7 @@ fn look(root: &Path, dir: &Path) -> Absent {
                 }
                 continue;
             };
-            let Ok(real) = at.canonicalize() else { continue };
+            let Ok(real) = crate::platform::canonical(&at) else { continue };
             if name == "@prisma/client" {
                 let types = real.ancestors().nth(2).map(|d| d.join(".prisma/client/index.d.ts"));
                 out.prisma = types.and_then(|t| std::fs::read_to_string(t).ok()).is_none_or(|t| t.contains("PrismaClient: any"));
@@ -272,15 +272,15 @@ pub fn tell(e: &Engine) {
     }
     let root = e.root();
     let r = Repository::new(root);
-    let shown = |d: &Path| d.join("package.json").strip_prefix(root).unwrap_or(d).display().to_string();
+    let shown = |d: &Path| crate::platform::slash(d.join("package.json").strip_prefix(root).unwrap_or(d));
     let mut by: BTreeMap<String, Vec<&Absent>> = BTreeMap::new();
     for a in all.iter().filter(|a| !a.missing.is_empty()) {
         // A member of a workspace is installed with all others.
         let own = a.dir.strip_prefix(root).ok().filter(|d| !d.as_os_str().is_empty() && !r.is_member(&a.dir));
-        by.entry(own.map(|d| format!("{}:", d.display())).unwrap_or_default()).or_default().push(a);
+        by.entry(own.map(|d| format!("{}:", crate::platform::slash(d))).unwrap_or_default()).or_default().push(a);
     }
     let mut said = Vec::new();
-    let configs: BTreeSet<String> = all.iter().filter_map(|a| Some(a.dir.join(a.config.as_ref()?).strip_prefix(root).ok()?.display().to_string())).collect();
+    let configs: BTreeSet<String> = all.iter().filter_map(|a| Some(crate::platform::slash(a.dir.join(a.config.as_ref()?).strip_prefix(root).ok()?))).collect();
     let prisma = all.iter().any(|a| a.prisma).then(|| "@prisma/client".to_owned());
     let made: Vec<String> = configs.into_iter().chain(prisma).chain(std::mem::take(&mut *GENERATED.lock().unwrap_or_else(|e| e.into_inner()))).collect();
     if !made.is_empty() {

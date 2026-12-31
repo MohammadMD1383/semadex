@@ -153,7 +153,7 @@ fn quoted(t: &str) -> impl DoubleEndedIterator<Item = &str> {
 
 /// The manifest that a text speaks of last.
 fn named_manifest(t: &str) -> Option<PathBuf> {
-    let paths = t.split(['`', '(', ')', ' ', '\n']).filter(|w| w.starts_with('/'));
+    let paths = t.split(['`', '(', ')', ' ', '\n']).filter(|w| Path::new(w).is_absolute());
     let mut found = paths.filter_map(|w| {
         let p = Path::new(w.trim_end_matches([':', ',', '.']));
         let p = if is_manifest(p) { p.to_owned() } else { p.join(NAME) };
@@ -578,7 +578,7 @@ fn about(s: &Said, whole: &str, root: &Path) -> Option<(PathBuf, Problem)> {
         .filter_map(|w| match Path::new(w).strip_prefix(root) {
             // `members = ["a"]`
             Ok(below) => below.to_str(),
-            Err(_) => Some(w).filter(|w| !w.starts_with('/')),
+            Err(_) => Some(w).filter(|w| !Path::new(w).is_absolute()),
         })
         .filter(|w| !w.is_empty())
         .collect();

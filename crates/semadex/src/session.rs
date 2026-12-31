@@ -5,11 +5,11 @@
 
 use crate::error::{Error, Result};
 use crate::lsp::Client;
+use crate::platform::{self, Stamp};
 use crate::plugin::EngineSpec;
 use crate::text;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering::Relaxed;
@@ -17,8 +17,6 @@ use std::time::{Duration, Instant};
 
 /// Documents kept open in an engine. Older ones are closed to free its memory.
 const MAX_OPEN: usize = 32;
-
-type Stamp = (i64, i64, u64, u64);
 
 struct Doc {
     version: i64,
@@ -100,8 +98,7 @@ pub fn walk_all(dir: &Path, keep: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
 }
 
 pub fn stamp(p: &Path) -> Option<Stamp> {
-    let m = std::fs::metadata(p).ok()?;
-    Some((m.mtime(), m.mtime_nsec(), m.len(), m.ino()))
+    platform::stamp(p)
 }
 
 fn read_at_start(spec: &EngineSpec, root: &Path) -> Vec<Option<Stamp>> {
@@ -490,7 +487,7 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, "build\n").unwrap();
         }
-        let shown: Vec<String> = followed(root, &spec).iter().map(|p| p.strip_prefix(root).unwrap().display().to_string()).collect();
+        let shown: Vec<String> = followed(root, &spec).iter().map(|p| platform::slash(p.strip_prefix(root).unwrap())).collect();
         assert_eq!(shown, ["a/A.kt", "a/build/generated/x/B.java", "a/build/generated/x/C.kt", "a/pom.xml"]);
     }
 }

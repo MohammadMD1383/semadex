@@ -59,7 +59,7 @@ impl Asked {
         }
         for p in plain {
             let p = cwd.join(p);
-            asked.paths.push(p.canonicalize().map_err(|e| format!("{}: {e}; put a pattern in single quotes", p.display()))?);
+            asked.paths.push(text::canonical(&p).map_err(|e| format!("{}: {e}; put a pattern in single quotes", p.display()))?);
         }
         Ok(asked)
     }
@@ -192,7 +192,7 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
             break;
         }
     }
-    let shown = |f: &Path| f.strip_prefix(e.root()).unwrap_or(f).display().to_string();
+    let shown = |f: &Path| text::relative(e.root(), f);
     let count = |v: &Value| v["matches"].as_array().map_or(0, Vec::len);
     readings.sort_by_key(|(_, v)| std::cmp::Reverse(count(v)));
     if readings.len() > 1 {

@@ -70,8 +70,8 @@ fn written(config: &Path, version: Option<u32>) -> Vec<(PathBuf, Value)> {
     let region = Region::new(64 << 10);
     let _scope = region.enter();
     // As the file is, not as `compat` has it.
-    let host = Host { fs: disk(), dir: config.parent().unwrap_or(config).to_string_lossy().into_owned() };
-    let (parsed, errors) = tsrs_tsoptions::get_parsed_command_line_of_config_file(&config.to_string_lossy(), None, None, &host, None);
+    let host = Host { fs: disk(), dir: crate::platform::slash(config.parent().unwrap_or(config)) };
+    let (parsed, errors) = tsrs_tsoptions::get_parsed_command_line_of_config_file(&crate::platform::slash(config), None, None, &host, None);
     let of_syntax = parsed.iter().filter_map(|p| p.config_file).flat_map(|f| f.source_file.diagnostics());
     let all = errors.iter().chain(of_syntax).chain(parsed.iter().flat_map(|p| &p.errors));
     let mut out: Vec<_> = all.filter_map(|d| shown(d, config, version)).collect();

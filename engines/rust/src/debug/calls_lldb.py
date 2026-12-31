@@ -143,12 +143,12 @@ class SemadexLldb:
 
     def call(self, address, scalars, returned, t):
         kinds = [k if k in "fm" else "i" for _, _, k in returned]
-        of = {"i": "unsigned long", "f": "double"}
+        of = {"i": "unsigned long long", "f": "double"}
         before, how = "", ""
         if not returned:
             gives = "void"
         elif kinds == ["m"]:
-            before = "struct semadex_r { unsigned long w[%d]; }; " % max(3, (returned[0][1] + 7) // 8)
+            before = "struct semadex_r { unsigned long long w[%d]; }; " % max(3, (returned[0][1] + 7) // 8)
             gives = "semadex_r"
         elif len(returned) == 1:
             gives = "float" if kinds == ["f"] and returned[0][1] == 4 else of[kinds[0]]
@@ -160,10 +160,10 @@ class SemadexLldb:
                 how = " __attribute__((swiftcall))"
         takes, given = [], []
         for kind, size, number_ in scalars:
-            takes.append(("float" if size == 4 else "double") if kind == "f" else "unsigned long")
-            given.append("(%s)%s" % (takes[-1], repr(float(number_)) if kind == "f" else "%dUL" % (number_ % (1 << 64))))
+            takes.append(("float" if size == 4 else "double") if kind == "f" else "unsigned long long")
+            given.append("(%s)%s" % (takes[-1], repr(float(number_)) if kind == "f" else "%dULL" % (number_ % (1 << 64))))
         try:
-            got = self.run("%s((%s%s (*)(%s))%dUL)(%s)" % (before, gives, how, ", ".join(takes), address, ", ".join(given)))
+            got = self.run("%s((%s%s (*)(%s))%dULL)(%s)" % (before, gives, how, ", ".join(takes), address, ", ".join(given)))
         except SemadexRefused as e:
             if "interrupted" in str(e) or "signal" in str(e) or "crashed" in str(e):
                 raise SemadexRefused("the function panicked or crashed; the program is back where it stopped") from None

@@ -10,6 +10,7 @@ if [ "$(cat phpantom/.semadex-stamp 2>/dev/null || true)" = "$stamp" ]; then
 fi
 rm -rf phpantom
 git init -q phpantom
+git -C phpantom config core.autocrlf false
 git -C phpantom fetch -q --depth 1 https://github.com/PHPantom-dev/phpantom_lsp "$rev"
 git -C phpantom checkout -q FETCH_HEAD
 git -C phpantom apply ../phpantom.patch

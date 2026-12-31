@@ -17,8 +17,6 @@ use source_map::SourceMap;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
-use std::os::unix::fs::DirBuilderExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -165,6 +163,7 @@ struct Adapter {
     seq: i64,
     launch: Value,
     child: Option<u32>,
+    job: Option<crate::platform::Job>,
     /// The process attached to, and whether its inspector was opened for us.
     guest: Option<(i32, bool)>,
     dir: PathBuf,
@@ -201,6 +200,7 @@ pub fn serve() {
         seq: 0,
         launch: Value::Null,
         child: None,
+        job: None,
         guest: None,
         dir: PathBuf::new(),
         logs: 0,
@@ -235,8 +235,7 @@ pub fn serve() {
 
 /// The file a script URL names.
 fn path_of(url: &str) -> Option<PathBuf> {
-    let p = url.strip_prefix("file://").map(|u| source_map::percent(u.split(['?', '#']).next().unwrap_or(u)));
-    p.or_else(|| url.starts_with('/').then(|| url.to_owned())).map(PathBuf::from)
+    crate::v8::file(url)
 }
 
 fn number(v: &Value) -> u32 {
@@ -365,7 +364,7 @@ impl Adapter {
                 let frames = &self.processes.get(process).ok_or("no such process")?.frames;
                 let list: Vec<Value> = frames.iter().enumerate().map(|(i, f)| {
                     let mut o = json!({"id": process * 1000 + i + 1, "name": f.name, "line": f.line + 1, "column": f.column + 1});
-                    if f.source.starts_with('/') {
+                    if Path::new(&f.source).is_absolute() {
                         o["source"] = json!({"path": f.source});
                     } else if !f.source.is_empty() {
                         o["source"] = json!({"name": f.source});
@@ -420,7 +419,10 @@ impl Adapter {
         // The name is not known to others before the folder is there, and closed to them.
         let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         self.dir = std::env::temp_dir().join(format!("semadex-debug-{}-{time:x}", std::process::id()));
-        std::fs::DirBuilder::new().mode(0o700).create(&self.dir)?;
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&self.dir)?;
+        #[cfg(not(unix))]
+        std::fs::create_dir(&self.dir)?;
         let boot = self.dir.join("boot.cjs");
         std::fs::write(&boot, BOOT.replace("SETUP", SETUP.trim_end()))?;
         let words: Vec<&str> = self.launch["command"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -434,7 +436,7 @@ impl Adapter {
             c.args(b.args);
             c
         } else {
-            let mut c = Command::new(words[0]);
+            let mut c = crate::platform::command(words[0]);
             c.args(&words[1..]);
             c
         };
@@ -443,21 +445,43 @@ impl Adapter {
             c.current_dir(d);
         }
         if let Some(env) = self.launch["env"].as_object() {
-            c.env_clear().envs(env.iter().filter_map(|(k, v)| Some((k, v.as_str()?))));
+            c.env_clear();
+            #[cfg(windows)]
+            for key in [
+                "SystemRoot", "WINDIR", "ComSpec", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "ProgramFiles",
+                "ProgramFiles(x86)", "CommonProgramFiles", "OS",
+            ] {
+                if !env.keys().any(|k| k.eq_ignore_ascii_case(key))
+                    && let Some(val) = std::env::var_os(key)
+                {
+                    c.env(key, val);
+                }
+            }
+            c.envs(env.iter().filter_map(|(k, v)| Some((k, v.as_str()?))));
         }
         let mut before = self.launch["env"]["NODE_OPTIONS"].as_str().unwrap_or("").to_owned();
         if !before.contains(".pnp.cjs") && let Some(o) = self.launch["cwd"].as_str().and_then(|d| crate::pnp::node_options(Path::new(d))) {
             before = format!("{o} {before}");
         }
         // Deno may not read our file, nor write where it listens. It knows Node's option, and says it.
-        let deno = Path::new(words[0]).file_name().is_some_and(|n| n == "deno");
-        let ours = if deno { "--inspect-brk=127.0.0.1:0".to_owned() } else { format!("--require \"{}\"", boot.display()) };
+        let deno = Path::new(words[0]).file_stem().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("deno"));
+        let ours = if deno {
+            "--inspect-brk=127.0.0.1:0".to_owned()
+        } else {
+            format!("--require \"{}\"", crate::platform::node_options_path(&boot))
+        };
         c.env("NODE_OPTIONS", format!("{before} {ours}").trim());
         // Bun's own way to load something first.
         c.env("BUN_INSPECT_PRELOAD", &boot);
         c.env("SEMADEX_DEBUG", &self.dir);
         // Its own group, so that all it started can be ended with it.
-        let mut child = c.process_group(0).spawn()?;
+        crate::platform::isolate(&mut c);
+        let job = crate::platform::Job::new();
+        let mut child = c.spawn()?;
+        if let Some(j) = &job {
+            j.assign(&child);
+        }
+        self.job = job;
         self.child = Some(child.id());
         let (out, err) = (child.stdout.take(), child.stderr.take());
         let readers = [out.map(|o| forward(o, "stdout", None, self.sender.clone())), err.map(|e| forward(e, "stderr", if self.browsing { Some(DEVTOOLS) } else { deno.then_some(LISTENING) }, self.sender.clone()))];
@@ -522,10 +546,16 @@ impl Adapter {
 
     fn kill(&mut self) {
         self.let_go();
+        if let Some(j) = self.job.take() {
+            j.terminate();
+        }
+        #[cfg(unix)]
         if let Some(pid) = self.child.take() {
             // SAFETY: a signal to a process group we made; if it is gone, nothing happens.
             unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
         }
+        #[cfg(not(unix))]
+        let _ = self.child.take();
         if !self.dir.as_os_str().is_empty() {
             // A browser that is just ending may still write to its profile.
             for _ in 0..20 {
@@ -1125,7 +1155,7 @@ impl Adapter {
                 let e = &p["exceptionDetails"];
                 let text = e["exception"]["description"].as_str().map_or_else(|| self.shown(i, &e["exception"]), |d| d.lines().take_while(|l| !l.trim_start().starts_with("at ")).collect::<Vec<_>>().join("\n"));
                 let frames = e["stackTrace"]["callFrames"].as_array().cloned().unwrap_or_default();
-                let at = frames.iter().map(|f| self.original(i, f)).find(|(file, ..)| file.starts_with('/') && !file.contains("/node_modules/"));
+                let at = frames.iter().map(|f| self.original(i, f)).find(|(file, ..)| Path::new(file).is_absolute() && !file.replace('\\', "/").contains("/node_modules/"));
                 let at = at.map_or_else(String::new, |(file, line, _)| format!(" at {file}:{}", line + 1));
                 self.told(&format!("{} {text}{at}", e["text"].as_str().filter(|t| !t.is_empty()).unwrap_or("Uncaught")));
             }
@@ -1602,9 +1632,17 @@ fn forward(r: impl std::io::Read + Send + 'static, category: &'static str, says:
 
 /// `require` names files by their path, `import` by a URL with maybe a query.
 fn url_regex(p: &Path) -> String {
-    let path = escaped(&p.display().to_string());
-    // Node leaves some signs in a URL as they are that others write as `%5B`.
-    format!("^((file:\\/\\/)?{path}|{}(\\?.*)?)$", escaped(&crate::text::uri(p)))
+    let clean = crate::platform::normalize_path(p.to_path_buf());
+    let path = escaped(&clean.display().to_string());
+    let uri = escaped(&crate::text::uri(&clean));
+    if cfg!(windows) {
+        let slash = escaped(&crate::platform::slash(&clean));
+        // On Windows, V8 may report C:\..., C:/..., or file:///C:/... (with either drive case).
+        format!("^(({path}|{slash}|file:\\/\\/\\/{slash})|{uri}(\\?.*)?)$")
+    } else {
+        // Node leaves some signs in a URL as they are that others write as `%5B`.
+        format!("^((file:\\/\\/)?{path}|{uri}(\\?.*)?)$")
+    }
 }
 
 fn escaped(s: &str) -> String {

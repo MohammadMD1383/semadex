@@ -51,6 +51,8 @@ impl Adapter {
     fn with(lib: &str, lldb: bool) -> Adapter {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
+        #[cfg(windows)]
+        let root = root.to_str().and_then(|s| s.strip_prefix(r"\\?\")).map(PathBuf::from).unwrap_or(root);
         std::fs::create_dir(root.join("src")).unwrap();
         std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"shop\"\nversion = \"0.1.0\"\nedition = \"2024\"\n").unwrap();
         std::fs::write(root.join("src/lib.rs"), lib).unwrap();
@@ -60,8 +62,8 @@ impl Adapter {
         )
         .unwrap();
         let mut c = Command::new(env!("CARGO_BIN_EXE_rust-engine"));
-        if cfg!(target_os = "macos") {
-            // There it finds LLDB by itself, and nothing else.
+        if cfg!(target_os = "macos") || cfg!(windows) {
+            // There it finds LLDB by itself.
         } else if lldb && std::env::var_os("SEMADEX_LLDB").is_none() {
             let found =
                 ["/usr/bin/lldb-dap", "/usr/bin/lldb-dap-18", "/usr/bin/lldb-dap-19", "/usr/bin/lldb-dap-20", "/usr/bin/lldb-dap-21"]
@@ -129,21 +131,62 @@ impl Adapter {
         }
     }
 
+    fn wait_initialized(&mut self, request: i64) {
+        if let Some(i) = self.events.iter().position(|e| e["event"] == json!("initialized")) {
+            self.events.remove(i);
+            return;
+        }
+        loop {
+            let m = self.read();
+            if m["type"] == json!("response") && m["request_seq"] == json!(request) {
+                assert_eq!(m["success"], json!(true), "request {request} failed before initialized: {m}");
+                continue;
+            }
+            if m["event"] == json!("initialized") {
+                return;
+            }
+            self.events.push(m);
+        }
+    }
+
     fn start(&mut self, command: &[&str], breakpoints: Value) {
         self.start_with(command, &[("src/lib.rs", breakpoints)]);
     }
 
     fn start_with(&mut self, command: &[&str], breakpoints: &[(&str, Value)]) {
         self.ask("initialize", json!({}));
-        let launch = json!({"command": command, "cwd": self.root, "env": {"PATH": std::env::var("PATH").unwrap(), "HOME": std::env::var("HOME").unwrap()}});
+        let mut env = serde_json::Map::new();
+        for key in [
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "SYSTEMROOT",
+            "SYSTEMDRIVE",
+            "WINDIR",
+            "COMSPEC",
+            "PATHEXT",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
+            "COMMONPROGRAMFILES",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "TEMP",
+            "TMP",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+        ] {
+            if let Ok(v) = std::env::var(key) {
+                env.insert(key.into(), json!(v));
+            }
+        }
+        let launch = json!({"command": command, "cwd": self.root, "env": env});
         let launched = self.send("launch", launch);
-        self.event("initialized");
+        self.wait_initialized(launched);
         for (file, at) in breakpoints {
             self.ask("setBreakpoints", json!({"source": {"path": self.root.join(file)}, "breakpoints": at}));
         }
         self.ask("setExceptionBreakpoints", json!({"filters": ["panic"]}));
         self.ask("configurationDone", json!({}));
-        let _ = launched;
     }
 
     /// Function, line and variables of where it stopped.
@@ -171,13 +214,19 @@ fn not_forever(pid: u32) {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(240));
         eprintln!("process {pid} took too long");
+        #[cfg(unix)]
         let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+        #[cfg(windows)]
+        let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).status();
     });
 }
 
 impl Drop for Adapter {
     fn drop(&mut self) {
-        self.send("disconnect", json!({}));
+        self.seq += 1;
+        let b = json!({"seq": self.seq, "type": "request", "command": "disconnect", "arguments": {}}).to_string();
+        let _ = write!(self.stdin, "Content-Length: {}\r\n\r\n{b}", b.len());
+        let _ = self.stdin.flush();
         let _ = self.child.wait();
     }
 }
@@ -213,7 +262,8 @@ fn stops_and_panics(lldb: bool) {
     a.ask("continue", json!({"threadId": thread}));
     let s = a.event("stopped");
     assert_eq!(s["reason"], json!("exception"));
-    assert!(s["text"].as_str().unwrap().starts_with("src/lib.rs:23:9: assertion `left == right` failed\n  left: 5\n right: 6"), "{s}");
+    let text = s["text"].as_str().unwrap().replace('\\', "/");
+    assert!(text.starts_with("src/lib.rs:23:9: assertion `left == right` failed\n  left: 5\n right: 6"), "{s}");
     let (function, line, _) = a.place(&s["threadId"]);
     assert_eq!((function.as_str(), line), ("shop::tests::sums", 23));
 }
@@ -226,8 +276,8 @@ fn a_program_gets_its_arguments_and_gives_its_exit_code() {
         assert_eq!(a.event("exited")["exitCode"], json!(3));
         let (out, err) = (a.output("stdout"), a.output("stderr"));
         assert!(out.contains("Some(\"one two\")"), "lldb: {lldb}, {out:?}");
-        // GDB passes both on as one. On macOS it is always LLDB.
-        let both = if lldb || cfg!(target_os = "macos") { &err } else { &out };
+        // GDB passes both on as one. On macOS/Windows it is LLDB.
+        let both = if lldb || cfg!(target_os = "macos") || cfg!(windows) { &err } else { &out };
         assert!(both.contains("colors: false"), "lldb: {lldb}, {out:?} {err:?}");
     }
 }
@@ -346,19 +396,19 @@ fn a_running_program_is_joined_and_let_go() {
             println!(\"{n}\");\n        std::thread::sleep(std::time::Duration::from_millis(10));\n    }\n}\n";
         std::fs::write(a.root.join("src/main.rs"), main).unwrap();
         assert!(Command::new("cargo").args(["build", "-q"]).current_dir(&a.root).status().unwrap().success());
-        let mut p = Command::new(a.root.join("target/debug/shop")).stdout(Stdio::piped()).spawn().unwrap();
+        let shop = a.root.join(format!("target/debug/shop{}", std::env::consts::EXE_SUFFIX));
+        let mut p = Command::new(shop).stdout(Stdio::piped()).spawn().unwrap();
         not_forever(p.id());
         let mut said = BufReader::new(p.stdout.take().unwrap()).lines().map(|l| l.unwrap().parse::<u32>().unwrap());
         assert_eq!(said.next(), Some(1));
 
         a.ask("initialize", json!({}));
         let attached = a.send("attach", json!({"pid": p.id(), "cwd": a.root}));
-        a.event("initialized");
+        a.wait_initialized(attached);
         let source = json!({"path": a.root.join("src/lib.rs")});
         a.ask("setBreakpoints", json!({"source": source, "breakpoints": [{"line": 3}]}));
         a.ask("setExceptionBreakpoints", json!({"filters": ["panic"]}));
         a.ask("configurationDone", json!({}));
-        let _ = attached;
         let s = a.event("stopped");
         assert_eq!(s["reason"], json!("breakpoint"), "{s}");
         let (function, line, v) = a.place(&s["threadId"]);

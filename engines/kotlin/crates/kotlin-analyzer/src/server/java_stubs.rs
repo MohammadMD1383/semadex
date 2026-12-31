@@ -130,6 +130,33 @@ fn file_stubs(snapshot: &Snapshot, file: FileId) -> Cancellable<Option<FileStubs
     }))
 }
 
+/// Maps an absolute path to a relative path under the stubs directory, preserving Windows drive
+/// letters and UNC shares while keeping Unix `/home/me/app` as `home/me/app`. Matches
+/// `java-analyzer`'s `kotlin_stubs::stub_rel_path`.
+pub(crate) fn stub_rel_path(path: &Path) -> PathBuf {
+    use std::path::Prefix;
+
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                    out.push((drive as char).to_ascii_lowercase().to_string());
+                }
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                    out.push("unc");
+                    out.push(server);
+                    out.push(share);
+                }
+                _ => {}
+            },
+            Component::Normal(part) => out.push(part),
+            Component::RootDir | Component::CurDir | Component::ParentDir => {}
+        }
+    }
+    out
+}
+
 /// `home/me/app/src/main` for `/home/me/app/src/main/kotlin/a/B.kt`; the
 /// folder of the nearest build file and `src/main` for a file laid out
 /// another way. `None` for a source set that isn't compiled for the JVM.
@@ -148,10 +175,7 @@ fn source_set_folder(path: &Path) -> Option<PathBuf> {
         "androidNative",
         "web",
     ];
-    let inner: PathBuf = path
-        .components()
-        .filter(|component| matches!(component, Component::Normal(_)))
-        .collect();
+    let inner = stub_rel_path(path);
     let mut found = None;
     for folder in inner.ancestors().skip(1) {
         let in_src = folder
@@ -190,10 +214,7 @@ fn source_set_folder(path: &Path) -> Option<PathBuf> {
             .any(|name| folder.join(name).is_file())
     });
     let module = module.or(path.parent())?;
-    let module: PathBuf = module
-        .components()
-        .filter(|component| matches!(component, Component::Normal(_)))
-        .collect();
+    let module = stub_rel_path(module);
     Some(module.join("src").join("main"))
 }
 
@@ -291,7 +312,8 @@ mod tests {
     #[test]
     fn a_stub_goes_to_the_source_set_of_its_file() {
         let folder = |path: &str| {
-            source_set_folder(Path::new(path)).map(|folder| folder.display().to_string())
+            source_set_folder(Path::new(path))
+                .map(|folder| folder.display().to_string().replace('\\', "/"))
         };
         assert_eq!(
             folder("/w/app/src/main/kotlin/a/B.kt").as_deref(),

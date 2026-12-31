@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 const READER: &str = include_str!("verify.cjs");
 
 fn shown(root: &Path, f: &Path) -> String {
-    f.strip_prefix(root).unwrap_or(f).display().to_string()
+    crate::platform::slash(f.strip_prefix(root).unwrap_or(f))
 }
 
 /// Whether the nearest `package.json` says that its files are modules.
@@ -37,7 +37,7 @@ fn is_for_a_bundler(file: &Path, source: &str) -> bool {
 
 /// Problems that the compiler of a package prints.
 fn compiled(root: &Path, dir: &Path) -> Result<Vec<Value>, String> {
-    let bin = dir.ancestors().take_while(|d| d.starts_with(root)).map(|d| d.join("node_modules/.bin/tsc")).find(|t| t.exists());
+    let bin = dir.ancestors().take_while(|d| d.starts_with(root)).find_map(|d| crate::platform::existing_bin(&d.join("node_modules/.bin/tsc")));
     let Some(bin) = bin else { return Err(String::new()) };
     let out = Command::new(bin).args(["--build", "--noEmit", "--pretty", "false"]).current_dir(dir).stdin(Stdio::null()).output().map_err(|e| format!("tsc: {e}"))?;
     let said = String::from_utf8_lossy(&out.stdout).into_owned();

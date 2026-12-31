@@ -837,7 +837,7 @@ impl Mover<'_> {
                             Some(p) => vec![p],
                             None => vec![base.join(format!("{name}.rs")), base.join(&name).join("mod.rs")],
                         };
-                        out.extend(all.into_iter().find(|p| exists(p)).map(|p| (p.canonicalize().unwrap_or(p), c)));
+                        out.extend(all.into_iter().find(|p| exists(p)).map(|p| (crate::text::canonical(&p).unwrap_or(p), c)));
                     }
                 }
             }
@@ -1830,7 +1830,7 @@ fn target_file(m: &mut Mover, from: &Module, root: &Path, to: &str) -> Result<Pa
     let to = to.trim();
     if to.ends_with(".rs") {
         let target = root.join(to);
-        return Ok(target.canonicalize().unwrap_or(target));
+        return Ok(crate::text::canonical(&target).unwrap_or(target));
     }
     let path: Vec<String> = to.split("::").map(str::to_owned).collect();
     let good = path.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || c == '_'));
@@ -1855,7 +1855,7 @@ fn target_file(m: &mut Mover, from: &Module, root: &Path, to: &str) -> Result<Pa
 fn holder(m: &mut Mover, file: &Path, from: &Module, dir: &Path) -> Option<(PathBuf, Module)> {
     let candidates = [from.krate.clone(), dir.join("mod.rs"), dir.with_extension("rs"), file.to_owned()];
     candidates.into_iter().filter(|c| m.p.exists(c)).collect::<Vec<_>>().into_iter().find_map(|c| {
-        let c = c.canonicalize().unwrap_or(c);
+        let c = crate::text::canonical(&c).unwrap_or(c);
         let p = m.module(&c)?;
         (p.krate == from.krate && folder(&c, p.path.is_empty() || c.ends_with("mod.rs")) == dir).then_some((c, p))
     })

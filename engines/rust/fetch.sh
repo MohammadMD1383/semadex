@@ -10,6 +10,7 @@ get() { # folder, repository, commit
     fi
     rm -rf "$1"
     git init -q "$1"
+    git -C "$1" config core.autocrlf false
     git -C "$1" fetch -q --depth 1 "https://github.com/$2" "$3"
     git -C "$1" checkout -q FETCH_HEAD
     [ ! -f "$1.patch" ] || git -C "$1" apply "../$1.patch"

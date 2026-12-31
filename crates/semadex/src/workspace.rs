@@ -134,17 +134,17 @@ impl Workspace {
         if !p.starts_with(&self.root) {
             return p;
         }
-        p.canonicalize().ok().filter(|r| r.starts_with(&self.root)).unwrap_or(p)
+        crate::platform::canonical(&p).ok().filter(|r| r.starts_with(&self.root)).unwrap_or(p)
     }
 
     pub fn shown(&self, p: &Path) -> String {
-        p.strip_prefix(&self.root).unwrap_or(p).display().to_string()
+        crate::platform::slash(p.strip_prefix(&self.root).unwrap_or(p))
     }
 
     pub fn resolve_path(&self, given: &str, cwd: &Path) -> Result<PathBuf> {
         let g = Path::new(given);
         let tries = if g.is_absolute() { vec![g.to_owned()] } else { vec![cwd.join(g), self.root.join(g)] };
-        let found = tries.iter().find_map(|t| t.canonicalize().ok().filter(|c| c.is_file()));
+        let found = tries.iter().find_map(|t| crate::platform::canonical(t).ok().filter(|c| c.is_file()));
         let path = found.ok_or_else(|| Error::not_found(format!("no such file: {given}")))?;
         // What is asked here would be answered for the files of this one.
         match crate::worktrees::inside(&self.root).into_iter().filter(|w| path.starts_with(w)).max() {
@@ -567,7 +567,7 @@ impl Workspace {
     /// The tasks of a plugin that run in a folder, and not in the whole project.
     fn own_tasks(&self, p: &Plugin, dir: &Path) -> Vec<TaskSpec> {
         // `./gradlew` is only where it lies.
-        let is_there = |t: &TaskSpec| t.command.first().is_none_or(|c| !c.starts_with("./") || dir.join(c).exists());
+        let is_there = |t: &TaskSpec| t.command.first().is_none_or(|c| !c.starts_with("./") || crate::platform::existing_program(&dir.join(c)).is_some());
         self.tasks_in(dir).into_iter().filter(|t| t.plugin == p.id && t.engine.is_none() && t.core.is_none() && is_there(t)).collect()
     }
 
@@ -1460,6 +1460,11 @@ impl SymbolQuery {
             None => (given, None),
         };
         // A leading `\\` is how PHP writes a full name.
+        if crate::platform::has_drive_prefix(head) {
+            return Err(Error::usage(format!(
+                "`{given}` is not a position or a symbol; write file:line:column, file:line:name, Type or Type#member"
+            )));
+        }
         let head = head.strip_prefix('\\').unwrap_or(head).replace("::", ".");
         let path: Vec<String> = head.split(['.', '\\', '#']).map(|s| s.trim().to_owned()).collect();
         if path.iter().any(|s| s.is_empty() || s.contains(['/', ' '])) {
@@ -1635,7 +1640,7 @@ mod tests {
     #[test]
     fn core_tasks_find_files_of_every_engine_of_their_plugin() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::platform::canonical(dir.path()).unwrap();
         std::fs::write(root.join("A.kt"), "fun main() {}\n").unwrap();
         let mut ws = Workspace::new(root.clone(), None);
         let plugins_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");

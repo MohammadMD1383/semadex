@@ -521,7 +521,8 @@ impl Room<'_> {
         if !o.is_ok_and(|o| o.status.success()) {
             return Err(failure(format!("the files of {commit} can't be written to {}", at.display())));
         }
-        let below = self.root.canonicalize().ok().and_then(|r| r.strip_prefix(&top).map(Path::to_owned).ok()).unwrap_or_default();
+        let top_canon = crate::text::canonical(Path::new(&top)).unwrap_or_else(|_| PathBuf::from(&top));
+        let below = crate::text::canonical(&self.root).ok().and_then(|r| r.strip_prefix(&top_canon).map(Path::to_owned).ok()).unwrap_or_default();
         let own = at.join(below);
         let lock = own.join("Cargo.lock");
         if !lock.exists() {

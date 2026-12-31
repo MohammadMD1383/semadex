@@ -23,14 +23,10 @@ pub fn prepare(
 ) -> anyhow::Result<JavaCommand> {
     let (program, args) = words.split_first().context("the command is empty")?;
     let agent = format!("-agentlib:jdwp=transport=dt_socket,server=n,suspend=y,address={address}");
-    let name = Path::new(program).file_name().unwrap_or_default();
-    let name = name.to_string_lossy().trim_end_matches(".exe").to_owned();
+    let name = command_stem(program);
     // `./gradlew` is next to the caller, not to this program.
     let given = Path::new(program);
-    let program = match given.components().count() > 1 && given.is_relative() {
-        true => cwd.join(given),
-        false => given.to_owned(),
-    };
+    let program = resolve_program(given, cwd, env);
     let mut command = Command::new(program);
     command.current_dir(cwd);
     // Exactly the caller's environment.
@@ -44,7 +40,7 @@ pub fn prepare(
         };
     }
     let mut also = |key: &str, more: &str| {
-        let old = env.get(key).cloned().flatten().unwrap_or_default();
+        let old = env_value(env, key).unwrap_or_default();
         command.env(key, format!("{old} {more}").trim_start());
     };
     let mut arg_file = None;
@@ -88,19 +84,129 @@ pub fn prepare(
     Ok(JavaCommand { command, arg_file })
 }
 
-/// A shell script that passes `JAVA_OPTS` to Java.
+fn command_stem(program: &str) -> String {
+    let lower = Path::new(program)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    for suffix in [".exe", ".cmd", ".bat"] {
+        if let Some(stem) = lower.strip_suffix(suffix) {
+            return stem.to_owned();
+        }
+    }
+    lower
+}
+
+fn env_value(env: &HashMap<String, Option<String>>, key: &str) -> Option<String> {
+    if let Some(value) = env.get(key) {
+        return value.clone();
+    }
+    if cfg!(windows) {
+        if let Some((_, value)) = env.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+            return value.clone();
+        }
+    }
+    None
+}
+
+fn resolve_program(given: &Path, cwd: &Path, env: &HashMap<String, Option<String>>) -> PathBuf {
+    let base = match given.components().count() > 1 && given.is_relative() {
+        true => cwd.join(given),
+        false => given.to_owned(),
+    };
+    #[cfg(windows)]
+    {
+        if base.components().count() > 1 {
+            if base.is_file() || base.extension().is_some() {
+                return base;
+            }
+            for ext in ["exe", "cmd", "bat"] {
+                let candidate = base.with_extension(ext);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+            return base;
+        }
+        if base.extension().is_none() {
+            let path = env_value(env, "PATH").or_else(|| std::env::var("PATH").ok());
+            let pathext = env_value(env, "PATHEXT")
+                .or_else(|| std::env::var("PATHEXT").ok())
+                .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_owned());
+            let exts: Vec<&str> = pathext
+                .split(';')
+                .map(str::trim)
+                .filter(|ext| !ext.is_empty())
+                .collect();
+            if let Some(path) = path {
+                for dir in std::env::split_paths(&path) {
+                    for ext in &exts {
+                        let candidate =
+                            dir.join(format!("{}{ext}", base.to_string_lossy()));
+                        if candidate.is_file() {
+                            return candidate;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = env;
+    base
+}
+
+/// A shell or batch script that passes `JAVA_OPTS` to Java.
 fn starts_java(program: &Path, cwd: &Path, env: &HashMap<String, Option<String>>) -> bool {
     let found = match program.components().count() > 1 {
-        true => Some(cwd.join(program)),
-        false => env.get("PATH").cloned().flatten().and_then(|path| {
-            let mut all = std::env::split_paths(&path).map(|dir| dir.join(program));
-            all.find(|p| p.is_file())
+        true => {
+            let direct = cwd.join(program);
+            if direct.is_file() {
+                Some(direct)
+            } else if cfg!(windows) && direct.extension().is_none() {
+                ["bat", "cmd"]
+                    .into_iter()
+                    .map(|ext| direct.with_extension(ext))
+                    .find(|p| p.is_file())
+            } else {
+                None
+            }
+        }
+        false => env_value(env, "PATH").and_then(|path| {
+            std::env::split_paths(&path).find_map(|dir| {
+                let direct = dir.join(program);
+                if direct.is_file() {
+                    return Some(direct);
+                }
+                if cfg!(windows) && program.extension().is_none() {
+                    for ext in [".bat", ".cmd"] {
+                        let candidate =
+                            dir.join(format!("{}{ext}", program.to_string_lossy()));
+                        if candidate.is_file() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+                None
+            })
         }),
     };
-    let text = found
-        .and_then(|p| std::fs::read(p).ok())
-        .unwrap_or_default();
-    text.starts_with(b"#!") && String::from_utf8_lossy(&text).contains("$JAVA_OPTS")
+    let Some(found) = found else {
+        return false;
+    };
+    let Ok(text) = std::fs::read(&found) else {
+        return false;
+    };
+    let lossy = String::from_utf8_lossy(&text);
+    if text.starts_with(b"#!") && lossy.contains("$JAVA_OPTS") {
+        return true;
+    }
+    let is_batch = found
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"));
+    is_batch && lossy.contains("%JAVA_OPTS%")
 }
 
 /// Only tests and programs that Gradle starts are debugged, not Gradle itself. Tests run again even
@@ -176,17 +282,23 @@ mod tests {
     fn each_kind_of_command_gets_the_agent_its_own_way() {
         let agent = "-agentlib:jdwp=transport=dt_socket,server=n,suspend=y,address=127.0.0.1:9";
         assert_eq!(
-            line(&["java", "-jar", "a.jar"]).0,
-            ["java", agent, "-jar", "a.jar"]
+            line(&["java", "-jar", "a.jar"]).0[1..],
+            [agent, "-jar", "a.jar"]
+        );
+        assert_eq!(
+            line(&["JAVA.EXE", "-jar", "a.jar"]).0,
+            ["JAVA.EXE", agent, "-jar", "a.jar"]
         );
         let (gradle, _) = line(&["./gradlew", "test"]);
-        assert_eq!(
-            (gradle[0].as_str(), gradle[1].as_str()),
-            ("/p/./gradlew", "--init-script")
-        );
+        assert_eq!(Path::new(&gradle[0]), Path::new("/p").join("./gradlew"));
+        assert_eq!(gradle[1].as_str(), "--init-script");
         assert_eq!(gradle[3], "test");
+        let (gradle_bat, _) = line(&["./gradlew.bat", "test"]);
+        assert_eq!(gradle_bat[1].as_str(), "--init-script");
         let (maven, _) = line(&["mvn", "test"]);
         assert_eq!(maven[1], format!("-Dmaven.surefire.debug={agent}"));
+        let (maven_cmd, _) = line(&["mvnw.cmd", "test"]);
+        assert_eq!(maven_cmd[1], format!("-Dmaven.surefire.debug={agent}"));
         let (_, env) = line(&["sh", "run.sh"]);
         assert_eq!(env[0].1, format!("-Xmx1g {agent}"));
     }

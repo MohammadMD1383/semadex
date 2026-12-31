@@ -1666,8 +1666,8 @@ index fc12002..ea44aea 100644
              let project_root = context.configuration_root();
              let mut roots = vec![];
 +            // Where build tools other than uv say the packages are.
-+            for root in system.env_var("SEMADEX_SOURCE_ROOTS").unwrap_or_default().split(':') {
-+                let root = SystemPathBuf::from(root);
++            for root in std::env::split_paths(&system.env_var("SEMADEX_SOURCE_ROOTS").unwrap_or_default()) {
++                let Ok(root) = SystemPathBuf::from_path_buf(root) else { continue };
 +                if root.is_absolute() && system.is_directory(&root) && !roots.contains(&root) {
 +                    roots.push(root);
 +                }

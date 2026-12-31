@@ -4,6 +4,7 @@ package semadex
 
 import (
 	"maps"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -112,7 +113,13 @@ func Wide() {}
 `
 
 func TestMove(t *testing.T) {
-	WithOptions(options()).Run(t, toMove, func(t *testing.T, env *Env) {
+	otherOS := "windows"
+	if runtime.GOOS == "windows" {
+		otherOS = "linux"
+	}
+	otherMain := "main_" + otherOS + ".go"
+	otherDisk := "store/disk/disk_" + otherOS + ".go"
+	WithOptions(options()).Run(t, strings.ReplaceAll(toMove, "windows", otherOS), func(t *testing.T, env *Env) {
 		env.OpenFile("main.go")
 		move := func(from, to string) (map[string]string, string) {
 			edit, err := env.Editor.Server.WillRenameFiles(env.Ctx, &protocol.RenameFilesParams{Files: []protocol.FileRename{{
@@ -141,7 +148,7 @@ func TestMove(t *testing.T) {
 			{from: "store", to: "internal/shop", want: map[string][]string{
 				"go.mod":              {"example.com/n => ./internal/shop/n"},
 				"main.go":             {`"example.com/m/internal/shop"`, `d "example.com/m/internal/shop/disk"`, "shop.Get(), shop.Up"},
-				"main_windows.go":     {`import store "example.com/m/internal/shop"`, "store.Get()"},
+				otherMain:             {`import store "example.com/m/internal/shop"`, "store.Get()"},
 				"store/store.go":      {"// Package shop keeps", "package shop\n", `"example.com/m/internal/shop/disk"`},
 				"store/other.go":      {"package shop\n"},
 				"store/wide.go":       {"package shop\n"},
@@ -163,13 +170,13 @@ func TestMove(t *testing.T) {
 			}},
 			{from: "store/other.go", to: "store/another.go", want: map[string][]string{}},
 			{from: "store/other.go", to: "store/other_test.go", refused: "undefined: "},
-			{from: "store/disk/disk.go", to: "store/disk/disk_windows.go", refused: "undefined: "},
+			{from: "store/disk/disk.go", to: otherDisk, refused: "undefined: "},
 			{from: "store/store_test.go", to: "check/store_test.go", want: map[string][]string{"store/store_test.go": {"package check_test"}}},
 			{from: "pair/a.go", to: "one/a.go", refused: "import each other"},
 			{from: "store/disk", to: "testdata/disk", refused: "go leaves out"},
 			{from: "nest", to: "nested", want: map[string][]string{"nest/nest.go": {"package nested", `"example.com/m/nested/internal/egg"`}}},
 			{from: "store/wide.go", to: "wide/wide.go", want: map[string][]string{
-				"store/wide.go": {"package wide\n"}, "main_windows.go": {"store.Get(); wide.Wide()", `"example.com/m/wide"`},
+				"store/wide.go": {"package wide\n"}, otherMain: {"store.Get(); wide.Wide()", `"example.com/m/wide"`},
 			}},
 			{from: "store/other.go", to: "text/other.go", refused: "limit"},
 			{from: "store/disk/plain.go", to: "plain/plain.go", want: map[string][]string{

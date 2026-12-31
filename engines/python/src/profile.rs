@@ -89,7 +89,11 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPathBuf) -> Result<(
         return Err(format!("it left nothing to look at:\n{}", last.into_iter().rev().collect::<Vec<_>>().join("\n")));
     }
 
-    let is_own = |f: &str| f.starts_with(root.as_str()) && !f.contains("site-packages") && !f[root.as_str().len()..].contains("/.");
+    let root_norm = normalize_path(root.as_str());
+    let is_own = |f: &str| {
+        let norm = normalize_path(f);
+        norm.starts_with(&root_norm) && !norm.contains("site-packages") && !norm[root_norm.len()..].contains("/.")
+    };
     let (mut own, mut with): (HashMap<Function, f64>, HashMap<Function, f64>) = Default::default();
     let mut lines: BTreeMap<(String, u64, String), f64> = BTreeMap::new();
     let (mut total, mut waited) = (0.0, 0.0);
@@ -166,17 +170,23 @@ pub fn run(db: &ProjectDatabase, args: &[&str], cwd: &SystemPathBuf) -> Result<(
     Ok((is_ok, text.join("\n"), data))
 }
 
+fn normalize_path(path: &str) -> String {
+    let s = path.replace('\\', "/");
+    if cfg!(windows) { s.to_ascii_lowercase() } else { s }
+}
+
 /// Waiting for work, by where Python's own library does it.
 fn waits(f: &Function) -> bool {
-    let file = f.0.rsplit('/').next().unwrap_or("");
+    let file = f.0.rsplit(['/', '\\']).next().unwrap_or("");
     let name = f.2.rsplit('.').next().unwrap_or("");
     matches!((file, name), ("threading.py", "wait" | "join" | "_wait_for_tstate_lock" | "acquire") | ("selectors.py", "select") | ("queue.py", "get") | ("connection.py", "_poll" | "wait" | "_recv") | ("thread.py", "_worker") | ("popen_fork.py", "poll") | ("subprocess.py", "_try_wait"))
 }
 
 /// Without the folders in front of a package that everybody knows.
 fn short(path: &str, cwd: &SystemPath) -> String {
-    for mark in ["/site-packages/", "/lib/python3"] {
-        if let Some((_, rest)) = path.split_once(mark) {
+    let slash = path.replace('\\', "/");
+    for mark in ["/site-packages/", "/lib/python3", "/Lib/"] {
+        if let Some((_, rest)) = slash.split_once(mark) {
             return if mark.starts_with("/lib") { rest.split_once('/').map_or(rest, |(_, r)| r).to_string() } else { rest.to_string() };
         }
     }

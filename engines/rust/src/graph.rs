@@ -36,12 +36,12 @@ impl Asked {
     /// `FILE`, `FILE:LINE` or `FILE:LINE-LINE`.
     fn of(cwd: &Path, written: &str) -> Result<Asked, Value> {
         let whole = cwd.join(written);
-        if let Ok(path) = whole.canonicalize() {
+        if let Ok(path) = crate::text::canonical(&whole) {
             return Ok(Asked { path, lines: None });
         }
         if let Some((file, lines)) = written.rsplit_once(':') {
             let (a, b) = lines.split_once('-').unwrap_or((lines, lines));
-            if let (Ok(a), Ok(b), Ok(path)) = (a.parse(), b.parse(), cwd.join(file).canonicalize()) {
+            if let (Ok(a), Ok(b), Ok(path)) = (a.parse(), b.parse(), crate::text::canonical(&cwd.join(file))) {
                 return Ok(Asked { path, lines: Some((a, b)) });
             }
         }
@@ -948,7 +948,7 @@ struct Affected {
 }
 
 fn shown(e: &Engine, f: &Path) -> String {
-    f.strip_prefix(e.root()).unwrap_or(f).display().to_string()
+    text::relative(e.root(), f)
 }
 
 impl Graph {

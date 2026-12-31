@@ -10,8 +10,7 @@ publish = false
 [dependencies]
 addr2line = { version = "0.27", default-features = false, features = ["loader"] }
 ignore = "0.4"
-libc = "0.2"
-object = { version = "0.41.1", default-features = false, features = ["read_core", "elf", "macho", "std"] }
+object = { version = "0.41.1", default-features = false, features = ["read_core", "elf", "macho", "pe", "std"] }
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 quote = "1.0.47"
 rustc-demangle = "0.1.28"
@@ -21,6 +20,12 @@ serde_json = { version = "1", features = ["preserve_order"] }
 syn = { version = "3.0.10", default-features = false, features = ["full", "visit", "parsing", "printing", "clone-impls"] }
 tempfile = "3"
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 framehop = { version = "0.17", default-features = false, features = ["std"] }

@@ -2358,6 +2358,7 @@ dependencies = [
  "ty_python_semantic",
  "ty_server",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

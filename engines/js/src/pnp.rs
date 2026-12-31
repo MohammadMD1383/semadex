@@ -48,9 +48,7 @@ static CACHE: LazyLock<String> = LazyLock::new(|| format!("{}/yarn", cache_folde
 
 /// Where semadex keeps what it takes from the caches of package managers.
 pub fn cache_folder() -> String {
-    let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|d| d.is_absolute());
-    let cache = cache.or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache"))).unwrap_or_else(std::env::temp_dir);
-    cache.join("semadex").to_string_lossy().into_owned()
+    crate::platform::slash(&crate::platform::cache_dir())
 }
 
 fn plain(p: &Path) -> String {
@@ -62,7 +60,7 @@ fn plain(p: &Path) -> String {
             c => out.push(c),
         }
     }
-    out.to_string_lossy().into_owned()
+    crate::platform::slash(&out)
 }
 
 fn modified(p: &Path) -> Option<SystemTime> {
@@ -240,12 +238,9 @@ impl Map {
         if folder.read_link().is_ok_and(|l| l == store) {
             return;
         }
-        let _ = std::fs::remove_file(folder);
+        let _ = std::fs::remove_dir(folder).or_else(|_| std::fs::remove_file(folder));
         let _ = folder.parent().map(std::fs::create_dir_all);
-        #[cfg(unix)]
-        let _ = std::os::unix::fs::symlink(&store, folder);
-        #[cfg(windows)]
-        let _ = std::os::windows::fs::symlink_dir(&store, folder);
+        let _ = crate::platform::symlink_dir(&store, folder);
     }
 }
 
@@ -338,13 +333,13 @@ pub fn manifests() -> Vec<PathBuf> {
 pub fn node_options(dir: &Path) -> Option<String> {
     let map = dir.ancestors().map(|d| d.join(".pnp.cjs")).find(|p| p.is_file())?;
     let loader = map.with_file_name(".pnp.loader.mjs");
-    let loader = if loader.is_file() { format!(" --experimental-loader \"file://{}\"", loader.display()) } else { String::new() };
-    Some(format!("--require \"{}\"{loader}", map.display()))
+    let loader = if loader.is_file() { format!(" --experimental-loader \"{}\"", crate::text::uri(&loader)) } else { String::new() };
+    Some(format!("--require \"{}\"{loader}", crate::platform::node_options_path(&map)))
 }
 
 /// How to run a program that a package brings, in `dir`.
 pub fn program(root: &Path, dir: &Path, name: &str) -> Option<Command> {
-    let own = dir.ancestors().take_while(|d| d.starts_with(root)).map(|d| d.join("node_modules/.bin").join(name)).find(|p| p.exists());
+    let own = dir.ancestors().take_while(|d| d.starts_with(root)).find_map(|d| crate::platform::existing_bin(&d.join("node_modules/.bin").join(name)));
     if let Some(p) = own {
         return Some(Command::new(p));
     }
@@ -360,7 +355,7 @@ pub fn program(root: &Path, dir: &Path, name: &str) -> Option<Command> {
         (_, true) => true,
         _ => return None,
     };
-    let mut c = Command::new("yarn");
+    let mut c = crate::platform::command("yarn");
     c.arg("run").args(top.then_some("-T")).arg(name);
     Some(c)
 }

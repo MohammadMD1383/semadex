@@ -3,8 +3,10 @@
 
 use crate::error::{Error, Result};
 use crate::plugin::{self, Plugin};
+use crate::{platform, text};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -28,13 +30,32 @@ const SUMS: &str = "SHA256SUMS";
 /// Where an installed plugin came from, in its folder.
 const SOURCE: &str = ".source";
 
-/// `x86_64-linux`, as in the names of the archives.
-fn platform() -> String {
+/// `x86_64-linux` or `x86_64-windows`, as in the names of the archives.
+fn platform_name() -> String {
     format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
 }
 
-fn archive_name(id: &str) -> String {
-    format!("semadex-plugin-{id}-{}.tar.gz", platform())
+fn preferred_ext() -> &'static str {
+    if cfg!(windows) { ".zip" } else { ".tar.gz" }
+}
+
+fn archive_candidates(id: &str) -> Vec<String> {
+    let plat = platform_name();
+    if cfg!(windows) {
+        vec![
+            format!("semadex-plugin-{id}-{plat}.zip"),
+            format!("semadex-plugin-{id}-{plat}.tar.gz"),
+            format!("semadex-plugin-{id}-any.zip"),
+            format!("semadex-plugin-{id}-any.tar.gz"),
+        ]
+    } else {
+        vec![
+            format!("semadex-plugin-{id}-{plat}.tar.gz"),
+            format!("semadex-plugin-{id}-{plat}.zip"),
+            format!("semadex-plugin-{id}-any.tar.gz"),
+            format!("semadex-plugin-{id}-any.zip"),
+        ]
+    }
 }
 
 /// The plugins of this repository, with the files they are for.
@@ -117,7 +138,8 @@ fn source_of(dir: &Path) -> Option<String> {
 /// Installs a plugin over an older one of the same id. One of someone else takes the place of a plugin
 /// that came from elsewhere only with `replace`.
 pub fn install(source: &str, replace: bool, cwd: &Path) -> Result<Value> {
-    let home = plugin::user_dir().ok_or_else(|| Error::usage("neither HOME nor XDG_DATA_HOME is set"))?;
+    let home = plugin::user_dir()
+        .ok_or_else(|| Error::usage("neither XDG_DATA_HOME, LOCALAPPDATA, nor HOME/USERPROFILE is set"))?;
     std::fs::create_dir_all(&home).map_err(|e| Error::io(home.display(), e))?;
     // On the same disk as its final place, and not read as a plugin: the manifest is deeper.
     let work = Scratch::new(&home)?;
@@ -127,7 +149,7 @@ pub fn install(source: &str, replace: bool, cwd: &Path) -> Result<Value> {
     let (mut from, mut unchecked) = (None, None);
     if local.is_dir() {
         // Links are followed, so what is installed doesn't depend on the folder any more.
-        run(Command::new("cp").arg("-RL").arg(local.join(".")).arg(&unpacked))?;
+        copy_dir_all(&local, &unpacked)?;
     } else if local.is_file() {
         unpack(&local, &unpacked)?;
     } else if let Some(r) = Repository::parse(source) {
@@ -169,7 +191,13 @@ pub fn install(source: &str, replace: bool, cwd: &Path) -> Result<Value> {
     let before = std::fs::read_to_string(to.join("plugin.toml")).ok().and_then(|t| plugin::parse(&t, &to).ok());
     // Running engines keep the files they have open.
     if to.exists() {
-        std::fs::rename(&to, work.0.join("old")).map_err(|e| Error::io(to.display(), e))?;
+        std::fs::rename(&to, work.0.join("old")).map_err(|e| {
+            if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied {
+                Error::io(to.display(), format!("{e} (stop semadex before replacing a plugin whose engine is running)"))
+            } else {
+                Error::io(to.display(), e)
+            }
+        })?;
     }
     std::fs::rename(&dir, &to).map_err(|e| Error::io(to.display(), e))?;
     let mut v = json!({"id": new.id, "version": new.version, "dir": to, "replaced": before.map(|p| p.version), "from": from, "unchecked": unchecked});
@@ -186,7 +214,15 @@ pub fn remove(id: &str) -> Result<Value> {
     match found.iter().find(|p| p.id == id) {
         Some(p) if p.dir.parent() == Some(&home) => {
             // Only a link goes when the plugin is one to a folder elsewhere.
-            let gone = if p.dir.is_symlink() { std::fs::remove_file(&p.dir) } else { std::fs::remove_dir_all(&p.dir) };
+            let gone = if p.dir.is_symlink() {
+                if cfg!(windows) {
+                    std::fs::remove_dir(&p.dir).or_else(|_| std::fs::remove_file(&p.dir))
+                } else {
+                    std::fs::remove_file(&p.dir)
+                }
+            } else {
+                std::fs::remove_dir_all(&p.dir)
+            };
             gone.map_err(|e| Error::io(p.dir.display(), e))?;
             Ok(json!({"id": id, "removed": p.dir}))
         }
@@ -207,21 +243,26 @@ fn from_release(id: &str, to: &Path) -> Result<()> {
     download(&format!("{base}/{SUMS}"), &sums)
         .map_err(|e| Error::new(e.kind, format!("no downloads for semadex {}: {}; a checkout can build its plugins with scripts/build-engines.sh", env!("CARGO_PKG_VERSION"), e.message)))?;
     let sums = Sums::read(&sums)?;
-    let name = archive_name(id);
-    if sums.of(&name).is_none() {
-        let have: Vec<&str> = sums.names().filter_map(id_in).collect();
-        let have = if have.is_empty() { format!("none for {}", platform()) } else { have.join(", ") };
+    let Some(name) = archive_candidates(id).into_iter().find(|n| sums.of(n).is_some()) else {
+        let mut have: Vec<&str> = sums.names().filter_map(id_in).collect();
+        have.sort_unstable();
+        have.dedup();
+        let have = if have.is_empty() { format!("none for {}", platform_name()) } else { have.join(", ") };
         return Err(Error::not_found(format!("{base} has no plugin `{id}`; there: {have}")));
-    }
+    };
     download(&format!("{base}/{name}"), to)?;
     sums.compare(&name, to)
 }
 
+fn strip_archive_ext(name: &str) -> Option<&str> {
+    name.strip_suffix(".zip").or_else(|| name.strip_suffix(".tar.gz"))
+}
+
 /// The id in the name of an archive that this system can use.
 fn id_in(archive: &str) -> Option<&str> {
-    let name = archive.strip_prefix("semadex-plugin-")?.strip_suffix(".tar.gz")?;
+    let name = strip_archive_ext(archive.strip_prefix("semadex-plugin-")?)?;
     // For all systems, when it only names programs that are installed already.
-    name.strip_suffix(&platform()).or_else(|| name.strip_suffix("any"))?.strip_suffix('-')
+    name.strip_suffix(&platform_name()).or_else(|| name.strip_suffix("any"))?.strip_suffix('-')
 }
 
 /// The list of checksums of a release, as `sha256sum` writes it.
@@ -234,7 +275,10 @@ impl Sums {
 
     fn entries(&self) -> impl Iterator<Item = (&str, &str)> + Clone {
         // There is a star in front of the name of a file read as binary.
-        self.0.lines().filter_map(|l| l.split_once(' ')).map(|(sum, n)| (sum, n.trim_start().trim_start_matches('*')))
+        self.0
+            .lines()
+            .filter_map(|l| l.trim_end().split_once(' '))
+            .map(|(sum, n)| (sum, n.trim_start().trim_start_matches('*')))
     }
 
     fn names(&self) -> impl Iterator<Item = &str> + Clone {
@@ -315,18 +359,35 @@ impl Repository {
     }
 
     fn choose<'a>(&self, names: impl Iterator<Item = &'a str> + Clone) -> Result<&'a str> {
-        let mut fit: Vec<&str> = names.clone().filter(|n| id_in(n).is_some()).collect();
-        // One made for this system is better than one for all.
-        if let Some(own) = fit.iter().find(|n| n.ends_with(&format!("-{}.tar.gz", platform()))).copied() {
-            let id = id_in(own);
-            fit.retain(|n| *n == own || id_in(n) != id);
+        let plat = platform_name();
+        let pref_ext = preferred_ext();
+        let rank = |n: &str| -> u8 {
+            let native = strip_archive_ext(n).is_some_and(|s| s.ends_with(&format!("-{plat}")));
+            let pref = n.ends_with(pref_ext);
+            match (native, pref) {
+                (true, true) => 0,
+                (true, false) => 1,
+                (false, true) => 2,
+                (false, false) => 3,
+            }
+        };
+        let mut best: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+        for n in names.clone() {
+            let Some(id) = id_in(n) else { continue };
+            match best.get(id) {
+                Some(&prev) if rank(prev) <= rank(n) => {}
+                _ => {
+                    best.insert(id, n);
+                }
+            }
         }
+        let fit: Vec<&str> = best.into_values().collect();
         match fit[..] {
             [one] => Ok(one),
             [] => {
                 let have: Vec<&str> = names.filter(|n| n.starts_with("semadex-plugin-")).collect();
                 let have = if have.is_empty() { "no plugin for semadex".into() } else { have.join(", ") };
-                Err(Error::not_found(format!("the release of {} has nothing for {}; there: {have}", self.name, platform())))
+                Err(Error::not_found(format!("the release of {} has nothing for {}; there: {have}", self.name, plat)))
             }
             _ => Err(Error::usage(format!("the release of {} has several plugins, so give the address of one: {}", self.name, fit.join(", ")))),
         }
@@ -354,7 +415,7 @@ fn check(dir: &Path) -> Result<Plugin> {
     }
     let programs = p.engines.iter().map(|e| &e.command[0]).chain(p.debuggers.iter().map(|d| &d.command[0]));
     for c in programs.map(Path::new).filter(|c| c.starts_with(dir)) {
-        if !c.is_file() {
+        if platform::existing_program(c).is_none() {
             let c = c.strip_prefix(dir).unwrap_or(c);
             return Err(Error::usage(format!("the plugin `{}` lacks its program {}; it may have to be built first", p.id, c.display())));
         }
@@ -363,16 +424,76 @@ fn check(dir: &Path) -> Result<Plugin> {
 }
 
 pub fn download(url: &str, to: &Path) -> Result<()> {
+    if url.starts_with("file://") {
+        let src = text::path_of(url).ok_or_else(|| Error::io(url, "not a local file URI"))?;
+        std::fs::copy(&src, to).map_err(|e| Error::io(url, e))?;
+        return Ok(());
+    }
     // Only these, so a redirect can't lead to a file of this machine.
-    let from = ["file", "http"].iter().find(|s| url.starts_with(&format!("{s}://"))).map_or("=https".into(), |s| format!("={s}"));
+    let from = if url.starts_with("http://") { "=http" } else { "=https" };
     let mut c = Command::new("curl");
-    c.args(["--fail", "--silent", "--show-error", "--location", "--retry", "2", "--connect-timeout", "20", "--proto", &from]);
+    c.args(["--fail", "--silent", "--show-error", "--location", "--retry", "2", "--connect-timeout", "20", "--proto", from]);
     c.args(["--proto-redir", "=https", "--output"]).arg(to).arg("--").arg(url);
+    platform::hide_window(&mut c);
     run(&mut c).map_err(|e| Error::io(url, e.message.trim_start_matches("curl: ").to_owned()))
 }
 
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst).map_err(|e| Error::io(dst.display(), e))?;
+    for entry in std::fs::read_dir(src).map_err(|e| Error::io(src.display(), e))? {
+        let entry = entry.map_err(|e| Error::io(src.display(), e))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        // Follow symlinks so the installed plugin does not depend on the source folder.
+        let meta = std::fs::metadata(&from).map_err(|e| Error::io(from.display(), e))?;
+        if meta.is_dir() {
+            copy_dir_all(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to).map_err(|e| Error::io(to.display(), e))?;
+            #[cfg(unix)]
+            {
+                let _ = std::fs::set_permissions(&to, meta.permissions());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn unpack(archive: &Path, to: &Path) -> Result<()> {
-    run(Command::new("tar").arg("-xzf").arg(archive).arg("-C").arg(to).arg("--no-same-owner"))
+    let mut file = std::fs::File::open(archive).map_err(|e| Error::io(archive.display(), e))?;
+    let mut magic = [0u8; 4];
+    let n = file.read(&mut magic).map_err(|e| Error::io(archive.display(), e))?;
+    file.rewind().map_err(|e| Error::io(archive.display(), e))?;
+    if n >= 4 && (&magic == b"PK\x03\x04" || &magic == b"PK\x05\x06") {
+        let mut zip = zip::ZipArchive::new(file).map_err(|e| Error::internal(format!("zip: {e}")))?;
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i).map_err(|e| Error::internal(format!("zip: {e}")))?;
+            let Some(rel) = entry.enclosed_name() else {
+                return Err(Error::internal(format!("zip: unsafe path `{}`", entry.name())));
+            };
+            let out = to.join(rel);
+            if entry.is_dir() {
+                std::fs::create_dir_all(&out).map_err(|e| Error::io(out.display(), e))?;
+            } else {
+                if let Some(parent) = out.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| Error::io(parent.display(), e))?;
+                }
+                let mut dst = std::fs::File::create(&out).map_err(|e| Error::io(out.display(), e))?;
+                std::io::copy(&mut entry, &mut dst).map_err(|e| Error::io(out.display(), e))?;
+                #[cfg(unix)]
+                if let Some(mode) = entry.unix_mode() {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode & 0o777));
+                }
+            }
+        }
+        return Ok(());
+    }
+    let gz = flate2::read::GzDecoder::new(file);
+    let mut tar = tar::Archive::new(gz);
+    tar.set_preserve_permissions(cfg!(unix));
+    tar.set_unpack_xattrs(false);
+    tar.unpack(to).map_err(|e| Error::internal(format!("tar: {e}")))
 }
 
 fn run(c: &mut Command) -> Result<()> {

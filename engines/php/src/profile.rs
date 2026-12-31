@@ -62,7 +62,8 @@ impl Profile {
         let mut callee: Option<usize> = None;
         for bytes in from.split(b'\n') {
             let bytes = bytes?;
-            let line = String::from_utf8_lossy(&bytes);
+            let raw = String::from_utf8_lossy(&bytes);
+            let line = raw.trim_end_matches('\r');
             if let Some(f) = line.strip_prefix("fl=") {
                 file = name(0, f);
                 called_file.clone_from(&file);
@@ -111,12 +112,13 @@ fn loading(cwd: &Path, end: Instant) -> Result<&'static str, String> {
     let word = |n: usize| v[n].as_str().unwrap_or("");
     match word(1) {
         _ if word(0).is_empty() => Err(format!("php does not run: {}", said.err.lines().next().unwrap_or(""))),
-        "" if Path::new(word(2)).join("xdebug.so").exists() => Ok("zend_extension=xdebug\n"),
-        "" => Err(format!(
-            "profiling needs the PHP extension Xdebug 3, and {} (PHP {}) has none; `pecl install xdebug` or the package php-xdebug adds it",
-            word(3),
-            word(0)
-        )),
+        "" => crate::process::xdebug_directive(word(2)).ok_or_else(|| {
+            format!(
+                "profiling needs the PHP extension Xdebug 3, and {} (PHP {}) has none; `pecl install xdebug` or the package php-xdebug adds it",
+                word(3),
+                word(0)
+            )
+        }),
         old if old.starts_with("2.") => Err(format!("profiling needs Xdebug 3, and {} has {old}", word(3))),
         _ => Ok(""),
     }
@@ -131,7 +133,7 @@ pub fn run(args: &[String], cwd: &Path) -> Result<Value, String> {
     let settings = format!(
         "{}xdebug.mode=profile\nxdebug.start_with_request=yes\nxdebug.use_compression=0\nxdebug.output_dir=\"{}\"\nxdebug.profiler_output_name=cachegrind.%p.%r\n",
         loading(cwd, end)?,
-        out.display()
+        crate::process::slash(&out)
     );
     std::fs::create_dir(&ini)
         .and_then(|()| std::fs::create_dir(&out))
@@ -142,14 +144,14 @@ pub fn run(args: &[String], cwd: &Path) -> Result<Value, String> {
         let mut c = Command::new("php");
         c.arg(first);
         c
-    } else if first.contains('/') {
-        Command::new(cwd.join(first))
+    } else if first.contains(['/', '\\']) {
+        crate::process::command(cwd.join(first))
     } else {
-        Command::new(first)
+        crate::process::command(first)
     };
     // An empty part stands for the folder PHP was built with.
     let before = std::env::var("PHP_INI_SCAN_DIR").unwrap_or_default();
-    c.args(rest).current_dir(cwd).env("PHP_INI_SCAN_DIR", format!("{before}:{}", ini.display()));
+    c.args(rest).current_dir(cwd).env("PHP_INI_SCAN_DIR", crate::process::ini_scan_dir(&before, &ini));
     c.env("XDEBUG_MODE", "profile").env_remove("XDEBUG_CONFIG");
     // These start themselves again without Xdebug, and nothing would be measured.
     for tool in ["COMPOSER", "PHP_CS_FIXER", "PSALM", "PHPSTAN", "RECTOR"] {
@@ -173,7 +175,9 @@ pub fn run(args: &[String], cwd: &Path) -> Result<Value, String> {
 /// A name without the paths that Xdebug puts into it: `require::/p/a.php`, `App\{closure:/p/a.php:3-5}`.
 fn short(name: &str) -> String {
     let name = name.strip_prefix("php::").unwrap_or(name);
-    if let Some((what, _)) = name.split_once("::/") {
+    if let Some((what, rest)) = name.split_once("::")
+        && (rest.starts_with('/') || rest.starts_with('\\') || rest.as_bytes().get(1) == Some(&b':'))
+    {
         return what.to_owned();
     }
     match name.split_once("{closure:") {
@@ -183,7 +187,11 @@ fn short(name: &str) -> String {
 }
 
 fn told(profile: &Profile, root: &Path, ok: bool, out: &str) -> Value {
-    let shown = |f: &str| Path::new(f).strip_prefix(root).map_or(f.to_owned(), |f| f.display().to_string());
+    let root = crate::process::canonical(root);
+    let shown = |f: &str| {
+        let p = Path::new(f);
+        p.strip_prefix(&root).map_or_else(|_| f.to_owned(), crate::process::slash)
+    };
     let ms = |t: u64| (t as f64 / PER_MS * 100.0).round() / 100.0;
     let share = |t: u64| format!("{:.1}%", t as f64 * 100.0 / profile.total.max(1) as f64);
     let place = |f: &Function| if f.file == "php:internal" { String::new() } else { format!("  {}:{}", shown(&f.file), f.line) };
@@ -207,7 +215,7 @@ fn told(profile: &Profile, root: &Path, ok: bool, out: &str) -> Value {
     let mut lines: Vec<(&Function, u32, u64)> = profile
         .functions
         .iter()
-        .filter(|f| f.file != "php:internal" && !f.file.contains("/vendor/"))
+        .filter(|f| f.file != "php:internal" && !f.file.replace('\\', "/").contains("/vendor/"))
         .flat_map(|f| f.lines.iter().map(move |(l, t)| (f, *l, *t)))
         .collect();
     lines.sort_by_key(|(f, l, t)| (std::cmp::Reverse(*t), f.file.clone(), *l));

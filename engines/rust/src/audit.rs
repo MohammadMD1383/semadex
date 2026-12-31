@@ -135,7 +135,11 @@ impl Advisory {
 /// A copy of the database, and what is to be said about its age.
 fn database(offline: bool) -> Result<(PathBuf, Option<String>), String> {
     let set = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let cache = set("XDG_CACHE_HOME").or_else(|| set("HOME").map(|h| h.join(".cache"))).ok_or("HOME is not set")?.join("semadex");
+    let cache = set("XDG_CACHE_HOME")
+        .or_else(|| if cfg!(windows) { set("LOCALAPPDATA") } else { None })
+        .or_else(|| set("HOME").or_else(|| set("USERPROFILE")).map(|h| h.join(".cache")))
+        .ok_or("HOME is not set")?
+        .join("semadex");
     let dir = cache.join("advisory-db");
     let stamp = cache.join("advisory-db.fetched");
     let age = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
@@ -287,7 +291,7 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
                 t.push_str(&match places.len() {
                     0 => "; your own code doesn't name it, but other crates may".to_owned(),
                     n => {
-                        let shown: Vec<String> = places.iter().take(PLACES).map(|(f, l)| format!("{}:{l}", f.display())).collect();
+                        let shown: Vec<String> = places.iter().take(PLACES).map(|(f, l)| format!("{}:{l}", crate::text::slash(f))).collect();
                         format!(
                             "; that name is in your code at {}{}",
                             shown.join(", "),

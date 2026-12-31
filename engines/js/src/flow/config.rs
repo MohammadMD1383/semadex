@@ -66,7 +66,7 @@ pub fn at_dir(dir: &Path) -> Option<Arc<FlowConfig>> {
 /// Parses the contents of a `.flowconfig` located in `dir`.
 pub fn parse(dir: &Path, text: &str) -> FlowConfig {
     let mut cfg = FlowConfig { dir: dir.to_owned(), ..FlowConfig::default() };
-    let root_str = dir.to_string_lossy();
+    let root_str = crate::platform::slash(dir);
     let expand = |s: &str| s.replace("<PROJECT_ROOT>", &root_str);
     let mut section = "";
     for raw in text.lines() {
@@ -131,13 +131,13 @@ fn parse_mapper(v: &str) -> Option<(String, String)> {
 impl FlowConfig {
     /// Whether `file` is matched by `[ignore]`.
     pub fn is_ignored(&self, file: &Path) -> bool {
-        let s = file.to_string_lossy();
+        let s = crate::platform::slash(file);
         self.ignores.iter().any(|p| matches_flow_regex(p, &s))
     }
 
     /// Whether `file` is matched by `[untyped]`.
     pub fn is_untyped(&self, file: &Path) -> bool {
-        let s = file.to_string_lossy();
+        let s = crate::platform::slash(file);
         self.untyped.iter().any(|p| matches_flow_regex(p, &s))
     }
 
@@ -159,7 +159,7 @@ impl FlowConfig {
     /// Translates `module.name_mapper` and `resolve_dirname` into tsconfig `paths` entries.
     pub fn ts_paths(&self) -> Map<String, Value> {
         let mut paths = Map::new();
-        let dir_prefix = format!("{}/", self.dir.to_string_lossy().trim_end_matches('/'));
+        let dir_prefix = format!("{}/", crate::platform::slash(&self.dir).trim_end_matches('/'));
         let relativize = |t: String| -> String {
             if let Some(rel) = t.strip_prefix(&dir_prefix) {
                 format!("./{rel}")
@@ -182,7 +182,7 @@ impl FlowConfig {
             if dir == "node_modules" || dir.is_empty() {
                 continue;
             }
-            let target = relativize(self.dir.join(dir).join("*").to_string_lossy().into_owned());
+            let target = relativize(crate::platform::slash(&self.dir.join(dir).join("*")));
             let entry = paths.entry("*".to_owned()).or_insert_with(|| json!([]));
             if let Some(arr) = entry.as_array_mut()
                 && !arr.iter().any(|v| v.as_str() == Some(target.as_str()))

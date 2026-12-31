@@ -58,7 +58,7 @@ impl<'a> Asked<'a> {
             q.new = Some(plain.next().ok_or_else(|| Error::usage(format!("write what replaces it, such as {example}; '' takes statements out")))?);
         }
         for p in plain {
-            let found = cwd.join(p).canonicalize().or_else(|_| ws.root.join(p).canonicalize());
+            let found = crate::platform::canonical(&cwd.join(p)).or_else(|_| crate::platform::canonical(&ws.root.join(p)));
             q.paths.push(found.map_err(|_| Error::not_found(format!("no such file or folder: {p}; put a pattern in single quotes")))?);
         }
         Ok(q)
@@ -358,7 +358,7 @@ mod tests {
     fn arguments_are_told_apart() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("A.java"), "").unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::platform::canonical(dir.path()).unwrap();
         let ws = Workspace::new(root.clone(), None);
         let all = args(&["--where", "$a=Map<String, B>", "--$x", "A.java", "--at=A.java:3"]);
         let q = Asked::read(&ws, &root, false, &all).unwrap();
@@ -384,7 +384,7 @@ mod tests {
     #[test]
     fn places_and_changes_are_shown() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::platform::canonical(dir.path()).unwrap();
         let path = root.join("A.java");
         std::fs::write(&path, "f(\n1);\ng(2);\n").unwrap();
         let ws = Workspace::new(root, None);

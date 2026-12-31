@@ -68,7 +68,7 @@ func run(pass *analysis.Pass) (any, error) {
 		}
 	}
 	// Functions that hand on what others return.
-	for range 5 {
+	for range 8 {
 		changed := false
 		for fn, d := range decls {
 			now, old := c.about(fn, d), c.known[fn]
@@ -166,7 +166,7 @@ func (c *checker) about(fn *types.Func, d *ast.FuncDecl) *nils {
 		}
 	} else if last > 0 && (isError(results.At(last).Type()) || isBool(results.At(last).Type())) {
 		for i := range last {
-			if pointer(results.At(i).Type()) && c.failsWithNil(d.Body, i, last) {
+			if pointer(results.At(i).Type()) && c.failsWithNil(d, i, last) {
 				out.Fails = append(out.Fails, i)
 			}
 		}
@@ -221,7 +221,9 @@ func returns(body *ast.BlockStmt) func(func(*ast.ReturnStmt) bool) {
 }
 
 // failsWithNil reports whether a result is nil in every return with an error.
-func (c *checker) failsWithNil(body *ast.BlockStmt, i, last int) bool {
+func (c *checker) failsWithNil(d *ast.FuncDecl, i, last int) bool {
+	body := d.Body
+	g := c.cfgs.FuncDecl(d)
 	fails := false
 	like := func(call *ast.CallExpr) bool {
 		fn, open := c.callee(call)
@@ -239,8 +241,9 @@ func (c *checker) failsWithNil(body *ast.BlockStmt, i, last int) bool {
 				continue
 			}
 			if !c.isNil(ret.Results[i]) {
-				call := c.together(body, c.variable(ret.Results[i]), c.variable(e), i)
-				if call == nil || !like(call) {
+				v, err := c.variable(ret.Results[i]), c.variable(e)
+				call := c.together(body, v, err, i)
+				if (call == nil || !like(call)) && !c.pairedAt(g, ret, v, err, i, like) {
 					return false
 				}
 			}
@@ -255,6 +258,142 @@ func (c *checker) failsWithNil(body *ast.BlockStmt, i, last int) bool {
 		fails = true
 	}
 	return fails
+}
+
+// pairedAt reports whether on every live CFG path reaching ret, (v, err) last came together from a
+// call satisfying like without either variable being separately reassigned or mutated.
+func (c *checker) pairedAt(g *cfg.CFG, ret *ast.ReturnStmt, v, err *types.Var, i int, like func(*ast.CallExpr) bool) bool {
+	if g == nil || len(g.Blocks) == 0 || v == nil || err == nil {
+		return false
+	}
+	var retBlock *cfg.Block
+	for _, b := range g.Blocks {
+		if slices.Contains(b.Nodes, ast.Node(ret)) {
+			retBlock = b
+			break
+		}
+	}
+	if retBlock == nil {
+		return false
+	}
+	if !retBlock.Live {
+		return true
+	}
+	preds := make([][]*cfg.Block, len(g.Blocks))
+	for _, b := range g.Blocks {
+		if !b.Live {
+			continue
+		}
+		for _, s := range b.Succs {
+			if s.Live {
+				preds[int(s.Index)] = append(preds[int(s.Index)], b)
+			}
+		}
+	}
+	touches := func(node ast.Node) bool {
+		bad := false
+		ast.Inspect(node, func(n ast.Node) bool {
+			if bad {
+				return false
+			}
+			switch n := n.(type) {
+			case *ast.UnaryExpr:
+				if n.Op == token.AND {
+					o := c.variable(n.X)
+					if o == v || o == err {
+						bad = true
+						return false
+					}
+				}
+			case *ast.FuncLit:
+				ast.Inspect(n.Body, func(inner ast.Node) bool {
+					if a, ok := inner.(*ast.AssignStmt); ok {
+						if slices.ContainsFunc(a.Lhs, func(e ast.Expr) bool { o := c.variable(e); return o == v || o == err }) {
+							bad = true
+							return false
+						}
+					}
+					return !bad
+				})
+				return false
+			}
+			return true
+		})
+		return bad
+	}
+	stepNode := func(node ast.Node, s bool) bool {
+		if touches(node) {
+			s = false
+		}
+		switch n := node.(type) {
+		case *ast.AssignStmt:
+			if slices.ContainsFunc(n.Lhs, func(e ast.Expr) bool { o := c.variable(e); return o == v || o == err }) {
+				if len(n.Rhs) == 1 && i < len(n.Lhs) && c.variable(n.Lhs[i]) == v && c.variable(n.Lhs[len(n.Lhs)-1]) == err {
+					call, _ := ast.Unparen(n.Rhs[0]).(*ast.CallExpr)
+					return call != nil && like(call)
+				}
+				return false
+			}
+		case *ast.ValueSpec:
+			if slices.ContainsFunc(n.Names, func(id *ast.Ident) bool { o := c.variable(id); return o == v || o == err }) {
+				if len(n.Values) == 1 && i < len(n.Names) && c.variable(n.Names[i]) == v && c.variable(n.Names[len(n.Names)-1]) == err {
+					call, _ := ast.Unparen(n.Values[0]).(*ast.CallExpr)
+					return call != nil && like(call)
+				}
+				return false
+			}
+		}
+		return s
+	}
+	in := make([]bool, len(g.Blocks))
+	out := make([]bool, len(g.Blocks))
+	for idx, b := range g.Blocks {
+		if b.Live && idx != 0 {
+			in[idx] = true
+			out[idx] = true
+		}
+	}
+	for {
+		changed := false
+		for idx, b := range g.Blocks {
+			if !b.Live {
+				continue
+			}
+			cur := false
+			if idx > 0 && len(preds[idx]) > 0 {
+				cur = true
+				for _, p := range preds[idx] {
+					if !out[int(p.Index)] {
+						cur = false
+						break
+					}
+				}
+			}
+			if cur != in[idx] {
+				in[idx] = cur
+				changed = true
+			}
+			s := cur
+			for _, node := range b.Nodes {
+				s = stepNode(node, s)
+			}
+			if s != out[idx] {
+				out[idx] = s
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	s := in[int(retBlock.Index)]
+	for _, node := range retBlock.Nodes {
+		if node == ret {
+			return s
+		}
+		s = stepNode(node, s)
+	}
+	return false
 }
 
 // together returns the call that gave both variables their only values.

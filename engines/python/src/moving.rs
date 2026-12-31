@@ -215,18 +215,19 @@ pub fn settings(db: &ProjectDatabase, moved: &Moved, pairs: &[(SystemPathBuf, Sy
         let mut found = in_text(source.as_str(), moved);
         // From the root, and from the project that it is in: `flaskr/db.py` in the tutorial of Flask.
         let home = |p: &SystemPath| package_around(p).map_or(root, |p| &p.folder);
-        let from = |(old, new): &(SystemPathBuf, SystemPathBuf), base: &SystemPath| Some((old.strip_prefix(base).ok()?.to_path_buf(), new.strip_prefix(base).ok()?.to_path_buf()));
+        let slash = |p: &SystemPath| if cfg!(windows) { p.as_str().replace('\\', "/") } else { p.as_str().to_owned() };
+        let from = |(old, new): &(SystemPathBuf, SystemPathBuf), base: &SystemPath| Some((slash(old.strip_prefix(base).ok()?), slash(new.strip_prefix(base).ok()?)));
         let mut paths: Vec<_> = pairs.iter().flat_map(|p| [from(p, root), from(p, home(&p.0))]).flatten().collect();
         paths.dedup();
         for (old, new) in &paths {
             for (at, _) in source.as_str().match_indices(old.as_str()) {
                 let is_part = |c: char| c.is_alphanumeric() || "_-./".contains(c);
-                let (before, end) = (source.as_str()[..at].chars().next_back(), at + old.as_str().len());
+                let (before, end) = (source.as_str()[..at].chars().next_back(), at + old.len());
                 let after = source.as_str()[end..].chars().next();
                 // `cart` alone is a word, not a path.
-                let is_path = old.as_str().contains('/') || old.as_str().contains('.');
+                let is_path = old.contains('/') || old.contains('.');
                 if is_path && before.is_none_or(|c| !is_part(c) || source.as_str()[..at].ends_with("./")) && after.is_none_or(|c| !is_part(c) || c == '/') {
-                    found.push((at..end, new.as_str().to_string()));
+                    found.push((at..end, new.clone()));
                 }
             }
         }

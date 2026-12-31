@@ -39,7 +39,7 @@ impl Graph {
         for (p, lines) in asked.paths.iter().zip(&asked.lines) {
             let inside: Vec<usize> = (0..self.files.len()).filter(|i| self.files[*i].starts_with(p)).collect();
             if inside.is_empty() {
-                elsewhere.push(p.strip_prefix(&self.root).unwrap_or(p).display().to_string());
+                elsewhere.push(crate::process::slash(p.strip_prefix(&self.root).unwrap_or(p)));
             }
             match *lines {
                 Some((from, to)) => inside.into_iter().for_each(|i| {
@@ -53,7 +53,7 @@ impl Graph {
         if asked.paths.is_empty() {
             for (f, lines) in crate::coverage::changed(&self.root, since, true)? {
                 let Some(i) = self.files.iter().position(|x| *x == f) else {
-                    elsewhere.push(f.strip_prefix(&self.root).unwrap_or(&f).display().to_string());
+                    elsewhere.push(crate::process::slash(f.strip_prefix(&self.root).unwrap_or(&f)));
                     continue;
                 };
                 let Some(lines) = lines else {

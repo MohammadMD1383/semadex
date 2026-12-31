@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -27,7 +28,7 @@ pub fn stand_in() {
     }
     let mut args = std::env::args_os().skip(1);
     // The tests get the setting too, and may start this program for something else.
-    let Some(rustc) = args.next().filter(|p| Path::new(p).file_name().is_some_and(|n| n == "rustc")) else { return };
+    let Some(rustc) = args.next().filter(|p| Path::new(p).file_stem().is_some_and(|n| n.eq_ignore_ascii_case("rustc"))) else { return };
     let args: Vec<OsString> = args.collect();
     let mut c = Command::new(rustc);
     // Questions such as `rustc -vV` and build scripts stay as they are.
@@ -60,7 +61,7 @@ impl Asked {
                 continue;
             }
             let p = cwd.join(a);
-            asked.paths.push(p.canonicalize().map_err(|e| format!("{}: {e}; what is for `cargo test` goes after `--`", p.display()))?);
+            asked.paths.push(crate::text::canonical(&p).map_err(|e| format!("{}: {e}; what is for `cargo test` goes after `--`", p.display()))?);
         }
         all.next_if(|a| **a == "--");
         let rest: Vec<String> = all.map(|a| a.to_string()).collect();
@@ -76,13 +77,10 @@ impl Asked {
 pub fn finish(mut c: Command, end: Instant) -> Result<(bool, String, String), Value> {
     let name = Path::new(c.get_program()).file_name().unwrap_or_default().to_string_lossy().into_owned();
     // With what it starts it is one group, which can be stopped together.
-    let mut child = c
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| failure(format!("could not run {name}: {e}")))?;
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    c.process_group(0);
+    let mut child = c.spawn().map_err(|e| failure(format!("could not run {name}: {e}")))?;
     fn read(mut from: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
         std::thread::spawn(move || {
             let mut b = Vec::new();
@@ -96,7 +94,17 @@ pub fn finish(mut c: Command, end: Instant) -> Result<(bool, String, String), Va
             break s;
         }
         if Instant::now() > end {
+            #[cfg(unix)]
             let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).status();
+            #[cfg(windows)]
+            {
+                let _ = Command::new("taskkill")
+                    .args(["/T", "/F", "/PID", &child.id().to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                let _ = child.kill();
+            }
             let _ = child.wait();
             return Err(failure(format!("{name} took too long; name fewer tests after `--`, such as `-p some-crate`")));
         }
@@ -198,7 +206,8 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
     c.args(["--print", "target-libdir"]).current_dir(root);
     let (_, libs, _) = finish(c, end)?;
     let tools = Path::new(libs.trim()).with_file_name("bin");
-    let (profdata, cov) = (tools.join("llvm-profdata"), tools.join("llvm-cov"));
+    let exe = std::env::consts::EXE_SUFFIX;
+    let (profdata, cov) = (tools.join(format!("llvm-profdata{exe}")), tools.join(format!("llvm-cov{exe}")));
     if !cov.is_file() {
         let of = "in the project's folder, which adds them to its toolchain";
         return Err(failure(format!("coverage needs the LLVM tools of the project's Rust: `rustup component add llvm-tools` {of}")));
@@ -295,7 +304,7 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
 }
 
 fn told(e: &Engine, files: &BTreeMap<PathBuf, BTreeMap<u32, u64>>, asked: &Asked, passed: bool, out: &str) -> Value {
-    let shown = |f: &Path| f.strip_prefix(e.root()).unwrap_or(f).display().to_string();
+    let shown = |f: &Path| crate::text::relative(e.root(), f);
     let ran = |l: &BTreeMap<u32, u64>| l.values().filter(|n| **n > 0).count();
     let (all, good) = files.values().fold((0, 0), |(a, g), l| (a + l.len(), g + ran(l)));
     // Where most is missing comes first.

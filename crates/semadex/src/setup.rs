@@ -100,7 +100,7 @@ const AGENTS: &[Agent] = &[
 
 /// Adds semadex to the agents named, or removes it. Without names it only says where it is.
 pub fn run(cli: &clap::Command, project: &Path, names: &[String], user: bool, remove: bool, with_skill: bool) -> Result<Value> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| Error::usage("the variable HOME is not set"))?;
+    let home = crate::platform::home_dir().ok_or_else(|| Error::usage("neither HOME nor USERPROFILE is set"))?;
     let agents: Vec<&Agent> = match names {
         [] => AGENTS.iter().collect(),
         _ => names.iter().map(|n| find(n)).collect::<Result<_>>()?,
@@ -158,7 +158,7 @@ pub fn run(cli: &clap::Command, project: &Path, names: &[String], user: bool, re
 
 /// Every folder where an agent of this user or project looks for skills.
 pub fn skill_folders(project: &Path) -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = crate::platform::home_dir().unwrap_or_default();
     let mut all: Vec<PathBuf> = AGENTS.iter().flat_map(|a| [a.skill_folder(Some(project), &home), a.skill_folder(None, &home)]).collect();
     all.sort();
     all.dedup();
@@ -175,15 +175,14 @@ fn find(name: &str) -> Result<&'static Agent> {
 
 /// `semadex` where the agent finds it by that name, or else its address.
 fn program() -> String {
-    let own = std::env::current_exe().and_then(|p| p.canonicalize()).unwrap_or_else(|_| "semadex".into());
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let found = std::env::split_paths(&path).map(|d| d.join("semadex")).find_map(|p| p.canonicalize().ok());
+    let own = std::env::current_exe().and_then(|p| crate::platform::canonical(&p)).unwrap_or_else(|_| "semadex".into());
+    let found = crate::platform::resolve_program("semadex", None).and_then(|p| crate::platform::canonical(&p).ok());
     if found.as_ref() == Some(&own) { "semadex".into() } else { own.display().to_string() }
 }
 
 /// In one step, so that an agent never reads half a file. A link stays a link.
 pub(crate) fn save(file: &Path, text: &str) -> Result<()> {
-    let file = file.canonicalize().unwrap_or_else(|_| file.to_owned());
+    let file = crate::platform::canonical(file).unwrap_or_else(|_| file.to_owned());
     let failed = |e: std::io::Error| Error::io(file.display(), e);
     let dir = file.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(failed)?;

@@ -468,7 +468,7 @@ mod tests {
     /// What is unused and what only tests use.
     fn ask(files: &[(&str, &str)], other: &[(&str, &str)], all: bool) -> [Vec<String>; 2] {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::platform::canonical(dir.path()).unwrap();
         let g = sample::graph(&root, files);
         for (name, text) in other {
             std::fs::write(root.join(name), text).unwrap();

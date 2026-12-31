@@ -131,45 +131,50 @@ impl FS for WithAdded {
     }
 
     fn file_exists(&self, path: &str) -> bool {
-        self.0.file_exists(path) || is_config(path) && ADDED.read().unwrap().texts.contains_key(path)
+        let key = path.replace('\\', "/");
+        self.0.file_exists(path) || is_config(&key) && ADDED.read().unwrap().texts.contains_key(&key)
     }
 
     fn read_file(&self, path: &str) -> Option<String> {
-        if !is_config(path) {
+        let key = path.replace('\\', "/");
+        if !is_config(&key) {
             return self.0.read_file(path);
         }
         let added = ADDED.read().unwrap();
-        if let Some(t) = added.texts.get(path) {
+        if let Some(t) = added.texts.get(&key) {
             return Some(t.clone());
         }
         let text = self.0.read_file(path)?;
-        Some(added.references.get(path).and_then(|r| with_references(&text, r)).unwrap_or(text))
+        Some(added.references.get(&key).and_then(|r| with_references(&text, r)).unwrap_or(text))
     }
 }
 
 fn is_config(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    name.ends_with(".json") && (name.starts_with("tsconfig") || name.starts_with("jsconfig")) && !path.contains("/node_modules/")
+    let norm = path.replace('\\', "/");
+    let name = norm.rsplit('/').next().unwrap_or(&norm);
+    name.ends_with(".json") && (name.starts_with("tsconfig") || name.starts_with("jsconfig")) && !norm.contains("/node_modules/")
 }
 
 fn translated(fs: &Arc<dyn FS>, path: &str, text: &str) -> Option<String> {
     let dir = Path::new(path).parent()?;
+    let dir_slash = crate::platform::slash(dir);
+    let path_slash = path.replace('\\', "/");
     // Everything the parser allocates is freed with the region.
     let region = Region::new(64 << 10);
     let _scope = region.enter();
-    let host = Host { fs: WithoutFolders(fs.clone()), dir: dir.to_string_lossy().into_owned() };
-    let (parsed, errors) = tsrs_tsoptions::get_parsed_command_line_of_config_file(path, None, None, &host, None);
+    let host = Host { fs: WithoutFolders(fs.clone()), dir: dir_slash.clone() };
+    let (parsed, errors) = tsrs_tsoptions::get_parsed_command_line_of_config_file(&path_slash, None, None, &host, None);
     let parsed = parsed?;
     let lost = text.contains("\"extends\"") && errors.iter().chain(&parsed.errors).any(|d| BASE_IS_MISSING.contains(&d.code()));
     let options = parsed.parsed_config.compiler_options?;
-    let mut set = if lost { unknown_base(&options) } else { settings(&options, version(dir)) };
+    let mut set = if lost { unknown_base(dir, &options) } else { settings(dir, &options, version(dir)) };
     let extra_paths = crate::pnp::deno_paths(dir).or_else(|| {
         crate::flow::config::for_path(dir, &crate::flow::root()).map(|c| c.ts_paths()).filter(|m| !m.is_empty())
     });
     if let Some(more) = extra_paths {
         let own = options.paths.iter().flat_map(|p| p.iter());
-        let base = options.get_paths_base_path(&dir.to_string_lossy());
-        let absolute = |t: &String| if t.starts_with('/') { t.clone() } else { format!("{}/{t}", base.trim_end_matches('/')) };
+        let base = options.get_paths_base_path(&dir_slash);
+        let absolute = |t: &String| if t.starts_with('/') || crate::platform::has_drive_prefix(t) { t.clone() } else { format!("{}/{t}", base.trim_end_matches('/')) };
         let own = own.map(|(k, to)| (k.clone(), to.iter().flatten().map(absolute).collect()));
         let mut paths: Map<String, Value> = more.into_iter().chain(own).collect();
         if let Some(Value::Object(new)) = set.remove("paths") {
@@ -196,7 +201,7 @@ pub const BASE_IS_MISSING: [i32; 2] = [5083, 6053];
 
 /// The options to write into a config that extends one which isn't there, mostly in a package that
 /// isn't installed. What the config does not say itself is as it causes the fewest errors.
-fn unknown_base(options: &CompilerOptions) -> Map<String, Value> {
+fn unknown_base(dir: &Path, options: &CompilerOptions) -> Map<String, Value> {
     let mut set = Map::new();
     let mut unless = |known: bool, name: &str, value: Value| {
         if !known {
@@ -208,15 +213,15 @@ fn unknown_base(options: &CompilerOptions) -> Map<String, Value> {
     unless(options.types.is_some(), "types", json!(["*"]));
     unless(options.jsx != JsxEmit::NONE, "jsx", "preserve".into());
     unless(!options.allow_importing_ts_extensions.is_unknown(), "allowImportingTsExtensions", true.into());
-    unless(!options.root_dir.is_empty() || options.composite.is_true(), "rootDir", "/".into());
+    unless(!options.root_dir.is_empty() || options.composite.is_true(), "rootDir", crate::platform::root_dir(dir).into());
     set
 }
 
 /// The options to write into a config whose own and inherited ones are `options`.
-fn settings(options: &CompilerOptions, typescript: Option<u32>) -> Map<String, Value> {
+fn settings(dir: &Path, options: &CompilerOptions, typescript: Option<u32>) -> Map<String, Value> {
     let mut set = Map::new();
     if !options.base_url.is_empty() {
-        let absolute = |t: &String| if t.starts_with('/') { t.clone() } else { format!("{}/{t}", options.base_url.trim_end_matches('/')) };
+        let absolute = |t: &String| if t.starts_with('/') || crate::platform::has_drive_prefix(t) { t.clone() } else { format!("{}/{t}", options.base_url.trim_end_matches('/')) };
         let own = options.paths.iter().flat_map(|p| p.iter());
         let mut paths: Map<String, Value> = own.map(|(k, to)| (k.clone(), to.iter().flatten().map(absolute).collect())).collect();
         paths.entry("*").or_insert_with(|| json!([absolute(&"*".to_owned())]));
@@ -240,7 +245,7 @@ fn settings(options: &CompilerOptions, typescript: Option<u32>) -> Map<String, V
         set.insert("types".into(), options.types.as_ref().map_or_else(|| json!(["*"]), |t| json!(t)));
         if options.root_dir.is_empty() && !options.composite.is_true() {
             // It was the folder that all files have in common.
-            set.insert("rootDir".into(), "/".into());
+            set.insert("rootDir".into(), crate::platform::root_dir(dir).into());
         }
         if commonjs {
             set.insert("module".into(), "commonjs".into());

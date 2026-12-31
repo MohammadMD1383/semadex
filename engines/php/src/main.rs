@@ -26,6 +26,7 @@ mod profile;
 mod project;
 mod refused;
 mod shape;
+mod syntax;
 mod testing;
 mod text;
 
@@ -64,41 +65,54 @@ fn main() -> std::process::ExitCode {
         debug::serve();
         return std::process::ExitCode::SUCCESS;
     }
+    if std::env::args().nth(1).as_deref() == Some("syntax") {
+        let rest: Vec<String> = std::env::args().skip(2).collect();
+        return syntax::run(&rest);
+    }
     phpantom_lsp::configure_allocator();
     std::thread::spawn(end_with_the_client);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_stack_size(phpantom_lsp::PARSE_WORKER_STACK_SIZE)
-        .build()
-        .expect("threads can be started");
-    runtime.block_on(async {
-        let (service, socket) = LspService::build(Backend::new)
-            .custom_method(RENAMED[0].1, diagnostic)
-            .custom_method(RENAMED[1].1, project::diagnostic)
-            .custom_method(RENAMED[2].1, hover)
-            .custom_method(RENAMED[3].1, resolve_code_action)
-            .custom_method(RENAMED[4].1, moves::will_rename)
-            .custom_method(RENAMED[5].1, built_in::workspace_symbols)
-            .custom_method(RENAMED[6].1, built_in::type_hierarchy)
-            .custom_method(RENAMED[7].1, built_in::supertypes)
-            .custom_method(RENAMED[8].1, built_in::subtypes)
-            .custom_method(RENAMED[9].1, built_in::definition)
-            .custom_method(RENAMED[10].1, built_in::type_definition)
-            .custom_method(RENAMED[11].1, nearest::code_action)
-            .custom_method("semadex/builtIn", built_in::ask)
-            .custom_method("semadex/task", task)
-            .finish();
-        Server::new(tokio::io::stdin(), tokio::io::stdout(), socket)
-            .concurrency_level(phpantom_lsp::LSP_CONCURRENCY)
-            .serve(Renaming { inner: service, changes: None })
-            .await;
-    });
+    const STACK_SIZE: usize = if cfg!(windows) { 16 * 1024 * 1024 } else { phpantom_lsp::PARSE_WORKER_STACK_SIZE };
+    let server = std::thread::Builder::new()
+        .name("semadex-php-main".into())
+        .stack_size(STACK_SIZE)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(STACK_SIZE)
+                .build()
+                .expect("threads can be started");
+            runtime.block_on(async {
+                let (service, socket) = LspService::build(Backend::new)
+                    .custom_method(RENAMED[0].1, diagnostic)
+                    .custom_method(RENAMED[1].1, project::diagnostic)
+                    .custom_method(RENAMED[2].1, hover)
+                    .custom_method(RENAMED[3].1, resolve_code_action)
+                    .custom_method(RENAMED[4].1, moves::will_rename)
+                    .custom_method(RENAMED[5].1, built_in::workspace_symbols)
+                    .custom_method(RENAMED[6].1, built_in::type_hierarchy)
+                    .custom_method(RENAMED[7].1, built_in::supertypes)
+                    .custom_method(RENAMED[8].1, built_in::subtypes)
+                    .custom_method(RENAMED[9].1, built_in::definition)
+                    .custom_method(RENAMED[10].1, built_in::type_definition)
+                    .custom_method(RENAMED[11].1, nearest::code_action)
+                    .custom_method("semadex/builtIn", built_in::ask)
+                    .custom_method("semadex/task", task)
+                    .finish();
+                Server::new(tokio::io::stdin(), tokio::io::stdout(), socket)
+                    .concurrency_level(phpantom_lsp::LSP_CONCURRENCY)
+                    .serve(Renaming { inner: service, changes: None })
+                    .await;
+            });
+        })
+        .expect("server thread can be started");
+    let _ = server.join();
     // The thread that reads stdin would keep the process alive.
     std::process::exit(0)
 }
 
 /// Ends this program soon after the other side of stdin is gone. While a request is worked on,
 /// nothing else would notice, and a long one would go on for nobody.
+#[cfg(unix)]
 fn end_with_the_client() {
     let mut stdin = libc::pollfd { fd: 0, events: 0, revents: 0 };
     // SAFETY: one valid `pollfd`, which lives longer than the call.
@@ -108,6 +122,38 @@ fn end_with_the_client() {
             std::thread::sleep(std::time::Duration::from_secs(2));
             std::process::exit(0);
         }
+    }
+}
+
+/// Ends this program soon after the client closes the stdin pipe on Windows, without consuming bytes.
+#[cfg(windows)]
+fn end_with_the_client() {
+    use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_INVALID_HANDLE, GetLastError, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    // SAFETY: querying standard input handle and peeking pipe status without reading bytes.
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return;
+    }
+    if unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
+        return;
+    }
+    loop {
+        let mut avail = 0u32;
+        let ok = unsafe { PeekNamedPipe(handle, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut avail, std::ptr::null_mut()) };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_BROKEN_PIPE || err == ERROR_INVALID_HANDLE {
+                // What was asked last may still be answered.
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                std::process::exit(0);
+            }
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
 }
 
@@ -243,7 +289,7 @@ async fn hover(b: &Backend, params: HoverParams) -> Result<Option<Hover>> {
 /// The tasks that the plugin's manifest leaves to the engine.
 async fn task(b: &Backend, p: serde_json::Value) -> Result<serde_json::Value> {
     let args: Vec<String> = p["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).map(String::from).collect();
-    let cwd = std::path::PathBuf::from(p["cwd"].as_str().unwrap_or("/"));
+    let cwd = std::path::PathBuf::from(p["cwd"].as_str().unwrap_or("."));
     let told = match p["task"].as_str() {
         Some("coverage") => coverage::run(b, args, cwd).await,
         Some("profile") => tokio::task::spawn_blocking(move || profile::run(&args, &cwd)).await.unwrap_or_else(|e| Err(e.to_string())),

@@ -9,7 +9,11 @@ pub fn of_tree(pid: u32) -> u64 {
     let mut i = 0;
     while i < tree.len() {
         let at = tree[i];
-        tree.extend(parents.iter().filter(|(_, p)| *p == at).map(|(c, _)| *c));
+        for &(c, p) in &parents {
+            if p == at && !tree.contains(&c) {
+                tree.push(c);
+            }
+        }
         i += 1;
     }
     tree.iter().map(|p| of(*p)).sum()
@@ -20,7 +24,7 @@ pub fn of(pid: u32) -> u64 {
     system::of(pid).unwrap_or(0)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 mod system {
     use std::path::{Path, PathBuf};
 
@@ -117,6 +121,66 @@ mod system {
         // SAFETY: the value has eight bytes, and there is room for them.
         let r = unsafe { libc::sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut bytes).cast(), &mut size, std::ptr::null_mut(), 0) };
         (r == 0).then_some(bytes >> 20)
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod system {
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    pub fn parents() -> Vec<(u32, u32)> {
+        // SAFETY: snapshot handle is wrapped in OwnedHandle and PROCESSENTRY32W has dwSize initialized.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                return Vec::new();
+            }
+            let _owned = OwnedHandle::from_raw_handle(snap as RawHandle);
+            let mut entry: PROCESSENTRY32W = zeroed();
+            entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+            let mut out = Vec::new();
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    out.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    pub fn of(pid: u32) -> Option<u64> {
+        // SAFETY: process handle is wrapped in OwnedHandle and counters struct size is passed accurately.
+        unsafe {
+            let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if raw.is_null() {
+                return None;
+            }
+            let _owned = OwnedHandle::from_raw_handle(raw as RawHandle);
+            let mut info: PROCESS_MEMORY_COUNTERS_EX = zeroed();
+            info.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+            let ok = K32GetProcessMemoryInfo(raw, (&raw mut info).cast(), info.cb);
+            (ok != 0).then_some((info.PrivateUsage as u64) >> 20)
+        }
+    }
+
+    pub fn all() -> Option<u64> {
+        // SAFETY: MEMORYSTATUSEX has dwLength initialized.
+        unsafe {
+            let mut status: MEMORYSTATUSEX = zeroed();
+            status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+            (GlobalMemoryStatusEx(&mut status) != 0).then_some(status.ullTotalPhys >> 20)
+        }
     }
 }
 
@@ -225,6 +289,15 @@ mod tests {
     fn a_process_counts_with_what_it_started() {
         let me = std::process::id();
         let mine = std::hint::black_box(vec![1u8; 8 << 20]);
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "6", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
         let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
         assert!(of(me) >= 8);
         assert!(of_tree(me) >= of(me));
@@ -237,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn a_container_has_less_than_the_machine() {
         let read = |p: std::path::PathBuf| match p.to_str().unwrap() {
             "/sys/fs/cgroup/a/memory.max" => (4u64 << 30).to_string(),

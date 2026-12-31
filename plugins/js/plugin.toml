@@ -108,7 +108,7 @@ name = "{script}"
 scripts = "package.json"
 when = "pnpm-lock.yaml"
 command = ["pnpm", "run", "{script}"]
-problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>(?:[A-Za-z]:)?[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
 counts = ['^Tests:\s+(?:(?P<failed>\d+) failed, )?(?:(?P<skipped>\d+) skipped, )?(?:\d+ todo, )?(?:(?P<passed>\d+) passed, )?\d+ total', '^(?:.*\S:)?\s+Tests\s{2,}(?:(?P<failed>\d+) failed(?: \| )?)?(?:(?P<passed>\d+) passed)?(?:(?: \| )?(?P<skipped>\d+) skipped)?', '^\s*(?P<passed>\d+) pass(?:ing(?: \(.+\))?)?$', '^\s*(?P<failed>\d+) fail(?:ing)?$', '^\s*(?P<skipped>\d+) (?:pending|skip)$', '^(?:#|ℹ) pass (?P<passed>\d+)$', '^(?:#|ℹ) fail (?P<failed>\d+)$', '^(?:#|ℹ) skipped (?P<skipped>\d+)$', '^(?:ok|FAILED) \| (?P<passed>\d+) passed.* \| (?P<failed>\d+) failed']
 
 [[task]]
@@ -160,7 +160,7 @@ name = "{script}"
 scripts = "package.json"
 when = "yarn.lock"
 command = ["yarn", "run", "{script}"]
-problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>(?:[A-Za-z]:)?[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
 counts = ['^Tests:\s+(?:(?P<failed>\d+) failed, )?(?:(?P<skipped>\d+) skipped, )?(?:\d+ todo, )?(?:(?P<passed>\d+) passed, )?\d+ total', '^(?:.*\S:)?\s+Tests\s{2,}(?:(?P<failed>\d+) failed(?: \| )?)?(?:(?P<passed>\d+) passed)?(?:(?: \| )?(?P<skipped>\d+) skipped)?', '^\s*(?P<passed>\d+) pass(?:ing(?: \(.+\))?)?$', '^\s*(?P<failed>\d+) fail(?:ing)?$', '^\s*(?P<skipped>\d+) (?:pending|skip)$', '^(?:#|ℹ) pass (?P<passed>\d+)$', '^(?:#|ℹ) fail (?P<failed>\d+)$', '^(?:#|ℹ) skipped (?P<skipped>\d+)$', '^(?:ok|FAILED) \| (?P<passed>\d+) passed.* \| (?P<failed>\d+) failed']
 
 [[task]]
@@ -230,7 +230,7 @@ name = "{script}"
 scripts = "package.json"
 when = "bun.lock"
 command = ["bun", "run", "{script}"]
-problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>(?:[A-Za-z]:)?[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
 counts = ['^Tests:\s+(?:(?P<failed>\d+) failed, )?(?:(?P<skipped>\d+) skipped, )?(?:\d+ todo, )?(?:(?P<passed>\d+) passed, )?\d+ total', '^(?:.*\S:)?\s+Tests\s{2,}(?:(?P<failed>\d+) failed(?: \| )?)?(?:(?P<passed>\d+) passed)?(?:(?: \| )?(?P<skipped>\d+) skipped)?', '^\s*(?P<passed>\d+) pass(?:ing(?: \(.+\))?)?$', '^\s*(?P<failed>\d+) fail(?:ing)?$', '^\s*(?P<skipped>\d+) (?:pending|skip)$', '^(?:#|ℹ) pass (?P<passed>\d+)$', '^(?:#|ℹ) fail (?P<failed>\d+)$', '^(?:#|ℹ) skipped (?P<skipped>\d+)$', '^(?:ok|FAILED) \| (?P<passed>\d+) passed.* \| (?P<failed>\d+) failed']
 
 [[task]]
@@ -282,7 +282,7 @@ name = "{script}"
 scripts = "package.json"
 when = "bun.lockb"
 command = ["bun", "run", "{script}"]
-problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>(?:[A-Za-z]:)?[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
 counts = ['^Tests:\s+(?:(?P<failed>\d+) failed, )?(?:(?P<skipped>\d+) skipped, )?(?:\d+ todo, )?(?:(?P<passed>\d+) passed, )?\d+ total', '^(?:.*\S:)?\s+Tests\s{2,}(?:(?P<failed>\d+) failed(?: \| )?)?(?:(?P<passed>\d+) passed)?(?:(?: \| )?(?P<skipped>\d+) skipped)?', '^\s*(?P<passed>\d+) pass(?:ing(?: \(.+\))?)?$', '^\s*(?P<failed>\d+) fail(?:ing)?$', '^\s*(?P<skipped>\d+) (?:pending|skip)$', '^(?:#|ℹ) pass (?P<passed>\d+)$', '^(?:#|ℹ) fail (?P<failed>\d+)$', '^(?:#|ℹ) skipped (?P<skipped>\d+)$', '^(?:ok|FAILED) \| (?P<passed>\d+) passed.* \| (?P<failed>\d+) failed']
 
 [[task]]
@@ -334,7 +334,7 @@ name = "{script}"
 scripts = "package.json"
 when = "package.json"
 command = ["npm", "run", "{script}"]
-problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
+problems = ['^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<severity>error|warning) (?P<message>TS.+)$', '^(?P<file>(?:[A-Za-z]:)?[^\s:][^:]*):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$']
 counts = ['^Tests:\s+(?:(?P<failed>\d+) failed, )?(?:(?P<skipped>\d+) skipped, )?(?:\d+ todo, )?(?:(?P<passed>\d+) passed, )?\d+ total', '^(?:.*\S:)?\s+Tests\s{2,}(?:(?P<failed>\d+) failed(?: \| )?)?(?:(?P<passed>\d+) passed)?(?:(?: \| )?(?P<skipped>\d+) skipped)?', '^\s*(?P<passed>\d+) pass(?:ing(?: \(.+\))?)?$', '^\s*(?P<failed>\d+) fail(?:ing)?$', '^\s*(?P<skipped>\d+) (?:pending|skip)$', '^(?:#|ℹ) pass (?P<passed>\d+)$', '^(?:#|ℹ) fail (?P<failed>\d+)$', '^(?:#|ℹ) skipped (?P<skipped>\d+)$', '^(?:ok|FAILED) \| (?P<passed>\d+) passed.* \| (?P<failed>\d+) failed']
 
 [[task]]
@@ -430,7 +430,7 @@ show = true
 name = "lint"
 when = "deno.json"
 command = ["deno", "lint", "--compact"]
-problems = ['^file://(?P<file>[^:]+): line (?P<line>\d+), col (?P<col>\d+)[ -]+(?P<message>.+)$']
+problems = ['^(?P<file>file://(?:/?[A-Za-z]:)?[^:]+): line (?P<line>\d+), col (?P<col>\d+)[ -]+(?P<message>.+)$']
 
 # Questions about a whole project. Last, so that a script of the same name wins.
 [[task]]

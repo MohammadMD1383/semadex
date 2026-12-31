@@ -45,11 +45,11 @@ pub fn add_source_roots(graph: &mut ProjectGraph, stubs: &Path) {
 
 /// Makes the stubs of the source sets in `folder` a part of `module`.
 fn add(module: &mut ModuleData, stubs: &Path, folder: &Path, sets: Vec<String>) {
-    let Ok(root) = folder.strip_prefix("/") else {
+    let Some(root) = stub_rel_path(folder) else {
         return;
     };
     for set in sets {
-        let path = stubs.join(root).join("src").join(&set);
+        let path = stubs.join(&root).join("src").join(&set);
         if std::fs::create_dir_all(&path).is_err() {
             continue;
         }
@@ -59,6 +59,32 @@ fn add(module: &mut ModuleData, stubs: &Path, folder: &Path, sets: Vec<String>) 
         };
         module.source_roots.push(SourceRoot { path, kind });
     }
+}
+
+/// Maps an absolute path to a relative path under the stubs directory, preserving Windows drive
+/// letters and UNC shares while keeping Unix `/work/app` as `work/app`.
+fn stub_rel_path(path: &Path) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                    out.push((drive as char).to_ascii_lowercase().to_string());
+                }
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                    out.push("unc");
+                    out.push(server);
+                    out.push(share);
+                }
+                _ => {}
+            },
+            Component::Normal(part) => out.push(part),
+            Component::RootDir | Component::CurDir | Component::ParentDir => {}
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
 }
 
 /// The folders in `src`, and `main` and `test` whether they are there or not.
@@ -112,14 +138,12 @@ mod tests {
             transitive_dependencies: false,
         });
         add_source_roots(&mut graph, &stubs);
+        let below = stubs.join(stub_rel_path(&root).unwrap()).join("work");
         let mut found: Vec<&Path> = graph.modules[0]
             .source_roots
             .iter()
             .filter(|root| root.kind != SourceRootKind::Test)
-            .map(|found| {
-                let below = stubs.join(root.strip_prefix("/").unwrap()).join("work");
-                found.path.strip_prefix(below).unwrap()
-            })
+            .map(|found| found.path.strip_prefix(&below).unwrap())
             .collect();
         found.sort();
         std::fs::remove_dir_all(&root).unwrap();

@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 const FROM: &str = "https://storage.googleapis.com/osv-vulnerabilities/Maven/all.zip";
@@ -73,8 +73,7 @@ pub struct Known {
 }
 
 pub fn about(libraries: &HashSet<&str>) -> Result<Known> {
-    let set = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let cache = set("XDG_CACHE_HOME").or_else(|| Some(set("HOME")?.join(".cache"))).unwrap_or_else(std::env::temp_dir).join("semadex/advisories");
+    let cache = crate::platform::cache_dir().join("semadex").join("advisories");
     let file = cache.join("maven-1.jsonl");
     let age = std::fs::metadata(&file).and_then(|m| m.modified()).ok().map(|t| SystemTime::now().duration_since(t).unwrap_or_default());
     let mut old = None;

@@ -18,7 +18,7 @@ pub fn run(args: &[String], cwd: &Path) -> Result<Value, String> {
     let root = cwd.ancestors().find(|d| d.join("composer.json").is_file()).unwrap_or(cwd);
     let places = [cwd.join(package), root.join("vendor").join(package)];
     let dir = places.iter().find(|p| p.is_dir()).ok_or_else(|| format!("{package} is not in vendor/ and is no folder; `semadex run packages` lists what is installed"))?;
-    let dir = dir.canonicalize().map_err(|e| e.to_string())?;
+    let dir = crate::process::try_canonical(dir).map_err(|e| e.to_string())?;
     let api = Api::read(&dir);
     if names.is_empty() { Ok(all(&api, package)) } else { named(&api, names, package) }
 }

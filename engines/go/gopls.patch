@@ -2354,15 +2354,17 @@ diff --git a/main.go b/main.go
 index 4343652..ed023cc 100644
 --- a/main.go
 +++ b/main.go
-@@ -11,7 +11,6 @@
+@@ -11,7 +11,8 @@
  package main
  
  import (
 -	"golang.org/x/telemetry"
++	"os"
++
  	"golang.org/x/tools/gopls/internal/cmd"
  	versionpkg "golang.org/x/tools/gopls/internal/version"
  )
-@@ -21,10 +20,7 @@ var version = "" // if set by the linker, overrides the gopls version
+@@ -21,10 +22,10 @@ var version = "" // if set by the linker, overrides the gopls version
  func main() {
  	versionpkg.VersionOverride = version
  
@@ -2371,6 +2373,9 @@ index 4343652..ed023cc 100644
 -		Upload:        true,
 -	})
 +	// semadex: no telemetry. gopls starts a second process for it, with 30 MB of its own.
++	if semadexCommand(os.Args[1:]) {
++		return
++	}
  
  	cmd.Main()
  }

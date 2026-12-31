@@ -6,6 +6,7 @@
 
 use crate::dap::Client;
 use crate::error::{Error, Result};
+use crate::platform;
 use crate::plugin::DebuggerSpec;
 use crate::text;
 use crate::workspace::Workspace;
@@ -138,7 +139,7 @@ impl Shared {
                 if let (Some(path), Some(line)) = (p["source"]["path"].as_str(), p["line"].as_u64())
                     && matches!(p["category"].as_str(), None | Some("console"))
                 {
-                    let hit = |b: &Breakpoint| b.log.is_some() && b.file == Path::new(path) && b.bound.unwrap_or(b.line) == line;
+                    let hit = |b: &Breakpoint| b.log.is_some() && same_path(&b.file, Path::new(path)) && b.bound.unwrap_or(b.line) == line;
                     s.breakpoints.iter_mut().filter(|b| hit(b)).for_each(|b| b.reached = true);
                     s.logs.push(json!({"path": path, "line": line, "text": said.trim_end()}));
                 } else {
@@ -310,7 +311,7 @@ fn finish(ws: &Workspace, p: &Value, program: &Arc<Program>) -> Result<Value> {
 
 /// `file:12`, `file:12 if n > 3`, `file:12 log n, total`, or both. A function in place of `file:12` stands for its first statement.
 fn breakpoints(ws: &Workspace, p: &Value) -> Result<Vec<Breakpoint>> {
-    let cwd = Path::new(p["cwd"].as_str().unwrap_or("/"));
+    let cwd = p["cwd"].as_str().map(Path::new).unwrap_or(&ws.root);
     let mut out = Vec::new();
     for given in p["at"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         let (place, condition, log) = parts(given);
@@ -474,9 +475,9 @@ fn short(value: &str) -> String {
 fn debugger<'a>(ws: &'a Workspace, command: &[String], breakpoints: &[Breakpoint]) -> Result<&'a DebuggerSpec> {
     let all = || ws.plugins.iter().flat_map(|p| &p.debuggers);
     let extension = |b: &Breakpoint| b.file.extension().and_then(|e| e.to_str()).map(str::to_owned);
-    let program = Path::new(&command[0]).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let program = platform::program_name(&command[0]);
     let by_file = breakpoints.iter().filter_map(extension).find_map(|e| all().find(|d| d.files.contains(&e)));
-    by_file.or_else(|| all().find(|d| d.programs.iter().any(|p| p == program))).ok_or_else(|| {
+    by_file.or_else(|| all().find(|d| d.programs.iter().any(|p| platform::same_program(p, &program)))).ok_or_else(|| {
         let known: Vec<&str> = all().flat_map(|d| d.programs.iter().map(String::as_str)).collect();
         let known = if known.is_empty() { "no installed plugin has a debugger".into() } else { format!("programs known: {}", known.join(", ")) };
         Error::new(crate::error::Kind::NoEngine, format!("no debugger for `{program}`; {known}"))
@@ -492,8 +493,8 @@ fn attacher<'a>(ws: &'a Workspace, breakpoints: &[Breakpoint], pid: u64) -> Resu
         return all.find(|d| breakpoints.iter().any(|b| has(d, b))).ok_or_else(|| none("programs of this language can't be debugged once they run; use `debug start`"));
     }
     let words = words_of(pid);
-    let program = words.first().and_then(|w| Path::new(w).file_name()?.to_str());
-    if let Some(d) = program.and_then(|p| all.clone().find(|d| d.programs.iter().any(|n| n == p))) {
+    let program = words.first().map(|w| platform::program_name(w));
+    if let Some(d) = program.and_then(|p| all.clone().find(|d| d.programs.iter().any(|n| platform::same_program(n, &p)))) {
         return Ok(d);
     }
     match (all.next(), all.next()) {
@@ -505,13 +506,20 @@ fn attacher<'a>(ws: &'a Workspace, breakpoints: &[Breakpoint], pid: u64) -> Resu
 
 /// What a process was started with, where the system tells.
 fn words_of(pid: u64) -> Vec<String> {
-    if let Ok(all) = std::fs::read(format!("/proc/{pid}/cmdline")) {
-        return all.split(|b| *b == 0).filter(|w| !w.is_empty()).map(|w| String::from_utf8_lossy(w).into_owned()).collect();
+    #[cfg(windows)]
+    {
+        platform::process_image_name(pid as u32).into_iter().collect()
     }
-    // Systems without /proc.
-    let ps = std::process::Command::new("ps").args(["-ww", "-o", "args=", "-p", &pid.to_string()]).output();
-    let said = ps.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-    said.split_whitespace().map(str::to_owned).collect()
+    #[cfg(not(windows))]
+    {
+        if let Ok(all) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+            return all.split(|b| *b == 0).filter(|w| !w.is_empty()).map(|w| String::from_utf8_lossy(w).into_owned()).collect();
+        }
+        // Systems without /proc.
+        let ps = std::process::Command::new("ps").args(["-ww", "-o", "args=", "-p", &pid.to_string()]).output();
+        let said = ps.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        said.split_whitespace().map(str::to_owned).collect()
+    }
 }
 
 fn started_with(pid: u64) -> String {
@@ -526,7 +534,8 @@ fn start(ws: &Workspace, p: &Value) -> Result<Program> {
         return Err(Error::usage("give the command to debug, for example: debug start --at src/a.ts:12 -- node src/a.ts"));
     }
     let breakpoints = breakpoints(ws, p)?;
-    let cwd = p["cwd"].as_str().unwrap_or("/");
+    let cwd_buf = ws.root.to_string_lossy().into_owned();
+    let cwd = p["cwd"].as_str().unwrap_or(&cwd_buf);
     let (spec, name) = match pid {
         Some(_) if !command.is_empty() => return Err(Error::usage("give either a command or the pid of a program that runs already")),
         Some(pid) => (attacher(ws, &breakpoints, pid)?, started_with(pid)),
@@ -638,7 +647,9 @@ impl Program {
                 }
             }
             for l in v["logs"].as_array_mut().into_iter().flatten() {
-                l["path"] = json!(ws.shown(Path::new(l["path"].as_str().unwrap_or(""))));
+                let raw = Path::new(l["path"].as_str().unwrap_or(""));
+                let norm = platform::canonical(raw).unwrap_or_else(|_| platform::normalize_path(raw.to_owned()));
+                l["path"] = json!(ws.shown(&norm));
             }
             if s.ended {
                 v["state"] = json!("ended");
@@ -666,7 +677,12 @@ impl Program {
         let frames = self.frames()?;
         let n = self.frame_number(ws, p, &frames)?;
         let frame = &frames[n - 1];
-        let path = |f: &Value| f["source"]["path"].as_str().map(PathBuf::from);
+        let path = |f: &Value| {
+            f["source"]["path"].as_str().map(|p| {
+                let raw = Path::new(p);
+                platform::canonical(raw).unwrap_or_else(|_| platform::normalize_path(raw.to_owned()))
+            })
+        };
         if let Some(file) = path(frame) {
             let line = frame["line"].as_u64().unwrap_or(1);
             v["path"] = json!(ws.shown(&file));
@@ -711,9 +727,23 @@ impl Program {
     }
 }
 
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let norm = |p: &Path| platform::canonical(p).unwrap_or_else(|_| platform::normalize_path(p.to_owned()));
+    let (a, b) = (norm(a), norm(b));
+    if cfg!(windows) {
+        platform::slash(&a).eq_ignore_ascii_case(&platform::slash(&b))
+    } else {
+        a == b
+    }
+}
+
 /// A call in the project's own code, not in a library that lies in its folder.
 fn own(ws: &Workspace, frame: &Value) -> bool {
-    let Some(path) = frame["source"]["path"].as_str().map(Path::new) else { return false };
+    let Some(raw) = frame["source"]["path"].as_str().map(Path::new) else { return false };
+    let path = platform::canonical(raw).unwrap_or_else(|_| platform::normalize_path(raw.to_owned()));
     let library = |c: std::path::Component| matches!(c.as_os_str().to_str(), Some("node_modules" | "vendor" | "site-packages"));
     path.starts_with(&ws.root) && !path.components().any(library)
 }

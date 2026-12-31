@@ -215,7 +215,7 @@ pub fn run(ws: &Workspace, cwd: &Path, args: &[String], limit: usize) -> Result<
             "--base" => base = left.next().filter(|b| !b.starts_with('-')).cloned().ok_or_else(|| Error::usage(USAGE))?,
             "--tokens" => least = left.next().and_then(|n| n.parse().ok()).filter(|n| *n >= 10).ok_or_else(|| Error::usage(USAGE))?,
             o if o.starts_with('-') => return Err(Error::usage(USAGE)),
-            a => asked.push([cwd.join(a), ws.root.join(a)].iter().find_map(|p| p.canonicalize().ok()).ok_or_else(|| Error::not_found(format!("no such file or folder: {a}")))?),
+            a => asked.push([cwd.join(a), ws.root.join(a)].iter().find_map(|p| crate::platform::canonical(p).ok()).ok_or_else(|| Error::not_found(format!("no such file or folder: {a}")))?),
         }
     }
     if changed {

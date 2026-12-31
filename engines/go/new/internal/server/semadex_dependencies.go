@@ -216,7 +216,7 @@ func (s *server) dependenciesTask(ctx context.Context, cwd string, args []string
 		if !filepath.IsAbs(path) {
 			path = filepath.Join(cwd, path)
 		}
-		path = filepath.Clean(strings.TrimSuffix(path, "/..."))
+		path = strings.TrimSuffix(filepath.Clean(path), string(filepath.Separator)+"...")
 		if !slices.ContainsFunc(uses, func(u golang.SemadexUse) bool { return within(u.FromFile, path) || within(u.ToFile, path) }) &&
 			!slices.ContainsFunc(slices.Collect(maps.Values(dirs)), func(d string) bool { return within(d, path) }) {
 			var similar []string

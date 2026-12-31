@@ -91,7 +91,7 @@ fn relative(from: &Path, to: &Path) -> String {
 
 /// `new` written as `spec` writes `old`: with its ending, that of the compiled file, or none.
 fn styled(spec: &str, old: &Path, new: &str) -> String {
-    let name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_owned();
+    let name = |p: &str| p.rsplit(['/', '\\']).next().unwrap_or(p).to_owned();
     let old_name = old.file_name().and_then(|n| n.to_str()).unwrap_or("").to_owned();
     let last = name(spec);
     if last == old_name {
@@ -216,7 +216,7 @@ fn corrected(spec: &str, file: &Path, names: &Names) -> Option<String> {
     let prefix = path.split('/').take(n).collect::<Vec<_>>().join("/");
     // The rest of the path has to be there for the alias to mean the same folder.
     let to = match new.strip_prefix(&base) {
-        Ok(inside) => styled(path, &old, &format!("{prefix}/{}", inside.display())),
+        Ok(inside) => styled(path, &old, &format!("{prefix}/{}", crate::platform::slash(inside))),
         Err(_) => styled(path, &old, &relative(new_dir, &new)),
     };
     (to != path).then(|| to + query)
@@ -575,7 +575,9 @@ fn settings(e: &Engine, moves: &[Move], edit: &mut Value) -> Vec<String> {
         let is_package = name == "package.json";
         for m in moves {
             // From the nearest folder that both are in. `src/a.ts` says enough, `a.ts` alone does not.
-            let Some(tail) = m.old.ancestors().skip(1).find(|d| f.starts_with(d)).and_then(|d| m.old.strip_prefix(d).ok()).and_then(Path::to_str) else { continue };
+            let Some(tail_rel) = m.old.ancestors().skip(1).find(|d| f.starts_with(d)).and_then(|d| m.old.strip_prefix(d).ok()) else { continue };
+            let tail_buf = crate::platform::slash(tail_rel);
+            let tail = tail_buf.as_str();
             let is_vague = !tail.contains('/') && m.old.is_dir();
             if is_vague && !is_package {
                 continue;
@@ -624,7 +626,7 @@ fn settings(e: &Engine, moves: &[Move], edit: &mut Value) -> Vec<String> {
                         corrected.push(start..r.end);
                     }
                     _ if r.len() < tail.len() || is_vague => {}
-                    _ => out.push(format!("{}:{}", f.strip_prefix(e.root()).unwrap_or(f).display(), line.as_u64().unwrap_or(0) + 1)),
+                    _ => out.push(format!("{}:{}", crate::platform::slash(f.strip_prefix(e.root()).unwrap_or(f)), line.as_u64().unwrap_or(0) + 1)),
                 }
             }
         }

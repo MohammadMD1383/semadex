@@ -390,7 +390,7 @@ impl Engine {
                     if to.as_str().and_then(text::path_of).is_none_or(|f| self.workspace(&f).is_none()) {
                         let at = at["line"].as_u64().unwrap_or(0) + 1;
                         let file = u.as_str().and_then(text::path_of).unwrap_or_default();
-                        let file = file.strip_prefix(self.root()).unwrap_or(&file).display().to_string();
+                        let file = text::relative(self.root(), &file);
                         return Err(failure(format!("Cannot rename `{name}`: in {} it is a library's at {file}:{at}", w.shown())));
                     }
                     todo.push_back((to, start));
@@ -486,7 +486,7 @@ impl Engine {
             for i in names(&t, name) {
                 let at = text::position(&t, i);
                 if !told.contains(&key(&json!(text::uri(&f)), &at)) {
-                    found.push(format!("{}:{}", f.strip_prefix(self.root()).unwrap_or(&f).display(), at["line"].as_u64().unwrap_or(0) + 1));
+                    found.push(format!("{}:{}", text::relative(self.root(), &f), at["line"].as_u64().unwrap_or(0) + 1));
                 }
             }
         }
@@ -555,7 +555,7 @@ impl Engine {
         }
         let all: Vec<String> = found
             .iter()
-            .flat_map(|(f, lines)| lines.iter().map(move |l| format!("{}:{l}", f.strip_prefix(self.root()).unwrap_or(f).display())))
+            .flat_map(|(f, lines)| lines.iter().map(move |l| format!("{}:{l}", text::relative(self.root(), f))))
             .collect();
         if all.is_empty() {
             return;

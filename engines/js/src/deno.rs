@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -258,7 +258,22 @@ pub struct Deno {
 }
 
 fn text(p: &Path) -> String {
-    p.to_string_lossy().into_owned()
+    crate::platform::slash(p)
+}
+
+/// Lexically resolves `.` and `..` in a filesystem path without prepending `/` before a Windows drive letter.
+fn clean(p: &Path) -> String {
+    let s = text(p);
+    let (prefix, rest) = if crate::platform::has_drive_prefix(&s) { (&s[..2], &s[2..]) } else { ("", s.as_str()) };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => _ = parts.pop(),
+            part => parts.push(part),
+        }
+    }
+    format!("{prefix}/{}", parts.join("/"))
 }
 
 /// The start of a name such as `npm:a`, if it is one that only Deno has.
@@ -348,15 +363,15 @@ impl Deno {
         for f in walk.flatten().map(ignore::DirEntry::into_path).filter(|p| p.extension().is_some_and(|x| matches!(x.to_str(), Some("ts" | "tsx" | "mts" | "js" | "jsx" | "mjs")))) {
             let (Ok(source), Some(dir)) = (std::fs::read_to_string(&f), f.parent()) else { continue };
             for (types, name) in typed_imports(&source) {
-                let types = if types.starts_with('.') { join("file://", &text(&dir.join(types)))["file://".len()..].to_owned() } else { types.to_owned() };
+                let types = if types.starts_with('.') { clean(&dir.join(types)) } else { types.to_owned() };
                 if !name.starts_with('.') {
                     self.typed.entry(name.to_owned()).or_insert(types);
                     continue;
                 }
                 // `a.d.ts` comes before `a.js`.
-                let file = join("file://", &text(&dir.join(name)))["file://".len()..].to_owned();
+                let file = clean(&dir.join(name));
                 let Some(beside) = declaration_of(&file).filter(|b| !Path::new(b).is_file() && *b != types) else { continue };
-                let (from, has_default) = (json!(types), !types.starts_with('/') || std::fs::read_to_string(&types).is_ok_and(|t| t.contains("export default") || t.contains("as default") || t.contains("export =")));
+                let (from, has_default) = (json!(types), !Path::new(&types).is_absolute() || std::fs::read_to_string(&types).is_ok_and(|t| t.contains("export default") || t.contains("as default") || t.contains("export =")));
                 self.texts.insert(beside, format!("export * from {from};\n{}", if has_default { format!("export {{ default }} from {from};\n") } else { String::new() }));
             }
         }
@@ -364,7 +379,7 @@ impl Deno {
 
     /// The folder with the declarations that Deno brings along, those for node among them.
     fn library() -> Option<PathBuf> {
-        let version = Command::new("deno").arg("--version").output().ok().filter(|o| o.status.success())?;
+        let version = crate::platform::command("deno").arg("--version").output().ok().filter(|o| o.status.success())?;
         let version = String::from_utf8_lossy(&version.stdout).split_whitespace().nth(1)?.to_owned();
         // The last number is for another way of keeping them.
         let dir = PathBuf::from(format!("{}/types/{version}-1", *STORE));
@@ -415,7 +430,7 @@ impl Deno {
             let whole = |s: &str| if folder && key.ends_with('/') { (format!("{key}*"), json!([format!("{}/*", s.trim_end_matches('/'))])) } else { (key.clone(), json!([s])) };
             if let Some(types) = self.typed.get(&key).cloned() {
                 self.typed.insert(to.clone(), types.clone());
-                let at = if types.starts_with('/') { Some(types) } else { self.found(i, &types) };
+                let at = if Path::new(&types).is_absolute() { Some(types) } else { self.found(i, &types) };
                 if let Some(at) = at {
                     paths.extend([whole(&at)]);
                     continue;
@@ -438,7 +453,7 @@ impl Deno {
                 let at = if folder { Some(format!("{}/{}", *STORE, to.replacen("://", "/", 1))) } else { self.found(i, &to) };
                 paths.extend(at.map(|at| whole(&at)));
             } else if to.starts_with(['.', '/']) {
-                paths.extend([whole(&join("file://", &text(&base.join(&to)))["file://".len()..])]);
+                paths.extend([whole(&clean(&base.join(&to)))]);
             }
         }
         // Types for packages without any are found by name.
@@ -469,7 +484,7 @@ impl Deno {
         let mut options = json!({
             "strict": true, "noImplicitOverride": true, "allowJs": true, "allowImportingTsExtensions": true, "noEmit": true,
             "target": "esnext", "module": "esnext", "moduleResolution": "bundler", "moduleDetection": "force", "isolatedModules": true,
-            "resolveJsonModule": true, "skipLibCheck": true, "customConditions": ["deno", "node"], "jsx": "react", "rootDir": "/", "libReplacement": true,
+            "resolveJsonModule": true, "skipLibCheck": true, "customConditions": ["deno", "node"], "jsx": "react", "rootDir": crate::platform::root_dir(&dir), "libReplacement": true,
         });
         let set = options.as_object_mut().expect("just made");
         for c in [top, own] {
@@ -618,7 +633,7 @@ impl Deno {
 
     fn find(&self, i: usize, spec: &str) -> Option<String> {
         if let Some(types) = self.typed.get(spec).filter(|t| *t != spec) {
-            return if types.starts_with('/') { Some(types.clone()) } else { self.found(i, types) };
+            return if Path::new(types).is_absolute() { Some(types.clone()) } else { self.found(i, types) };
         }
         if spec.starts_with("http:") || spec.starts_with("https:") {
             return self.remote(spec, 0);
@@ -714,8 +729,8 @@ impl Deno {
                 return Some(found);
             }
         }
-        // As a file name: `?`, and an ending that says what it is.
-        let mut name = url.replacen("://", "/", 1).replace(['?', '#'], "%3F");
+        // As a file name: `:`, `?`, `#`, and an ending that says what it is.
+        let mut name = url.replacen("://", "/", 1).replace(':', "_PORT").replace(['?', '#'], "%3F");
         if known.is_none() || url.contains('?') {
             name += ending;
         }
@@ -748,7 +763,7 @@ impl Deno {
 /// Every declaration file inside of Deno. `deno types` prints only some, and its language server
 /// gives each by its name.
 fn assets() -> Option<HashMap<String, String>> {
-    let mut server = Command::new("deno").args(["lsp", "-q"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut server = crate::platform::command("deno").args(["lsp", "-q"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let (mut to, from) = (server.stdin.take()?, server.stdout.take()?);
     let (tx, rx) = channel();
     std::thread::spawn(move || {
@@ -847,7 +862,8 @@ pub fn name_endings(asked: &Value, edits: &mut Value) {
 
 fn with_endings(text: &str, dir: &Path, new: &[PathBuf]) -> Option<String> {
     let full = |spec: &str| {
-        let at = PathBuf::from(&join("file://", &self::text(&dir.join(spec)))["file://".len()..]);
+        let cleaned = clean(&dir.join(spec));
+        let at = if cfg!(windows) { PathBuf::from(cleaned.replace('/', "\\")) } else { PathBuf::from(cleaned) };
         let is_there = |f: &PathBuf| f.is_file() || new.contains(f);
         if !spec.starts_with("./") && !spec.starts_with("../") || is_there(&at) {
             return None;
@@ -876,15 +892,16 @@ fn with_endings(text: &str, dir: &Path, new: &[PathBuf]) -> Option<String> {
 
 /// What `deno check` says about the project in `dir`, one line for each problem.
 pub fn verify(dir: &Path) -> crate::Answer {
-    let out = Command::new("deno").args(["check", "--quiet", "."]).env("NO_COLOR", "1").current_dir(dir).stdin(Stdio::null()).output();
+    let out = crate::platform::command("deno").args(["check", "--quiet", "."]).env("NO_COLOR", "1").current_dir(dir).stdin(Stdio::null()).output();
     let out = out.map_err(|e| crate::failure(format!("deno: {e}")))?;
     let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let (mut found, mut message): (Vec<Value>, Vec<&str>) = Default::default();
     for line in said.lines() {
-        let place = line.trim_start().strip_prefix("at file://").and_then(|p| {
+        let place = line.trim_start().strip_prefix("at ").filter(|p| p.starts_with("file://")).and_then(|p| {
             let mut parts = p.rsplitn(3, ':');
             let (col, line) = (parts.next()?.parse::<usize>().ok()?, parts.next()?.parse::<usize>().ok()?);
-            Some((parts.next()?, line, col))
+            let file = crate::text::path_of(parts.next()?)?;
+            Some((file, line, col))
         });
         if line.starts_with("TS") && line.contains("[ERROR]: ") {
             message = vec![line];
@@ -894,7 +911,7 @@ pub fn verify(dir: &Path) -> crate::Answer {
             message.truncate(message.len() - if marked { 2 } else { 0 });
             let (code, first) = message[0].split_once(" [ERROR]: ").unwrap_or(("", message[0]));
             let text = [&[first], &message[1..]].concat().join("\n").trim_end().to_owned();
-            let file = Path::new(file).strip_prefix(dir).unwrap_or(Path::new(file)).display().to_string();
+            let file = crate::platform::slash(file.strip_prefix(dir).unwrap_or(&file));
             found.push(json!({"file": file, "line": row, "col": col, "severity": "error", "code": code, "message": text}));
             message.clear();
         } else if !message.is_empty() {
@@ -974,5 +991,16 @@ fn write(file: &Path, text: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(file.parent().unwrap_or(Path::new("/")))?;
     let half = PathBuf::from(format!("{}.{}-{:?}", file.display(), std::process::id(), std::thread::current().id()));
     std::fs::write(&half, text)?;
-    std::fs::rename(&half, file)
+    if let Err(e) = std::fs::rename(&half, file) {
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(file);
+            if std::fs::rename(&half, file).is_ok() {
+                return Ok(());
+            }
+        }
+        let _ = std::fs::remove_file(&half);
+        return Err(e);
+    }
+    Ok(())
 }

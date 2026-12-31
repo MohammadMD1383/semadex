@@ -2,9 +2,9 @@ name: Rust engine
 on:
   push:
     branches: [main]
-    paths: ["engines/rust/**", "plugins/rust/**", "scripts/build-engines.sh", ".github/workflows/rust-engine.yml"]
+    paths: ["engines/rust/**", "plugins/rust/**", "scripts/build-engines.sh", "scripts/build-engines.ps1", ".github/workflows/rust-engine.yml"]
   pull_request:
-    paths: ["engines/rust/**", "plugins/rust/**", "scripts/build-engines.sh", ".github/workflows/rust-engine.yml"]
+    paths: ["engines/rust/**", "plugins/rust/**", "scripts/build-engines.sh", "scripts/build-engines.ps1", ".github/workflows/rust-engine.yml"]
 permissions:
   contents: read
 # A new push ends the checks of the one before: there are few Macs, and the newest state has all changes.
@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     # A hanging test would run for six hours.
     timeout-minutes: 60
@@ -27,11 +27,16 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: plugins/rust/bin
-          key: rust-tools-${{ runner.os }}-${{ hashFiles('engines/rust/fetch.sh', 'engines/rust/ridx.patch', 'scripts/build-engines.sh', 'engines/rust/toolchain') }}
+          key: rust-tools-${{ runner.os }}-${{ hashFiles('engines/rust/fetch.sh', 'engines/rust/ridx.patch', 'scripts/build-engines.sh', 'scripts/build-engines.ps1', 'engines/rust/toolchain') }}
       - run: rustup toolchain install stable --profile minimal --component clippy
-      - run: rustup toolchain install "$(cat engines/rust/toolchain)" --profile minimal --component rust-src,rustc-dev,llvm-tools
-      - if: steps.bin.outputs.cache-hit != 'true'
+      - if: runner.os != 'Windows'
+        run: rustup toolchain install "$(cat engines/rust/toolchain)" --profile minimal --component rust-src,rustc-dev,llvm-tools
+      - if: runner.os == 'Windows'
+        run: rustup toolchain install (Get-Content engines/rust/toolchain -Raw).Trim() --profile minimal --component rust-src,rustc-dev,llvm-tools
+      - if: steps.bin.outputs.cache-hit != 'true' && runner.os != 'Windows'
         run: scripts/build-engines.sh rust
+      - if: steps.bin.outputs.cache-hit != 'true' && runner.os == 'Windows'
+        run: pwsh -File scripts/build-engines.ps1 rust
       # At once, so that a failing test doesn't lose them.
       - if: steps.bin.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -49,7 +54,94 @@ jobs:
           echo "7597239aa3769e75058be5ed359dbfe067f5e7714a5f052c45dd81d509aec17f  $RUNNER_TEMP/samply.tar.xz" | shasum -a 256 -c
           tar xf "$RUNNER_TEMP/samply.tar.xz" -C "$RUNNER_TEMP" --strip-components 1
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
-      - run: cargo test --locked
+      - if: runner.os == 'Windows'
+        run: |
+          $llvmBin = 'C:\Program Files\LLVM\bin'
+          $dapWorks = $false
+          if (Test-Path "$llvmBin\lldb-dap.exe") {
+            & "$llvmBin\lldb-dap.exe" --version *> $null
+            $dapWorks = ($LASTEXITCODE -eq 0)
+          }
+          if (-not $dapWorks) {
+            # Preinstalled Windows LLVM (e.g. 22.1.3/22.1.4) crashes in lldb-dap.exe with 0xC0000409 (LLVM #193971).
+            # Official LLVM-23.1.7-win64.msi includes LLDB/lldb-dap (clang+llvm tarballs omit lldb), fixes the crash,
+            # and uses Python's stable C API (python3.dll).
+            $llvmMsi = Join-Path $env:RUNNER_TEMP 'LLVM-23.1.7-win64.msi'
+            $llvmDir = Join-Path $env:RUNNER_TEMP 'llvm-23.1.7'
+            Invoke-WebRequest -Uri 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/LLVM-23.1.7-win64.msi' -OutFile $llvmMsi
+            $llvmHash = (Get-FileHash -Algorithm SHA256 -Path $llvmMsi).Hash.ToLowerInvariant()
+            if ($llvmHash -ne 'cd0b22824b56c238f1049d87d62e849469b1cc8e8101b594e1d96d66d12ddbac') {
+              Write-Error "llvm sha256 mismatch: $llvmHash"
+              exit 1
+            }
+            New-Item -ItemType Directory -Force -Path $llvmDir | Out-Null
+            $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/a', $llvmMsi, '/qn', "TARGETDIR=$llvmDir") -Wait -PassThru
+            if ($proc.ExitCode -ne 0) {
+              Write-Error "msiexec /a failed with exit code $($proc.ExitCode)"
+              exit $proc.ExitCode
+            }
+            Remove-Item -Force -ErrorAction SilentlyContinue $llvmMsi
+            $dapFound = Get-ChildItem -Path $llvmDir -Filter 'lldb-dap.exe' -Recurse | Select-Object -First 1
+            if (-not $dapFound) {
+              Write-Error "lldb-dap.exe not found in extracted LLVM MSI"
+              exit 1
+            }
+            $llvmBin = $dapFound.DirectoryName
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+          $env:PATH = "$llvmBin;$env:PATH"
+          # Ensure the Python DLL imported by liblldb.dll (python3.dll or python3XX.dll) is on PATH and PYTHONHOME.
+          if ((Test-Path "$llvmBin\llvm-readobj.exe") -and (Test-Path "$llvmBin\liblldb.dll")) {
+            $pyDll = (& "$llvmBin\llvm-readobj.exe" --coff-imports "$llvmBin\liblldb.dll" | Select-String -Pattern 'Name:\s*(python3(?:\d+)?\.dll)' | ForEach-Object { $_.Matches[0].Groups[1].Value } | Select-Object -First 1)
+            if ($pyDll) {
+              Write-Host "liblldb.dll imports $pyDll"
+              $roots = @('C:\hostedtoolcache\windows\Python', 'C:\Python312', 'C:\Python311', 'C:\Python310', 'C:\Python313') | Where-Object { Test-Path $_ }
+              $found = $roots | ForEach-Object { Get-ChildItem -Path $_ -Filter $pyDll -Recurse -ErrorAction SilentlyContinue } | Where-Object { $_.FullName -notmatch '\\(x86|arm64)\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+              if (-not $found -and $pyDll -match '^python(3\d+)\.dll$') {
+                $pkg = "python$($Matches[1])"
+                Write-Host "Installing $pkg for $pyDll"
+                choco install -y $pkg --no-progress
+                $found = @('C:\Python310', 'C:\Python311', 'C:\Python312', 'C:\Python313', 'C:\tools') | Where-Object { Test-Path $_ } | ForEach-Object { Get-ChildItem -Path $_ -Filter $pyDll -Recurse -ErrorAction SilentlyContinue } | Select-Object -First 1
+              }
+              if ($found) {
+                Write-Host "Adding $($found.DirectoryName) to PATH and PYTHONHOME for $pyDll"
+                Add-Content -Path $env:GITHUB_PATH -Value $found.DirectoryName
+                Add-Content -Path $env:GITHUB_ENV -Value "PYTHONHOME=$($found.DirectoryName)"
+                $env:PATH = "$($found.DirectoryName);$env:PATH"
+                $env:PYTHONHOME = $found.DirectoryName
+              }
+            }
+          }
+          $dap = Get-Command lldb-dap.exe -ErrorAction SilentlyContinue
+          if (-not $dap) {
+            Write-Error "lldb-dap.exe not found on PATH"
+            exit 1
+          }
+          Write-Host "lldb-dap: $($dap.Source)"
+          & $dap.Source --version 2>&1 | ForEach-Object { Write-Host $_ }
+          Write-Host "lldb-dap --version exit: $LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $samplyZip = Join-Path $env:RUNNER_TEMP 'samply.zip'
+          Invoke-WebRequest -Uri 'https://github.com/mstange/samply/releases/download/samply-v0.13.1/samply-x86_64-pc-windows-msvc.zip' -OutFile $samplyZip
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $samplyZip).Hash.ToLowerInvariant()
+          if ($hash -ne '8fed74dac18197bbb2520125b0199255e09709bed7903a7672a06225a5d7e976') {
+            Write-Error "samply sha256 mismatch: $hash"
+            exit 1
+          }
+          $samplyDir = Join-Path $env:RUNNER_TEMP 'samply'
+          Expand-Archive -Path $samplyZip -DestinationPath $samplyDir -Force
+          $samplyExe = Get-ChildItem -Path $samplyDir -Filter 'samply.exe' -Recurse | Select-Object -First 1
+          if ($samplyExe) {
+            Add-Content -Path $env:GITHUB_PATH -Value $samplyExe.DirectoryName
+            Write-Host "samply: $($samplyExe.FullName)"
+          }
+          $xperf = @(
+            (Get-Command xperf.exe -ErrorAction SilentlyContinue | ForEach-Object Source),
+            'C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\xperf.exe'
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          Write-Host "xperf: $(if ($xperf) { $xperf } else { 'not found' })"
+          exit 0
+      - run: cargo test --locked --no-fail-fast
         working-directory: engines/rust
       # What macOS uses to profile, tried here because it writes the same recordings.
       - name: Profile with samply

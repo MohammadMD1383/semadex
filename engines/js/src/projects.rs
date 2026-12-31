@@ -75,13 +75,18 @@ fn read_config(config: &Path) -> Option<Config> {
     // Everything the parser allocates is freed with the region.
     let region = Region::new(64 << 10);
     let _scope = region.enter();
-    let host = Host { fs: Arc::new(Configs(disk())), dir: config.parent()?.to_string_lossy().into_owned() };
-    let name = config.to_string_lossy();
+    let dir = crate::platform::slash(config.parent()?);
+    let name = crate::platform::slash(config);
+    let host = Host { fs: Arc::new(Configs(disk())), dir };
     let (parsed, _) = tsrs_tsoptions::get_parsed_command_line_of_config_file(&name, None, None, &host, None);
     let options = &parsed?.parsed_config;
-    let files = options.file_names.iter().map(PathBuf::from).collect();
+    let to_path = |s: &str| {
+        let p = if cfg!(windows) { PathBuf::from(s.replace('/', "\\")) } else { PathBuf::from(s) };
+        crate::platform::normalize_path(p)
+    };
+    let files = options.file_names.iter().map(|s| to_path(s)).collect();
     let references = options.project_references.iter().map(|r| {
-        let p = PathBuf::from(&r.path);
+        let p = to_path(&r.path);
         if p.extension().is_some_and(|e| e == "json") { p } else { p.join("tsconfig.json") }
     });
     let types = options.compiler_options.as_ref().and_then(|o| o.types.clone()).unwrap_or_default();
@@ -90,8 +95,8 @@ fn read_config(config: &Path) -> Option<Config> {
 
 /// The compiler options of a config, as tsrs uses them. They live as long as the current region.
 pub fn options_of(config: &Path, fs: &Arc<dyn FS>) -> Option<P<CompilerOptions>> {
-    let host = Host { fs: fs.clone(), dir: config.parent()?.to_string_lossy().into_owned() };
-    let (parsed, _) = tsrs_tsoptions::get_parsed_command_line_of_config_file(&config.to_string_lossy(), None, None, &host, None);
+    let host = Host { fs: fs.clone(), dir: crate::platform::slash(config.parent()?) };
+    let (parsed, _) = tsrs_tsoptions::get_parsed_command_line_of_config_file(&crate::platform::slash(config), None, None, &host, None);
     parsed?.parsed_config.compiler_options
 }
 
@@ -121,11 +126,13 @@ fn read_source(file: &Path) -> std::io::Result<String> {
 }
 
 fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added, Vec<PathBuf>, Vec<String>) {
+    let root = crate::platform::normalize_path(root.to_path_buf());
+    let root = root.as_path();
     let (mut files, mut configs, mut components) = (HashMap::new(), Vec::new(), Vec::new());
     let (mut packages, mut denos, mut flows) = (Vec::new(), Vec::new(), Vec::new());
     let walk = ignore::WalkBuilder::new(root).hidden(false).require_git(false).filter_entry(|e| e.depth() == 0 || !is_no_source(e.path())).build();
     for e in walk.flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file())) {
-        let p = e.into_path();
+        let p = crate::platform::normalize_path(e.into_path());
         if CONFIGS.iter().any(|c| p.ends_with(c)) {
             configs.push(p);
         } else if p.ends_with(".flowconfig") {
@@ -144,7 +151,7 @@ fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added, Vec<PathBuf>, Ve
     }
     pnp::load(root, &packages, &denos);
     let made = pnp::deno_configs();
-    configs.extend(made.iter().map(|(p, _)| p.clone()));
+    configs.extend(made.iter().map(|(p, _)| crate::platform::normalize_path(p.clone())));
     let mut read: HashMap<PathBuf, Config> = HashMap::new();
     while let Some(c) = configs.pop() {
         if read.contains_key(&c) {
@@ -160,7 +167,7 @@ fn scan(root: &Path) -> (HashMap<PathBuf, Vec<PathBuf>>, Added, Vec<PathBuf>, Ve
         read.insert(c, config);
     }
     let mut added = uncovered::add(root, &mut files, &read, &flows, read_config);
-    added.texts.extend(made.into_iter().map(|(p, t)| (p.to_string_lossy().into_owned(), t)));
+    added.texts.extend(made.into_iter().map(|(p, t)| (crate::platform::slash(&p), t)));
     let name = |d: &PathBuf| serde_json::from_str::<Value>(&std::fs::read_to_string(d.join("package.json")).ok()?).ok()?["name"].as_str().map(str::to_owned);
     let names = packages.iter().filter_map(name).filter(|n| !n.is_empty()).collect();
     (files, added, components, names)
@@ -361,7 +368,8 @@ impl Projects {
     }
 
     fn owners(&self, file: &Path) -> &[PathBuf] {
-        self.files.as_ref().and_then(|f| f.get(file)).map_or(&[], Vec::as_slice)
+        let key = crate::platform::normalize_path(file.to_path_buf());
+        self.files.as_ref().and_then(|f| f.get(&key)).map_or(&[], Vec::as_slice)
     }
 
     pub fn is_covered(&self, file: &Path) -> bool {
@@ -369,17 +377,19 @@ impl Projects {
     }
 
     pub fn is_loaded(&self, file: &Path) -> bool {
-        nearest(file, self.owners(file)).any(|o| self.loaded.contains(o))
+        let key = crate::platform::normalize_path(file.to_path_buf());
+        nearest(&key, self.owners(&key)).any(|o| self.loaded.contains(o))
     }
 
     /// After a file was opened: tsrs has the projects of its own configs now, or will not take them.
     pub fn opened(&mut self, file: &Path) {
-        let own: Vec<PathBuf> = nearest(file, self.owners(file)).cloned().collect();
+        let key = crate::platform::normalize_path(file.to_path_buf());
+        let own: Vec<PathBuf> = nearest(&key, self.owners(&key)).cloned().collect();
         self.loaded.extend(own);
     }
 
     pub fn loaded(&mut self, config: &Path) {
-        self.loaded.insert(config.to_owned());
+        self.loaded.insert(crate::platform::normalize_path(config.to_path_buf()));
     }
 
     /// After packages came or went. Gives the package.json files.
@@ -423,7 +433,7 @@ mod tests {
     #[test]
     fn test_data_is_not_connected() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::platform::canonical(dir.path()).unwrap();
         let write = |p: &str, t: &str| {
             let p = root.join(p);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -446,7 +456,7 @@ mod tests {
     #[test]
     fn files_know_their_configs_and_references_are_followed() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::platform::canonical(dir.path()).unwrap();
         let write = |n: &str, t: &str| {
             let p = root.join(n);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();

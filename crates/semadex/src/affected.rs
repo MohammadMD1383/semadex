@@ -199,10 +199,18 @@ fn command(ws: &Workspace, g: &Graph, module: &str, set: &str, classes: &[&Class
 }
 
 pub fn maven(ws: &Workspace) -> String {
+    #[cfg(windows)]
+    if ws.root.join("mvnw.cmd").exists() {
+        return "./mvnw.cmd".into();
+    }
     if ws.root.join("mvnw").exists() { "./mvnw" } else { "mvn" }.into()
 }
 
 pub fn gradle(ws: &Workspace) -> String {
+    #[cfg(windows)]
+    if ws.root.join("gradlew.bat").exists() {
+        return "./gradlew.bat".into();
+    }
     if ws.root.join("gradlew").exists() { "./gradlew" } else { "gradle" }.into()
 }
 
@@ -272,7 +280,7 @@ pub fn run(ws: &Workspace, cwd: &Path, args: &[String]) -> Result<Value> {
             Some((p, l)) => (p, Some(l.saturating_sub(1))),
             None => (*a, None),
         };
-        let path = cwd.join(path).canonicalize().map_err(|_| Error::not_found(format!("no such file: {path}")))?;
+        let path = crate::platform::canonical(&cwd.join(path)).map_err(|_| Error::not_found(format!("no such file: {path}")))?;
         let lines = match (line, base) {
             (Some(l), _) => vec![(l, l)],
             (None, Some(base)) => changed_lines(&ws.root, &path, base)?,
@@ -467,7 +475,7 @@ class §ShopTest {
     /// `class.test` for each, nearest first, and the commands.
     fn ask(files: &[(&str, &str)], build: &str, line: u32) -> (Vec<String>, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::platform::canonical(dir.path()).unwrap();
         let g = sample::graph(&root, files);
         std::fs::write(root.join(build), "").unwrap();
         let v = tell(&Workspace::new(root.clone(), None), &g, &[(g.files[0].path.clone(), vec![(line - 1, line - 1)])], true, "it");

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, Symbol, SymbolFlags, SymbolTable, get_source_file_of_node};
 use tsrs_checker::{ContextFlags, TypeFlags};
@@ -611,7 +611,7 @@ fn read_json(p: &Path) -> Option<Value> {
 }
 
 fn npm(dir: &Path, args: &[&str]) -> Result<String, Value> {
-    let out = Command::new("npm").current_dir(dir).args(args).stdin(Stdio::null()).output().map_err(|e| failure(format!("npm, which fetches packages: {e}")))?;
+    let out = crate::platform::command("npm").current_dir(dir).args(args).stdin(Stdio::null()).output().map_err(|e| failure(format!("npm, which fetches packages: {e}")))?;
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned());
     }
@@ -680,7 +680,7 @@ fn fetch(project: &Path, name: &str, wanted: &str) -> Result<Version, Value> {
 
 fn read(e: &Engine, v: &Version, from: &str) -> Result<Surface, Value> {
     let file = resolve(&v.root, &v.root, from).ok_or_else(|| failure(format!("{from} {} has no entry of this name", shown(&v.json))))?;
-    let file = file.canonicalize().unwrap_or(file);
+    let file = crate::platform::canonical(&file).unwrap_or(file);
     // Of the package itself, or of `@types/..`.
     let inside = file.ancestors().skip(1).find(|d| read_json(&d.join("package.json")).is_some_and(|j| j["name"].is_string())).unwrap_or(&v.dir).to_owned();
     let uri = text::uri(&file);
@@ -766,7 +766,7 @@ fn find_uses<'a>(e: &Engine, changed: &BTreeMap<&'a str, Place>) -> (BTreeMap<&'
             }
             let look = || refactor::with_file(e, &uri, |f| uses_in(f, &names, &by_place));
             let Ok(Ok(found)) = catch_unwind(AssertUnwindSafe(look)) else { continue };
-            let shown = file.strip_prefix(e.root()).unwrap_or(&file).display().to_string();
+            let shown = crate::platform::slash(file.strip_prefix(e.root()).unwrap_or(&file));
             for (n, at) in found {
                 used.entry(n).or_default().push((shown.clone(), source[..at.min(source.len())].matches('\n').count() + 1));
             }

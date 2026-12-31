@@ -21,10 +21,11 @@ pub fn find() -> Result<PathBuf, String> {
     }
     let cargo = std::env::home_dir().map(|h| h.join(".cargo/bin"));
     let path = std::env::var_os("PATH").unwrap_or_default();
+    let name = format!("samply{}", std::env::consts::EXE_SUFFIX);
     std::env::split_paths(&path)
         .chain(cargo)
         .chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()])
-        .map(|d| d.join("samply"))
+        .map(|d| d.join(&name))
         .find(|p| p.is_file())
         .ok_or("the profiler needs samply on this system: `cargo install --locked samply` installs it".into())
 }
@@ -84,11 +85,15 @@ struct Resources {
     lib: Vec<Option<i64>>,
 }
 
-/// Where the first byte of a program lies by its own count. Programs of macOS start behind 4 GB that stay empty.
+/// Where the first byte of a program lies by its own count. Programs of macOS start behind 4 GB that stay empty,
+/// and Windows PE binaries start at their image base.
 fn base(module: &Path) -> u64 {
     let Ok(file) = std::fs::File::open(module) else { return 0 };
     let data = object::ReadCache::new(file);
     let Ok(o) = object::File::parse(&data) else { return 0 };
+    if matches!(o, object::File::Pe32(_) | object::File::Pe64(_)) {
+        return o.relative_address_base();
+    }
     o.segments().find(|s| matches!(s.name(), Ok(Some("__TEXT")))).map_or(0, |s| s.address())
 }
 
@@ -142,6 +147,43 @@ fn read(p: &Profile, base: impl Fn(&Path) -> u64) -> (Seen, f64, f64) {
     (seen, work as f64 / 1e6, (last - first) / 1e3)
 }
 
+#[cfg(windows)]
+fn kill_children(parent_pid: u32) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    // SAFETY: Win32 process snapshot enumeration over valid stack-allocated PROCESSENTRY32W.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                if entry.th32ParentProcessID == parent_pid && entry.th32ProcessID != parent_pid {
+                    let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                    let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    if !exe.eq_ignore_ascii_case("samply.exe") {
+                        let h = OpenProcess(PROCESS_TERMINATE, 0, entry.th32ProcessID);
+                        if !h.is_null() {
+                            TerminateProcess(h, 1);
+                            CloseHandle(h);
+                        }
+                    }
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+}
+
 pub fn watch(samply: &Path, program: &Command, limit: Duration) -> Result<Ran, String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let file = dir.path().join("profile.json");
@@ -163,7 +205,10 @@ pub fn watch(samply: &Path, program: &Command, limit: Duration) -> Result<Ran, S
         if !stopped && start.elapsed() > limit {
             stopped = true;
             // Only the program: samply has yet to write.
+            #[cfg(unix)]
             let _ = Command::new("pkill").args(["-KILL", "-P", &child.id().to_string()]).status();
+            #[cfg(windows)]
+            kill_children(child.id());
         }
         std::thread::sleep(Duration::from_millis(5));
     };

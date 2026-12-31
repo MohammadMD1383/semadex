@@ -168,7 +168,8 @@ fn is_main_check(e: &Expr) -> bool {
 const QUIET: &[&str] = &["typing", "warnings", "functools", "contextvars", "dataclasses", "inspect", "copy", "weakref", "types", "typing_extensions"];
 
 fn is_named(db: &ProjectDatabase, file: File, names: &[&str]) -> bool {
-    let path = file.path(db).as_str().trim_end_matches(".pyi").trim_end_matches("/__init__");
+    let raw = file.path(db).as_str().replace('\\', "/");
+    let path = raw.trim_end_matches(".pyi").trim_end_matches("/__init__");
     names.contains(&path.rsplit('/').next().unwrap_or("")) || path.contains("/logging")
 }
 
@@ -789,10 +790,11 @@ impl Graph {
 
 /// A path as the caller would write it.
 pub fn shown(path: &SystemPath, cwd: &SystemPath) -> String {
-    match path.strip_prefix(cwd) {
-        Ok(p) => p.to_string(),
-        Err(_) => path.to_string(),
-    }
+    let raw = match path.strip_prefix(cwd) {
+        Ok(p) => p.as_str(),
+        Err(_) => path.as_str(),
+    };
+    if cfg!(windows) { raw.replace('\\', "/") } else { raw.to_owned() }
 }
 
 /// `semadex/task`: `{task, args, cwd}` gives `{ok, text, data}`, and `edit` with what is to be written.

@@ -444,9 +444,7 @@ pub fn parse(text: &str, dir: &Path) -> Result<Plugin> {
 
 /// Where plugins are installed for this user.
 pub fn user_dir() -> Option<PathBuf> {
-    let set = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let data = set("XDG_DATA_HOME").or_else(|| Some(set("HOME")?.join(".local/share")));
-    data.map(|d| d.join("semadex/plugins"))
+    crate::platform::data_dir().map(|d| d.join("semadex").join("plugins"))
 }
 
 /// Folders searched for plugins, first match for an id wins.
@@ -456,7 +454,7 @@ pub fn search_path() -> Vec<PathBuf> {
         .unwrap_or_default();
     dirs.extend(user_dir());
     // Next to the program: `<prefix>/bin/semadex` with `<prefix>/plugins`, or a source checkout.
-    if let Ok(exe) = std::env::current_exe().and_then(|e| e.canonicalize()) {
+    if let Ok(exe) = std::env::current_exe().and_then(|e| crate::platform::canonical(&e)) {
         dirs.extend(exe.ancestors().skip(1).take(4).map(|a| a.join("plugins")));
     }
     dirs
@@ -515,6 +513,7 @@ mod tests {
     #[test]
     fn mistakes_are_refused_with_the_file_named() {
         let head = "schema = 1\nid = 'x'\nname = 'X'\nversion = '1'\n";
+        let prefix = format!("{}: ", Path::new("/p").join("plugin.toml").display());
         for bad in [
             "schema = 9\nid = 'x'\nname = 'X'\nversion = '1'\n".to_owned(),
             format!("{head}typo = 1\n"),
@@ -522,7 +521,7 @@ mod tests {
             format!("{head}[[task]]\nname = 't'\ncommand = ['x']\nproblems = ['(']\n"),
         ] {
             let e = parse(&bad, Path::new("/p")).unwrap_err();
-            assert!(e.message.starts_with("/p/plugin.toml: "), "{}", e.message);
+            assert!(e.message.starts_with(&prefix), "{}", e.message);
         }
     }
 

@@ -15,7 +15,8 @@ def _is_own(name):
         # Not `abspath`: tests of asynchronous code can forbid it.
         path = os.path.normpath(os.path.join(_state["at"], name)) if name and not name.startswith("<") else ""
         root = _state["root"]
-        known = path if path.startswith(root) and "site-packages" not in path and os.sep + "." not in path[len(root) - 1 :] else ""
+        norm = os.path.normcase(path)
+        known = path if norm.startswith(root) and "site-packages" not in norm and os.sep + "." not in norm[len(root) - 1 :] else ""
         _own[name] = known
     return known
 
@@ -24,7 +25,7 @@ def save():
     if _seen:
         _state["saved"] += 1
         name = "%d-%d-%d.json" % (os.getpid(), _state["saved"], id(_seen))
-        with open(os.path.join(_state["out"], name), "w") as f:
+        with open(os.path.join(_state["out"], name), "w", encoding="utf-8") as f:
             json.dump({k: sorted(v) for k, v in list(_seen.items())}, f)
 
 
@@ -46,7 +47,7 @@ def at_the_end(what):
 
 def start(out, root):
     _state["at"] = os.getcwd()
-    _state["out"], _state["root"] = out, os.path.join(os.path.abspath(root), "")
+    _state["out"], _state["root"] = out, os.path.normcase(os.path.join(os.path.abspath(root), ""))
     at_the_end(save)
     monitoring = getattr(sys, "monitoring", None)
     if monitoring is not None:
@@ -155,9 +156,9 @@ def report():
     ran = {}
     for name in os.listdir(asked["out"]):
         if name.endswith(".json"):
-            with open(os.path.join(asked["out"], name)) as f:
+            with open(os.path.join(asked["out"], name), encoding="utf-8") as f:
                 for path, lines in json.load(f).items():
-                    ran.setdefault(path, set()).update(lines)
+                    ran.setdefault(os.path.normcase(os.path.normpath(path)), set()).update(lines)
     skipped = [re.compile(s) for s in asked["skipped"]]
     out = []
     for path in asked["files"]:
@@ -171,8 +172,9 @@ def report():
             all_of_it = statements(text, path, skipped)
         except (SyntaxError, ValueError, OSError):
             continue
-        lines = ran.get(path, set())
-        out.append({"file": path, "loaded": path in ran, "statements": [[a, b, any(n in lines for n in range(a, b + 1))] for a, b in all_of_it]})
+        key = os.path.normcase(os.path.normpath(path))
+        lines = ran.get(key, set())
+        out.append({"file": path, "loaded": key in ran, "statements": [[a, b, any(n in lines for n in range(a, b + 1))] for a, b in all_of_it]})
     json.dump(out, sys.stdout)
 
 

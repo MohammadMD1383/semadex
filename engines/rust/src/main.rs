@@ -38,6 +38,7 @@ use cargo::{Coverage, Problem, Report, Workspace};
 use child::{Answer, Server, failure, read, write};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -116,6 +117,7 @@ struct Engine {
 fn main() -> std::process::ExitCode {
     coverage::stand_in();
     profile::stand_in();
+    trial::stand_in();
     if std::env::args().nth(1).as_deref() == Some("debug") {
         debug::main();
         return 0.into();
@@ -131,7 +133,7 @@ fn main() -> std::process::ExitCode {
     let bin = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.to_owned())).unwrap_or_default();
     let e = Arc::new(Engine {
         core: Arc::new(Mutex::new(std::io::stdout())),
-        analyzer: Mutex::new(Analyzer::new(bin.join("rust-analyzer"))),
+        analyzer: Mutex::new(Analyzer::new(bin.join(format!("rust-analyzer{}", std::env::consts::EXE_SUFFIX)))),
         bin,
         ridx: OnceLock::new(),
         root: OnceLock::new(),
@@ -264,8 +266,15 @@ impl Engine {
         }
         self.builds.stop(false);
         for group in self.making.lock().unwrap().iter() {
+            #[cfg(unix)]
             // SAFETY: plain system call; the group is one that was started here and has not ended.
             unsafe { libc::kill(-group, libc::SIGTERM) };
+            #[cfg(windows)]
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &group.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
     }
 
@@ -307,16 +316,21 @@ impl Engine {
         Ok(answer)
     }
 
+    fn ridx_bin(&self) -> PathBuf {
+        self.bin.join(format!("ridx{}", std::env::consts::EXE_SUFFIX))
+    }
+
     /// A server that answers from the index in the folder `index` of `target`.
     fn start_ridx(&self, root: &Path, index: &str, hear: impl Fn(&str, &Value) + Send + 'static) -> Result<Server, Value> {
         let mut c = self.ridx_command(root, index);
         // Every change is indexed as soon as it is seen: the core only reports one when it has a question.
         c.arg("lsp").env("RIDX_REINDEX_ON_SAVE", "1").env("RIDX_CHECK_ON_SAVE", "0");
-        Server::start("ridx", c, hear).map_err(|e| failure(format!("could not start {}: {e}", self.bin.join("ridx").display())))
+        Server::start("ridx", c, hear).map_err(|e| failure(format!("could not start {}: {e}", self.ridx_bin().display())))
     }
 
     fn ridx_command(&self, root: &Path, index: &str) -> Command {
-        let mut c = cargo::command(self.bin.join("ridx").to_str().unwrap_or("ridx"));
+        let ridx = self.ridx_bin();
+        let mut c = cargo::command(ridx.to_str().unwrap_or("ridx"));
         c.current_dir(root).env("RIDX_INDEX_NAME", index);
         if cargo::is_nightly(root) {
             c.env("RUSTC_BOOTSTRAP", "1");
@@ -356,6 +370,7 @@ impl Engine {
         c.env("CARGO_TERM_PROGRESS_WHEN", "always").env("CARGO_TERM_PROGRESS_WIDTH", "100");
         // stdout belongs to the core.
         c.arg("index").arg(root).args(flags).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+        #[cfg(unix)]
         c.process_group(0);
         let mut child = c.spawn()?;
         let group = child.id() as i32;
@@ -375,7 +390,7 @@ impl Engine {
         let mut idle: Option<Instant> = None;
         loop {
             let s = ridx.request("ridx/status", json!({}), LIMIT).map_err(|e| e["message"].as_str().unwrap_or("").to_owned())?;
-            if let Some(r) = s["roots"].as_array().into_iter().flatten().find(|r| r["root"].as_str().is_some_and(|p| Path::new(p) == root))
+            if let Some(r) = s["roots"].as_array().into_iter().flatten().find(|r| r["root"].as_str().is_some_and(|p| text::same_path(Path::new(p), root)))
             {
                 let busy = r["building"] == json!(true) || r["pendingChanges"] == json!(true);
                 if r["indexed"] == json!(true) && !busy {
@@ -979,7 +994,7 @@ impl Engine {
         let Some(new) = w.new_errors(self.generation())? else { return Ok(None) };
         let line = |f: &Path, d: &Value| {
             let at = &d["range"]["start"];
-            let f = f.strip_prefix(self.root()).unwrap_or(f).display();
+            let f = text::relative(self.root(), f);
             format!(
                 "{f}:{}:{}: {}",
                 at["line"].as_u64().unwrap_or(0) + 1,
@@ -1179,7 +1194,7 @@ impl Engine {
                 .flatten()
                 .filter_map(|l| {
                     let f = l["uri"].as_str().and_then(text::path_of)?;
-                    Some(format!("{}:{}", f.strip_prefix(self.root()).unwrap_or(&f).display(), l["range"]["start"]["line"].as_u64()? + 1))
+                    Some(format!("{}:{}", text::relative(self.root(), &f), l["range"]["start"]["line"].as_u64()? + 1))
                 })
                 .collect();
             a["disabled"] = json!({"reason": refusal(r["reason"].as_str()?, name, &uses)});
@@ -1214,7 +1229,7 @@ impl Engine {
             let content = self.content(&f)?;
             let places: Vec<usize> =
                 doc["edits"].as_array().into_iter().flatten().map(|e| text::offset(&content, &e["range"]["start"])).collect();
-            let short = f.strip_prefix(self.root()).unwrap_or(&f).display();
+            let short = text::relative(self.root(), &f);
             let shown = |at: usize| format!("{short}:{}", content[..at].matches('\n').count() + 1);
             let edits = signature::edits(&content, &places, &plan, shown).map_err(|e| failure(format!("nothing was changed: {e}")))?;
             let edits: Vec<Value> = edits
@@ -1408,7 +1423,7 @@ impl Engine {
         let left = uses.as_array().into_iter().flatten().filter_map(|l| {
             let (f, line) = (text::path_of(nested::uri_of(l).as_str()?)?, nested::start_of(l)["line"].as_u64()?);
             let is_changed = changed.iter().any(|(of, from, to)| *of == f && (*from..=*to).contains(&line));
-            (!is_changed).then(|| format!("{}:{}", f.strip_prefix(self.root()).unwrap_or(&f).display(), line + 1))
+            (!is_changed).then(|| format!("{}:{}", text::relative(self.root(), &f), line + 1))
         });
         let left: Vec<String> = left.collect();
         let places = left.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
@@ -1520,7 +1535,7 @@ impl moving::Project for View<'_> {
     }
 
     fn shown(&self, file: &Path) -> String {
-        file.strip_prefix(self.engine.root()).unwrap_or(file).display().to_string()
+        text::relative(self.engine.root(), file)
     }
 }
 
@@ -1533,7 +1548,7 @@ fn move_item(content: &str, file: &Path, root: &Path, p: &Value) -> Option<Value
     let start = name_start(content, &p["range"]["start"]);
     let name = moving::movable(content, start)?;
     let to = file.with_file_name(format!("{}.rs", moving::snake(&name)));
-    let to = to.strip_prefix(root).unwrap_or(&to).display().to_string();
+    let to = text::relative(root, &to);
     let data = json!({"move": {"textDocument": p["textDocument"], "position": text::position(content, start)}, "newName": to});
     Some(json!({"title": format!("Move `{name}` to another module, a file or a path like `crate::a::b`"), "kind": MOVE, "data": data}))
 }
@@ -1680,7 +1695,7 @@ fn items(root: &Path, r: &Report, file: &Path, floor: u8) -> Vec<Value> {
     if let Some((at, why)) = &r.stopped
         && r.coverage(file) != Coverage::Checked
     {
-        let at = at.strip_prefix(root).unwrap_or(at).display();
+        let at = text::relative(root, at);
         // Nothing of the project was checked, which must not look like a clean file.
         return vec![uncovered(&format!("not checked: Cargo stops before it compiles it. {at}:{why}"), if floor == 2 { 1 } else { floor })];
     }

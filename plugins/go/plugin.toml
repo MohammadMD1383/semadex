@@ -55,19 +55,19 @@ attach = { pid = "{pid}", cwd = "{cwd}" }
 name = "build"
 when = "go.work"
 command = ["go", "build", "work"]
-problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+problems = ['^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
 
 [[task]]
 name = "build"
 when = "go.mod"
 command = ["go", "build", "./..."]
-problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+problems = ['^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
 
 [[task]]
 name = "test"
 when = "go.work"
 command = ["go", "test", "-fullpath", "work"]
-problems = ['^\s*(?P<file>/[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+problems = ['^\s*(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
 counts = ['\[no tests to run\]$', '^(?P<passed>ok)\s+\S+\s', '^(?P<failed>FAIL)\t\S+']
 counted = "packages"
 
@@ -75,7 +75,7 @@ counted = "packages"
 name = "test"
 when = "go.mod"
 command = ["go", "test", "-fullpath", "./..."]
-problems = ['^\s*(?P<file>/[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+problems = ['^\s*(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
 counts = ['\[no tests to run\]$', '^(?P<passed>ok)\s+\S+\s', '^(?P<failed>FAIL)\t\S+']
 counted = "packages"
 
@@ -85,69 +85,69 @@ counted = "packages"
 name = "lint"
 when = ".golangci.yml"
 command = ["golangci-lint", "run"]
-problems = ['^(?P<file>[^\s:]+\.(?:go|mod)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|mod)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
 
 [[task]]
 name = "lint"
 when = ".golangci.yaml"
 command = ["golangci-lint", "run"]
-problems = ['^(?P<file>[^\s:]+\.(?:go|mod)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|mod)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
 
 [[task]]
 name = "lint"
 when = ".golangci.toml"
 command = ["golangci-lint", "run"]
-problems = ['^(?P<file>[^\s:]+\.(?:go|mod)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|mod)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
 
 [[task]]
 name = "lint"
 when = ".golangci.json"
 command = ["golangci-lint", "run"]
-problems = ['^(?P<file>[^\s:]+\.(?:go|mod)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|mod)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
 
 [[task]]
 name = "lint"
 when = "staticcheck.conf"
 command = ["staticcheck", "./..."]
-problems = ['^(?P<file>[^\s:]+\.(?:go|mod)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+problems = ['^(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|mod)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
 
 [[task]]
 name = "lint"
 when = "go.work"
 command = ["go", "vet", "work"]
-problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+problems = ['^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
 
 [[task]]
 name = "lint"
 when = "go.mod"
 command = ["go", "vet", "./..."]
-problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+problems = ['^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
 
 [[task]]
 name = "format"
 when = "go.work"
 command = ["go", "fmt", "work"]
-problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+problems = ['^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
 
 [[task]]
 name = "format"
 when = "go.mod"
 command = ["go", "fmt", "./..."]
-problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+problems = ['^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
 
 # The compiler for everything, tests included.
 
 [[task]]
 name = "verify"
 when = "go.work"
-command = ["sh", "-c", "go build -o /dev/null work && go vet work"]
-problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+command = ["{plugin}/bin/semadex-go", "verify", "work"]
+problems = ['^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
 
 [[task]]
 name = "verify"
 when = "go.mod"
-command = ["sh", "-c", "go build -o /dev/null ./... && go vet ./..."]
-problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
+command = ["{plugin}/bin/semadex-go", "verify", "./..."]
+problems = ['^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
 
 # A project that Bazel builds and that has no go.mod.
 #
@@ -158,19 +158,19 @@ problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+
 name = "build"
 when = "MODULE.bazel"
 command = ["bazel", "build", "//..."]
-problems = ['^(?:ERROR: )?(?P<file>[^\s:]+\.(?:go|s|bazel|bzl)|/[^\s:]*/BUILD):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^ERROR: (?P<message>.+)$']
+problems = ['^(?:ERROR: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s|bazel|bzl)|(?:[A-Za-z]:[\\/]|/)[^\s:]*[\\/]BUILD):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^ERROR: (?P<message>.+)$']
 
 [[task]]
 name = "test"
 when = "MODULE.bazel"
 command = ["bazel", "test", "--test_output=errors", "//..."]
-problems = ['^\s*(?P<file>[^\s:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:ERROR: )?(?P<file>[^\s:]+\.(?:go|s|bazel|bzl)|/[^\s:]*/BUILD):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^ERROR: (?P<message>.+)$']
+problems = ['^\s*(?P<file>(?:[A-Za-z]:)?[^\s:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:ERROR: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s|bazel|bzl)|(?:[A-Za-z]:[\\/]|/)[^\s:]*[\\/]BUILD):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^ERROR: (?P<message>.+)$']
 
 [[task]]
 name = "verify"
 when = "MODULE.bazel"
 command = ["bazel", "build", "//..."]
-problems = ['^(?:ERROR: )?(?P<file>[^\s:]+\.(?:go|s|bazel|bzl)|/[^\s:]*/BUILD):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^ERROR: (?P<message>.+)$']
+problems = ['^(?:ERROR: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s|bazel|bzl)|(?:[A-Za-z]:[\\/]|/)[^\s:]*[\\/]BUILD):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^ERROR: (?P<message>.+)$']
 
 # More of what a Go project needs often.
 
@@ -178,61 +178,61 @@ problems = ['^(?:ERROR: )?(?P<file>[^\s:]+\.(?:go|s|bazel|bzl)|/[^\s:]*/BUILD):(
 name = "race"
 when = "go.work"
 command = ["go", "test", "-race", "-fullpath", "work"]
-problems = ['^\s*(?P<file>/[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$']
+problems = ['^\s*(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$']
 
 [[task]]
 name = "race"
 when = "go.mod"
 command = ["go", "test", "-race", "-fullpath", "./..."]
-problems = ['^\s*(?P<file>/[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$']
+problems = ['^\s*(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$']
 
 [[task]]
 name = "cover"
 when = "go.work"
 command = ["go", "test", "-cover", "-fullpath", "work"]
-problems = ['^\s*(?P<file>/[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$']
+problems = ['^\s*(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$']
 
 [[task]]
 name = "cover"
 when = "go.mod"
 command = ["go", "test", "-cover", "-fullpath", "./..."]
-problems = ['^\s*(?P<file>/[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$']
+problems = ['^\s*(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$']
 
 [[task]]
 name = "bench"
 when = "go.work"
 command = ["go", "test", "-run=^$", "-bench=.", "-benchmem", "-fullpath", "work"]
-problems = ['^\s*(?P<file>/[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$']
+problems = ['^\s*(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$']
 
 [[task]]
 name = "bench"
 when = "go.mod"
 command = ["go", "test", "-run=^$", "-bench=.", "-benchmem", "-fullpath", "./..."]
-problems = ['^\s*(?P<file>/[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$']
+problems = ['^\s*(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+\.go):(?P<line>\d+): (?P<message>.+)$', '^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s*--- FAIL: (?P<message>.+)$', '^(?P<message>panic: .+)$', '^(?P<message>FAIL\t\S+ \[.+\])$']
 
 [[task]]
 name = "generate"
 when = "go.work"
 command = ["go", "generate", "work"]
-problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+problems = ['^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
 
 [[task]]
 name = "generate"
 when = "go.mod"
 command = ["go", "generate", "./..."]
-problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+problems = ['^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
 
 [[task]]
 name = "fix"
 when = "go.work"
 command = ["go", "fix", "work"]
-problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+problems = ['^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
 
 [[task]]
 name = "fix"
 when = "go.mod"
 command = ["go", "fix", "./..."]
-problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
+problems = ['^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$']
 
 [[task]]
 name = "tidy"
@@ -275,7 +275,7 @@ problems = ['^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))
 name = "remove"
 when = "go.mod"
 about = "MODULE..: remove libraries that no code uses any more"
-command = ["sh", "-c", 'all=$*; for m do set -- "$@" "$m@none"; shift; done; go get "$@" && go mod tidy || exit; for m in $all; do if go list -m "$m" >/dev/null 2>&1; then echo "go: $m cannot be removed, something still needs it; \`semadex run why $m\` tells what"; e=1; fi; done; exit $e', "remove"]
+command = ["{plugin}/bin/semadex-go", "remove"]
 problems = ['^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^go: (?P<message>.*(?:cannot|missing|not found|no required|updates to|invalid|unknown|errors parsing).*)$']
 
 [[task]]
@@ -304,7 +304,7 @@ name = "run"
 when = "go.mod"
 about = "PACKAGE [ARGS..]: go run"
 command = ["go", "run"]
-problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s+(?P<file>/[^:]+\.go):(?P<line>\d+) \+0x[0-9a-f]+$', '^(?P<message>panic: .+)$']
+problems = ['^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?P<message>.+)$', '^\s+(?P<file>(?:[A-Za-z]:[\\/]|/)[^:]+\.go):(?P<line>\d+) \+0x[0-9a-f]+$', '^(?P<message>panic: .+)$']
 show = true
 
 [[task]]
@@ -331,13 +331,13 @@ problems = ['^(?:go: )?(?P<file>go\.(?:mod|work)):(?P<line>\d+)(?::(?P<col>\d+))
 name = "nil"
 when = "go.work"
 command = ["{plugin}/bin/semadex-go-nil", "work"]
-problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?:(?P<severity>warning): )?(?P<message>.+)$']
+problems = ['^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?:(?P<severity>warning): )?(?P<message>.+)$']
 
 [[task]]
 name = "nil"
 when = "go.mod"
 command = ["{plugin}/bin/semadex-go-nil", "./..."]
-problems = ['^(?:vet: )?(?P<file>[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?:(?P<severity>warning): )?(?P<message>.+)$']
+problems = ['^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^\s:]+\.(?:go|s)):(?P<line>\d+)(?::(?P<col>\d+))?: (?:(?P<severity>warning): )?(?P<message>.+)$']
 
 # These the engine answers itself.
 [[task]]

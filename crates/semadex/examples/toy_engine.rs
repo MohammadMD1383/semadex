@@ -11,16 +11,17 @@
 //! With `TOY_LATE` it behaves like clangd: it finds nothing by name before a file was opened, and reads
 //! `made/words.toy`, which a build would write, only when it starts. Of other changes it hears in open files.
 
+use semadex::text::{path_of, uri as file_uri};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 
 fn send(m: Value) {
     let body = m.to_string();
     let mut out = std::io::stdout().lock();
-    write!(out, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-    out.flush().unwrap();
+    let _ = write!(out, "Content-Length: {}\r\n\r\n{body}", body.len()).and_then(|()| out.flush());
 }
 
 fn receive() -> Option<Value> {
@@ -63,9 +64,9 @@ struct Files(BTreeMap<String, String>);
 
 impl Files {
     fn load(&mut self, uri: &str) {
-        match std::fs::read_to_string(uri.trim_start_matches("file://")) {
-            Ok(t) => self.0.insert(uri.to_owned(), t),
-            Err(_) => self.0.remove(uri),
+        match path_of(uri).and_then(|p| std::fs::read_to_string(p).ok()) {
+            Some(t) => self.0.insert(uri.to_owned(), t),
+            None => self.0.remove(uri),
         };
     }
 
@@ -99,7 +100,7 @@ fn settings() -> Value {
     }
     let start = json!({"line": 0, "character": 0});
     let item = json!({"range": {"start": start, "end": start}, "severity": 1, "message": "this must be empty"});
-    json!({format!("file://{}", path.display()): {"kind": "full", "items": [item]}})
+    json!({file_uri(&path): {"kind": "full", "items": [item]}})
 }
 
 /// Names of one file that nothing declares. In files called `soft…` it is only a warning.
@@ -121,21 +122,62 @@ fn write_stubs(files: &Files, dir: &Path) -> Value {
         for w in files.words().iter().filter(|w| w.uri == *uri && w.declares) {
             text += &format!("def {} //@ {}:4\n", w.name, w.line);
         }
-        let stub = dir.join(Path::new(uri).with_extension("toy").file_name().unwrap());
+        let src = path_of(uri).unwrap();
+        let stub = dir.join(src.with_extension("toy").file_name().unwrap());
         std::fs::write(&stub, text).unwrap();
         changed.push(stub);
     }
     json!({"loaded": true, "created": [], "changed": changed, "deleted": []})
 }
 
+/// Cross-platform tiny helper commands for tests (avoiding POSIX `sh`, `printf`, `sleep`, `false`).
+fn run_tool(args: &[String]) -> ! {
+    match args.first().map(String::as_str) {
+        Some("echo") => {
+            println!("{}", args[1..].join(" "));
+            std::process::exit(0);
+        }
+        Some("lines") => {
+            let code: i32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+            for line in &args[2..] {
+                println!("{line}");
+            }
+            let _ = std::io::stdout().flush();
+            std::process::exit(code);
+        }
+        Some("hang") => {
+            if let Some(first) = args.get(1) {
+                println!("{first}");
+                let _ = std::io::stdout().flush();
+            }
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            println!("two");
+            std::process::exit(0);
+        }
+        Some("sleep") => {
+            let secs: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(60);
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            std::process::exit(0);
+        }
+        Some("false") => std::process::exit(1),
+        _ => std::process::exit(2),
+    }
+}
+
 fn main() {
-    let extension = std::env::args().nth(1).unwrap_or("toy".to_owned());
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--tool") {
+        run_tool(&args[2..]);
+    }
+    let extension = args.get(1).cloned().unwrap_or_else(|| "toy".to_owned());
     let mut files = Files::default();
     let mut library = String::new();
     let like_clangd = std::env::var_os("TOY_LATE").is_some();
     let mut late = like_clangd;
     // What is being loaded again, and until when.
     let mut loading: Option<(std::time::Instant, String)> = None;
+    type Cancel = Arc<(Mutex<bool>, Condvar)>;
+    let in_flight: Arc<Mutex<HashMap<i64, Cancel>>> = Arc::default();
     while let Some(m) = receive() {
         if let Some((_, uri)) = loading.take_if(|(until, _)| *until <= std::time::Instant::now()) {
             files.load(&uri);
@@ -145,6 +187,16 @@ fn main() {
         if m["method"] == "textDocument/diagnostic" && !files.0.contains_key(&uri) {
             files.load(&uri); // one of those it only checks
         }
+        if m["method"] == "$/cancelRequest" {
+            if let Some(id) = p["id"].as_i64()
+                && let Some(signal) = in_flight.lock().unwrap().remove(&id)
+            {
+                let (lock, cv) = &*signal;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            continue;
+        }
         let words = files.words();
         let here = words.iter().find(|w| w.uri == uri && json!(w.line) == p["position"]["line"]);
         let named = |declares: bool| words.iter().filter(move |w| here.is_some_and(|h| h.name == w.name) && w.declares == declares);
@@ -152,18 +204,24 @@ fn main() {
         let item = |w: &Word| json!({"name": w.name, "kind": 5, "uri": w.uri, "range": w.range(), "selectionRange": w.range()});
         let result = match m["method"].as_str().unwrap_or("") {
             "initialize" => {
-                let root = PathBuf::from(p["rootUri"].as_str().unwrap().trim_start_matches("file://"));
+                let root = path_of(p["rootUri"].as_str().unwrap()).unwrap();
                 let stubs = p["initializationOptions"]["stubs"].as_str().map(PathBuf::from);
                 let lib = root.parent().unwrap().join("lib");
-                library = format!("file://{}/", lib.display());
+                library = format!("{}/", file_uri(&lib));
                 let vendor = root.join("vendor");
-                for f in [Some(root), stubs, Some(lib).filter(|l| l.is_dir()), Some(vendor).filter(|v| v.is_dir())].into_iter().flatten().flat_map(|d| std::fs::read_dir(d).unwrap()).flatten() {
+                let made = root.join("made").join("words.toy");
+                for f in [Some(root), stubs, Some(lib).filter(|l| l.is_dir()), Some(vendor).filter(|v| v.is_dir())]
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|d| std::fs::read_dir(d).unwrap())
+                    .flatten()
+                {
                     if f.path().extension().is_some_and(|e| *e == *extension) {
-                        files.load(&format!("file://{}", f.path().display()));
+                        files.load(&file_uri(&f.path()));
                     }
                 }
                 if late {
-                    files.load(&format!("{}/made/words.toy", p["rootUri"].as_str().unwrap()));
+                    files.load(&file_uri(&made));
                 }
                 json!({"capabilities": {
                     "textDocumentSync": 1, "documentSymbolProvider": true, "workspaceSymbolProvider": {"resolveProvider": true}, "typeHierarchyProvider": true,
@@ -302,6 +360,30 @@ fn main() {
             }
             "semadex/task" => {
                 let words: Vec<&str> = p["args"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                if let ["wait", started, rest @ ..] = &words[..] {
+                    let req_id = m["id"].as_i64().unwrap_or(0);
+                    let started_path = PathBuf::from(started);
+                    let cancelled_path = rest.first().map(PathBuf::from);
+                    let signal = Arc::new((Mutex::new(false), Condvar::new()));
+                    in_flight.lock().unwrap().insert(req_id, signal.clone());
+                    let in_flight = in_flight.clone();
+                    std::thread::spawn(move || {
+                        let _ = std::fs::write(&started_path, "started\n");
+                        let (lock, cv) = &*signal;
+                        let cancelled = lock.lock().unwrap();
+                        let (cancelled, _) = cv.wait_timeout_while(cancelled, std::time::Duration::from_secs(600), |c| !*c).unwrap();
+                        in_flight.lock().unwrap().remove(&req_id);
+                        if *cancelled {
+                            if let Some(p) = cancelled_path {
+                                let _ = std::fs::write(p, "cancelled\n");
+                            }
+                            send(json!({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32800, "message": "request cancelled"}}));
+                        } else {
+                            send(json!({"jsonrpc": "2.0", "id": req_id, "result": {"ok": true, "text": "done", "data": {}}}));
+                        }
+                    });
+                    continue;
+                }
                 if words == ["slowly"] {
                     std::thread::sleep(std::time::Duration::from_secs(2));
                 }
@@ -311,7 +393,7 @@ fn main() {
                 let mut answer = json!({"ok": !words.is_empty(), "text": words.join(" "), "data": {"words": words}});
                 // `write FILE TEXT` puts the text at the start of the file.
                 if let ["write", file, text] = words[..] {
-                    let uri = format!("file://{}/{file}", p["cwd"].as_str().unwrap_or(""));
+                    let uri = file_uri(&Path::new(p["cwd"].as_str().unwrap_or("")).join(file));
                     let start = json!({"line": 0, "character": 0});
                     answer["edit"] = json!({"changes": {uri: [{"range": {"start": start, "end": start}, "newText": format!("{text}\n")}]}});
                 }

@@ -12,7 +12,6 @@ publish = false
 aho-corasick = "1"
 globset = "0.4"
 ignore = "0.4"
-libc = "0.2"
 mimalloc-safe = "0.1"
 oxc_allocator = "=0.164.0"
 oxc_ast = "=0.164.0"
@@ -43,6 +42,12 @@ tsrs_scanner = "=7.1.0"
 tsrs_tsoptions = "=7.1.0"
 tsrs_vfs = "=7.1.0"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tempfile = "3"

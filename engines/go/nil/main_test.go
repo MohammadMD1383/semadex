@@ -4,12 +4,20 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
 
+func exe(path string) string {
+	if runtime.GOOS == "windows" {
+		return path + ".exe"
+	}
+	return path
+}
+
 func TestNil(t *testing.T) {
-	program := filepath.Join(t.TempDir(), "semadex-go-nil")
+	program := exe(filepath.Join(t.TempDir(), "semadex-go-nil"))
 	if out, err := exec.Command("go", "build", "-o", program, ".").CombinedOutput(); err != nil {
 		t.Fatalf("%s", out)
 	}
@@ -45,14 +53,14 @@ func TestNil(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "use/more.go"), []byte("package use\n\nvar x int = \"\"\n"), 0o644)
 	cmd = exec.Command(program, "./...")
 	cmd.Dir = dir
-	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "use/more.go:3:13: ") {
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(filepath.ToSlash(string(out)), "use/more.go:3:13: ") {
 		t.Errorf("%v\n%s", err, out)
 	}
 }
 
 // Every function named Bad is reported, and no other.
 func TestGuards(t *testing.T) {
-	program := filepath.Join(t.TempDir(), "semadex-go-nil")
+	program := exe(filepath.Join(t.TempDir(), "semadex-go-nil"))
 	if out, err := exec.Command("go", "build", "-o", program, ".").CombinedOutput(); err != nil {
 		t.Fatalf("%s", out)
 	}

@@ -7,6 +7,8 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
+const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
 struct Debugger {
     child: Child,
     to: ChildStdin,
@@ -98,11 +100,11 @@ impl Debugger {
         let Ok(m) = self.from.recv_timeout(Duration::from_secs(90)) else { panic!("the debugger says nothing after {:#?}", self.last) };
         self.last = m.clone();
         if m["event"] == "output" {
-            let text = m["body"]["output"].as_str().unwrap();
+            let text = m["body"]["output"].as_str().unwrap().replace("\r\n", "\n");
             if m["body"]["category"] == "console" {
                 self.logs.push(text.trim_end().to_owned());
             } else {
-                self.output.push_str(text);
+                self.output.push_str(&text);
             }
         }
         m
@@ -215,7 +217,7 @@ print(cart.total())
 
 #[test]
 fn steps_and_shows_values() {
-    let mut d = Debugger::new("steps", &[("cart.py", CART)], &["python3", "cart.py"], &[("cart.py", 20, json!({}))]);
+    let mut d = Debugger::new("steps", &[("cart.py", CART)], &[PYTHON, "cart.py"], &[("cart.py", 20, json!({}))]);
     let (t, at) = d.stop();
     assert_eq!(at, "breakpoint total:20");
     assert_eq!(d.locals(t), ["i = Item(name='pen', price=2)", "n = 0", "self = Cart(items=[Item(name='pen', price=2), Item(name='ink', price=5)])"]);
@@ -236,7 +238,7 @@ fn steps_and_shows_values() {
 #[test]
 fn logs_without_stopping() {
     let log = json!({"logMessage": "100 %, i.name = {i.name}, {'}': 1}.get('}') = {{'}': 1}.get('}')}, nope = {nope}", "condition": "i.price > 2"});
-    let mut d = Debugger::new("logs", &[("cart.py", CART)], &["python3", "cart.py"], &[("cart.py", 20, log)]);
+    let mut d = Debugger::new("logs", &[("cart.py", CART)], &[PYTHON, "cart.py"], &[("cart.py", 20, log)]);
     assert_eq!(d.stop().1, "ended");
     assert_eq!((d.logs.join("|").as_str(), d.output.as_str()), ("100 %, i.name = 'ink', {'}': 1}.get('}') = 1, nope = <NameError: name 'nope' is not defined>", "7\n"));
 }
@@ -245,7 +247,7 @@ fn logs_without_stopping() {
 fn tells_why_a_condition_fails() {
     let why = |condition: &str| {
         let at = [("cart.py", 20, json!({"condition": condition}))];
-        let mut d = Debugger::new("conditions", &[("cart.py", CART)], &["python3", "cart.py"], &at);
+        let mut d = Debugger::new("conditions", &[("cart.py", CART)], &[PYTHON, "cart.py"], &at);
         let mut why = vec![];
         loop {
             let m = d.next();
@@ -263,7 +265,7 @@ fn tells_why_a_condition_fails() {
 
     // A condition that fails only sometimes (issue #308): `it` is `None` once, then has `.price`.
     let partial = "class Item:\n    def __init__(self, price):\n        self.price = price\nfor it in [None, Item(5)]:\n    x = it\n";
-    let mut d = Debugger::new("partial", &[("p.py", partial)], &["python3", "p.py"], &[("p.py", 5, json!({"condition": "it.price > 1"}))]);
+    let mut d = Debugger::new("partial", &[("p.py", partial)], &[PYTHON, "p.py"], &[("p.py", 5, json!({"condition": "it.price > 1"}))]);
     let mut msgs = vec![];
     let stopped = loop {
         let m = d.next();
@@ -279,27 +281,29 @@ fn tells_why_a_condition_fails() {
 #[test]
 fn stops_where_nothing_catches_it() {
     let code = "import sys\n\n\ndef load(x):\n    return int(x)\n\n\ntry:\n    load('a')\nexcept ValueError:\n    pass\nload('b')\n";
-    let mut d = Debugger::new("throws", &[("a.py", code)], &["python3", "a.py"], &[]);
+    let mut d = Debugger::new("throws", &[("a.py", code)], &[PYTHON, "a.py"], &[]);
     let (t, at) = d.stop();
     assert_eq!(at, "exception load:5 ValueError: invalid literal for int() with base 10: 'b'");
     assert_eq!(d.locals(t), ["x = 'b'"]);
     assert_eq!(d.go("continue", t), "ended");
     assert!(d.output.contains("Traceback"), "{}", d.output);
-    let mut d = Debugger::start(d.root.clone(), &["python3", "-m", "a"], &[]);
+    let mut d = Debugger::start(d.root.clone(), &[PYTHON, "-m", "a"], &[]);
     assert_eq!(d.stop().1, "exception load:5 ValueError: invalid literal for int() with base 10: 'b'");
     let code = "import threading\ndef f():\n    return 1 / 0\nt = threading.Thread(target=f)\nt.start()\nt.join()\n";
-    let mut d = Debugger::new("thread", &[("a.py", code)], &["python3", "a.py"], &[]);
+    let mut d = Debugger::new("thread", &[("a.py", code)], &[PYTHON, "a.py"], &[]);
     let (t, at) = d.stop();
     assert_eq!(at, "exception f:3 ZeroDivisionError: division by zero");
     assert_eq!(d.go("continue", t), "ended");
     // An exit is none.
-    let mut d = Debugger::new("exits", &[("a.py", "import sys\nsys.exit(3)\n")], &["python3", "a.py"], &[]);
+    let mut d = Debugger::new("exits", &[("a.py", "import sys\nsys.exit(3)\n")], &[PYTHON, "a.py"], &[]);
     assert_eq!(d.stop().1, "ended");
 }
 
 #[test]
 fn follows_every_process_it_starts() {
-    let code = "import multiprocessing
+    #[cfg(unix)]
+    let (code, cmd, expected): (&str, [&str; 3], &[&str]) = (
+        "import multiprocessing
 import os
 import subprocess
 import sys
@@ -320,8 +324,39 @@ if __name__ == '__main__':
         p.start()
         p.join()
     work(30)
-";
-    let mut d = Debugger::new("kids", &[("a.py", code), ("kid.py", "k = 1\nprint('kid', k)\n")], &["sh", "-c", "python3 a.py"], &[("kid.py", 2, json!({})), ("a.py", 8, json!({}))]);
+",
+        ["sh", "-c", "python3 a.py"],
+        &[
+            "breakpoint <module>:2 k = 1",
+            "breakpoint work:8 n = 10",
+            "breakpoint work:8 n = 20",
+            "breakpoint work:8 n = 20",
+            "breakpoint work:8 n = 30",
+        ],
+    );
+    #[cfg(windows)]
+    let (code, cmd, expected): (&str, [&str; 3], &[&str]) = (
+        "import multiprocessing
+import os
+import subprocess
+import sys
+
+
+def work(n):
+    return n + 1
+
+
+if __name__ == '__main__':
+    subprocess.run([sys.executable, 'kid.py'])
+    p = multiprocessing.get_context('spawn').Process(target=work, args=(20,))
+    p.start()
+    p.join()
+    work(30)
+",
+        ["cmd", "/C", "python a.py"],
+        &["breakpoint <module>:2 k = 1", "breakpoint work:8 n = 20", "breakpoint work:8 n = 30"],
+    );
+    let mut d = Debugger::new("kids", &[("a.py", code), ("kid.py", "k = 1\nprint('kid', k)\n")], &cmd, &[("kid.py", 2, json!({})), ("a.py", 8, json!({}))]);
     let mut seen = vec![];
     loop {
         let (t, at) = d.stop();
@@ -331,7 +366,7 @@ if __name__ == '__main__':
         seen.push(at + " " + &d.locals(t).join(", "));
         d.ask("continue", json!({"threadId": t}));
     }
-    assert_eq!(seen, ["breakpoint <module>:2 k = 1", "breakpoint work:8 n = 10", "breakpoint work:8 n = 20", "breakpoint work:8 n = 20", "breakpoint work:8 n = 30"]);
+    assert_eq!(seen, expected);
     assert_eq!(d.output, "kid 1\n");
 }
 
@@ -360,7 +395,7 @@ for n in range(2):
     t.join()
 print(asyncio.run(both()))
 ";
-    let mut d = Debugger::new("threads", &[("a.py", code)], &["python3", "a.py"], &[("a.py", 15, json!({})), ("a.py", 7, json!({"condition": "n == 2"}))]);
+    let mut d = Debugger::new("threads", &[("a.py", code)], &[PYTHON, "a.py"], &[("a.py", 15, json!({})), ("a.py", 7, json!({"condition": "n == 2"}))]);
     d.set("a.py", 15, &json!({}));
     let (t, at) = d.stop();
     assert_eq!((at.as_str(), d.locals(t)), ("breakpoint run:15", vec!["n = 0".to_owned()]));
@@ -376,15 +411,26 @@ print(asyncio.run(both()))
 }
 
 fn is_alive(pid: &str) -> bool {
-    let out = Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
-    let state = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    !state.is_empty() && !state.starts_with('Z')
+    #[cfg(unix)]
+    {
+        let out = Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+        let state = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        !state.is_empty() && !state.starts_with('Z')
+    }
+    #[cfg(windows)]
+    {
+        let out = Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+    }
 }
 
 #[test]
 fn ends_the_program_with_the_debugger() {
+    #[cfg(unix)]
     let code = "import os\nimport subprocess\nimport sys\nk = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)\nopen('pid', 'w').write(f'{os.getpid()} {k.pid}')\nx = 1\n";
-    let mut d = Debugger::new("ends", &[("a.py", code)], &["python3", "a.py"], &[("a.py", 6, json!({}))]);
+    #[cfg(windows)]
+    let code = "import os\nimport subprocess\nimport sys\nk = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)\nopen('pid', 'w').write(f'{os.getpid()} {k.pid}')\nx = 1\n";
+    let mut d = Debugger::new("ends", &[("a.py", code)], &[PYTHON, "a.py"], &[("a.py", 6, json!({}))]);
     assert_eq!(d.stop().1, "breakpoint <module>:6");
     let pids = std::fs::read_to_string(d.root.join("pid")).unwrap();
     std::thread::sleep(Duration::from_millis(1500));
@@ -397,7 +443,7 @@ fn ends_the_program_with_the_debugger() {
 
 #[test]
 fn stops_at_the_failure_of_a_test() {
-    let has = Command::new("python3").args(["-c", "import pytest"]).output().unwrap().status.success();
+    let has = Command::new(PYTHON).args(["-c", "import pytest"]).output().unwrap().status.success();
     let code = "import unittest
 
 
@@ -420,7 +466,7 @@ def test_plain():
     x = half(8)
     assert x == 5
 ";
-    let mut d = Debugger::new("unit", &[("test_a.py", code)], &["python3", "-m", "unittest", "test_a.py"], &[]);
+    let mut d = Debugger::new("unit", &[("test_a.py", code)], &[PYTHON, "-m", "unittest", "test_a.py"], &[]);
     let (t, at) = d.stop();
     let frames = d.ask("stackTrace", json!({"threadId": t}));
     let own = frames["stackFrames"].as_array().unwrap().iter().find(|f| f["name"] == "test_wrong").unwrap_or_else(|| panic!("{at}"));
@@ -429,7 +475,7 @@ def test_plain():
 
     assert!(has || std::env::var_os("CI").is_none(), "pytest is missing");
     if has {
-        let mut d = Debugger::new("pytest", &[("test_a.py", code)], &["python3", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-k", "plain"], &[]);
+        let mut d = Debugger::new("pytest", &[("test_a.py", code)], &[PYTHON, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-k", "plain"], &[]);
         let (t, at) = d.stop();
         assert_eq!(at, "exception test_plain:21 AssertionError: assert 4 == 5");
         assert_eq!(d.locals(t), ["x = 4"]);
@@ -461,7 +507,7 @@ while n < 3000:
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("attach");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("a.py"), code).unwrap();
-    let mut program = Command::new("python3").arg("a.py").current_dir(&root).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut program = Command::new(PYTHON).arg("a.py").current_dir(&root).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     std::thread::sleep(Duration::from_millis(300));
     for _ in 0..2 {
         let mut d = Debugger::attach(root.clone(), program.id(), &[("a.py", 11, json!({}))]);
@@ -482,7 +528,7 @@ while n < 3000:
         std::thread::sleep(Duration::from_millis(200));
         assert!(program.try_wait().unwrap().is_none(), "it ends with the debugger");
     }
-    program.kill().unwrap();
+    kill_tree(&mut program);
     let said = program.wait_with_output().unwrap();
     let said = String::from_utf8_lossy(&said.stderr);
     assert!(!said.contains("Traceback"), "{said}");
@@ -507,7 +553,8 @@ threading.Event().wait()
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("a.py"), code).unwrap();
     // From 3.14 Python joins in another way.
-    for python in ["python3", "python3.14"] {
+    let pythons: &[&str] = if cfg!(windows) { &[PYTHON] } else { &["python3", "python3.14"] };
+    for python in pythons {
         let Ok(mut program) = Command::new(python).arg("a.py").current_dir(&root).spawn() else { continue };
         std::thread::sleep(Duration::from_millis(500));
         let mut d = Debugger::attach(root.clone(), program.id(), &[("a.py", 8, json!({}))]);
@@ -516,7 +563,15 @@ threading.Event().wait()
         d.child.wait().unwrap();
         std::thread::sleep(Duration::from_millis(200));
         assert!(program.try_wait().unwrap().is_none(), "it ends with the debugger");
-        program.kill().unwrap();
-        program.wait().unwrap();
+        kill_tree(&mut program);
+        let _ = program.wait();
     }
+}
+
+fn kill_tree(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    let _ = child.kill();
 }

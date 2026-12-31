@@ -54,7 +54,7 @@ fn fetch(to: &Path, version: &str) -> Option<()> {
     std::fs::write(to.join("package.json"), "{\"private\": true}").ok()?;
     let package = format!("@types/node@{version}");
     let args = ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock", "--prefer-offline", "--fetch-retries=0", "--fetch-timeout=10000", &package];
-    let mut npm = Command::new("npm").current_dir(to).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
+    let mut npm = crate::platform::command("npm").current_dir(to).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
     let start = Instant::now();
     loop {
         match npm.try_wait() {

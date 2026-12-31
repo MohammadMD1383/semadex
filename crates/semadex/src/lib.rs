@@ -20,6 +20,7 @@ pub mod missed;
 pub mod memory;
 pub mod new_test;
 pub mod ops;
+pub mod platform;
 pub mod plugin;
 pub mod profile;
 pub mod render;

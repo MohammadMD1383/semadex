@@ -21,10 +21,10 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -38,56 +38,12 @@ const (
 	profileGrace   = 15 * time.Second
 )
 
-// profiled is a file added to a program, which writes the profiles when that ends: by itself, through
-// os.Exit or by our signal. %s is how the runtime lets one know of the end.
-const profiled = `package main
+type profileStop int
 
-import (
-	"os"
-	"os/signal"
-	"runtime"
-	"runtime/pprof"
-	"sync"
-	"syscall"
-	_ "unsafe"
+const (
+	stopProgram profileStop = iota
+	stopTests
 )
-
-%s
-
-func init() {
-	dir := os.Getenv("SEMADEX_PROFILE")
-	if dir == "" {
-		return
-	}
-	os.Unsetenv("SEMADEX_PROFILE") // for programs that this one starts
-	runtime.SetMutexProfileFraction(5)
-	cpu, err := os.Create(dir + "/cpu")
-	if err != nil || pprof.StartCPUProfile(cpu) != nil {
-		return
-	}
-	var once sync.Once
-	end := func() {
-		once.Do(func() {
-			pprof.StopCPUProfile()
-			cpu.Close()
-			for name, file := range map[string]string{"allocs": "mem", "mutex": "mutex"} {
-				if f, err := os.Create(dir + "/" + file); err == nil {
-					pprof.Lookup(name).WriteTo(f, 0)
-					f.Close()
-				}
-			}
-		})
-	}
-	semadexAtExit(end)
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGUSR2)
-	go func() {
-		<-stop
-		end()
-		os.Exit(0)
-	}()
-}
-`
 
 const (
 	hookNow = `type semadexHook struct {
@@ -198,52 +154,6 @@ func (s *server) profileTask(ctx context.Context, cwd string, args []string) (*t
 	return run.told(roots, run.took.Seconds(), seconds > 0), nil
 }
 
-// execute runs a command until it ends or its time is over.
-func (r *profileRun) execute(ctx context.Context, cmd *exec.Cmd, limit time.Duration, ask syscall.Signal) error {
-	out, err := os.CreateTemp("", "semadex-output-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(out.Name())
-	defer out.Close()
-	cmd.Stdout, cmd.Stderr = out, out
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	begin := time.Now()
-	defer func() { r.took += time.Since(begin) }()
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	all := func(s syscall.Signal) { syscall.Kill(-cmd.Process.Pid, s) }
-	defer all(syscall.SIGKILL) // what it started and left
-	select {
-	case err = <-done:
-	case <-ctx.Done():
-		all(syscall.SIGKILL)
-		<-done
-		return ctx.Err()
-	case <-time.After(limit):
-		r.stopped = true
-		cmd.Process.Signal(ask)
-		select {
-		case err = <-done:
-		case <-time.After(profileGrace):
-			all(syscall.SIGKILL)
-			err = <-done
-		}
-	}
-	text, _ := os.ReadFile(out.Name())
-	r.output = append(r.output, text...)
-	if _, exited := err.(*exec.ExitError); err != nil && !exited {
-		return err
-	}
-	if c := cmd.ProcessState.ExitCode(); c != 0 {
-		r.code = c
-	}
-	return nil
-}
-
 // read adds the profiles that a program has written.
 func (r *profileRun) read(dir string) error {
 	for _, f := range []struct {
@@ -352,6 +262,9 @@ func profileProgram(ctx context.Context, cwd, dir string, args []string, limit t
 		what = append(slices.Clone(what), filepath.Join(filepath.Dir(what[0]), file)) // spelled like the others
 	}
 	program := filepath.Join(dir, "bin", filepath.Base(where)) // as `go build` calls it
+	if runtime.GOOS == "windows" {
+		program += ".exe"
+	}
 	build := append([]string{"build", "-trimpath=false", "-overlay", filepath.Join(dir, "overlay.json"), "-ldflags", strings.TrimSpace(ldflags), "-o", program}, flags...)
 	if _, err := goCommand(append(build, what...)...); err != nil {
 		return nil, fmt.Errorf("it could not be built:\n%w", err)
@@ -359,7 +272,7 @@ func profileProgram(ctx context.Context, cwd, dir string, args []string, limit t
 	r := &profileRun{}
 	cmd := exec.Command(program, args...)
 	cmd.Dir, cmd.Env = cwd, append(os.Environ(), "SEMADEX_PROFILE="+dir)
-	if err := r.execute(ctx, cmd, limit, syscall.SIGUSR2); err != nil {
+	if err := r.execute(ctx, cmd, limit, stopProgram, dir); err != nil {
 		return nil, err
 	}
 	if info, err := os.Stat(filepath.Join(dir, "cpu")); err != nil || info.Size() == 0 {
@@ -379,7 +292,7 @@ func profileTests(ctx context.Context, cwd, dir string, args []string, limit tim
 	}
 	// Packages may also stand behind the flags.
 	flags = slices.Clone(flags)
-	for len(what) == 0 && len(flags) > 0 && regexp.MustCompile(`^\.{1,2}(/|$)`).MatchString(flags[len(flags)-1]) {
+	for len(what) == 0 && len(flags) > 0 && regexp.MustCompile(`^\.{1,2}([/\\]|$)`).MatchString(flags[len(flags)-1]) {
 		what, flags = append(what, flags[len(flags)-1]), flags[:len(flags)-1]
 	}
 	if len(what) == 0 {
@@ -419,7 +332,11 @@ func profileTests(ctx context.Context, cwd, dir string, args []string, limit tim
 			r.stopped = true
 			break
 		}
-		words := append([]string{"test", "-count=1", "-trimpath=false", "-o", file("test"), "-cpuprofile", file("cpu"), "-memprofile", file("mem"), "-mutexprofile", file("mutex")}, flags...)
+		testBin := file("test")
+		if runtime.GOOS == "windows" {
+			testBin += ".exe"
+		}
+		words := append([]string{"test", "-count=1", "-trimpath=false", "-o", testBin, "-cpuprofile", file("cpu"), "-memprofile", file("mem"), "-mutexprofile", file("mutex")}, flags...)
 		if !has("timeout") {
 			// Tests end themselves then, but without a profile.
 			words = slices.Insert(words, 1, "-timeout=0")
@@ -429,7 +346,7 @@ func profileTests(ctx context.Context, cwd, dir string, args []string, limit tim
 			cmd = exec.Command("go", append(append(slices.Clone(words[:len(words)-len(flags)]), append(slices.Clone(flags[:i]), p)...), flags[i:]...)...)
 		}
 		cmd.Dir = cwd
-		if err := r.execute(ctx, cmd, left, syscall.SIGINT); err != nil {
+		if err := r.execute(ctx, cmd, left, stopTests, ""); err != nil {
 			return nil, err
 		}
 		if err := r.read(to); err != nil && !r.stopped {
@@ -746,18 +663,30 @@ type profileLineEntry struct {
 	In   string `json:"in"`
 }
 
+func cutProfileRoot(file, root string) (string, bool) {
+	f := filepath.ToSlash(file)
+	r := strings.TrimSuffix(filepath.ToSlash(root), "/") + "/"
+	if rel, ok := strings.CutPrefix(f, r); ok {
+		return rel, true
+	}
+	if runtime.GOOS == "windows" && len(f) >= len(r) && strings.EqualFold(f[:len(r)], r) {
+		return f[len(r):], true
+	}
+	return "", false
+}
+
 func (r *profileRun) told(roots []string, took float64, asked bool) *taskAnswer {
 	own := func(file string) bool {
 		return slices.ContainsFunc(roots, func(root string) bool {
-			rel, ok := strings.CutPrefix(file, root+string(filepath.Separator))
-			return ok && !strings.HasPrefix(rel, "vendor/") && !strings.Contains(rel, "/vendor/") && filepath.Base(rel) != "a_semadex_profile.go"
+			rel, ok := cutProfileRoot(file, root)
+			return ok && !strings.HasPrefix(rel, "vendor/") && !strings.Contains(rel, "/vendor/") && path.Base(rel) != "a_semadex_profile.go"
 		})
 	}
 	shown := func(file string) string {
 		for _, root := range roots {
-			if rel, ok := strings.CutPrefix(file, root+string(filepath.Separator)); ok {
+			if rel, ok := cutProfileRoot(file, root); ok {
 				if root != roots[0] {
-					return relative(roots[0], file)
+					return relative(roots[0], filepath.FromSlash(file))
 				}
 				return rel
 			}

@@ -43,13 +43,12 @@ pub struct StubName {
 
 /// Where the stubs for the project at `root` go.
 pub fn folder(root: &Path) -> PathBuf {
-    let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|d| d.is_absolute());
-    let cache = cache.or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache"))).unwrap_or_else(std::env::temp_dir);
+    let cache = crate::platform::cache_dir();
     let mut h = DefaultHasher::new();
     root.hash(&mut h);
-    let dir = cache.join(format!("semadex/stubs/{:016x}", h.finish()));
+    let dir = cache.join("semadex").join("stubs").join(format!("{:016x}", h.finish()));
     let _ = std::fs::create_dir_all(&dir);
-    dir.canonicalize().unwrap_or(dir)
+    crate::platform::canonical(&dir).unwrap_or(dir)
 }
 
 fn mark(line: &str) -> Option<(&str, usize, usize)> {
@@ -377,9 +376,12 @@ mod tests {
         std::fs::write(stubs.join("Joined.java"), "//@ file:///w/shop.kt\npackage a.b;\n//@ file:///w/other.kt\n").unwrap();
         let mut found = moved(&dir, Path::new("/w/shop.kt"), Path::new("/w/c/store.kt"), "// new\npackage c.`in` // here\n");
         found.sort();
-        let names = found.iter().map(|(old, new)| (old.file_stem().unwrap().to_str().unwrap(), new.strip_prefix(&dir).unwrap().to_str().unwrap()));
+        let names: Vec<_> = found
+            .iter()
+            .map(|(old, new)| (old.file_stem().unwrap().to_str().unwrap(), crate::platform::slash(new.strip_prefix(&dir).unwrap())))
+            .collect();
         assert_eq!(
-            names.collect::<Vec<_>>(),
+            names.iter().map(|(a, b)| (*a, b.as_str())).collect::<Vec<_>>(),
             [("Shop", "w/src/main/c/in/Shop.java"), ("ShopKt", "w/src/main/c/in/StoreKt.java"), ("Till", "w/src/main/c/in/Till.java")]
         );
         std::fs::remove_dir_all(dir).unwrap();

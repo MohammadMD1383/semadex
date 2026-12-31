@@ -132,10 +132,12 @@ fn symbol(h: &Hit, lines: &text::Index) -> Option<Value> {
         use Kind::*;
         matches!(p.kind(), SourceFile | MethodDeclaration | MethodSignature | FunctionDeclaration | FunctionExpression | GetAccessor | SetAccessor | ClassDeclaration | InterfaceDeclaration | EnumDeclaration | ModuleDeclaration)
     });
+    let raw_uri = tsrs_ls::lsconv::file_name_to_document_uri(h.file.file_name()).0;
+    let uri = if cfg!(windows) { text::path_of(&raw_uri).map(|p| text::uri(&p)).unwrap_or(raw_uri) } else { raw_uri };
     let mut out = json!({
         "name": h.name,
         "kind": kind(h.declaration),
-        "location": {"uri": tsrs_ls::lsconv::file_name_to_document_uri(h.file.file_name()).0, "range": lines.range(start, offset(name.end()))},
+        "location": {"uri": uri, "range": lines.range(start, offset(name.end()))},
     });
     if let Some(around) = around {
         out["containerName"] = json!(ast::get_declaration_name(around));

@@ -99,7 +99,7 @@ fn is_typescript(file: &Path) -> bool {
 }
 
 fn is_declarations(file: &Path) -> bool {
-    let name = file.to_string_lossy();
+    let name = crate::platform::slash(file);
     [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| name.ends_with(e)) && !name.contains("/node_modules/")
 }
 
@@ -123,9 +123,10 @@ fn whole(root: &Path, files: &mut HashMap<PathBuf, Vec<PathBuf>>, added: &mut Ad
     let mut options = json!({"module": "esnext", "moduleResolution": "bundler", "target": "esnext", "jsx": "react-jsx", "allowJs": true, "allowImportingTsExtensions": true, "strict": false, "strictNullChecks": true,
         "strictFunctionTypes": true, "resolveJsonModule": true, "noEmit": true, "types": ["*"]});
     if let Some(node) = crate::node_types::folder(root) {
-        options["typeRoots"] = json!([root.join("node_modules/@types"), node]);
+        options["typeRoots"] = json!([crate::platform::slash(&root.join("node_modules/@types")), crate::platform::slash(&node)]);
     }
-    added.texts.insert(config.to_string_lossy().into_owned(), json!({"files": loose, "include": [], "compilerOptions": options}).to_string());
+    let loose_paths: Vec<String> = loose.iter().map(|f| crate::platform::slash(f)).collect();
+    added.texts.insert(crate::platform::slash(&config), json!({"files": loose_paths, "include": [], "compilerOptions": options}).to_string());
 }
 
 /// Virtual `jsconfig.json` for `.flowconfig` projects that have no `tsconfig.json`/`jsconfig.json`.
@@ -169,9 +170,14 @@ fn flow_projects(root: &Path, files: &mut HashMap<PathBuf, Vec<PathBuf>>, flow_d
             options["paths"] = Value::Object(paths);
         }
         if let Some(node) = crate::node_types::folder(root) {
-            options["typeRoots"] = json!([dir.join("node_modules/@types"), root.join("node_modules/@types"), node]);
+            options["typeRoots"] = json!([
+                crate::platform::slash(&dir.join("node_modules/@types")),
+                crate::platform::slash(&root.join("node_modules/@types")),
+                crate::platform::slash(&node),
+            ]);
         }
-        added.texts.insert(config.to_string_lossy().into_owned(), json!({"files": included, "include": [], "compilerOptions": options}).to_string());
+        let included_paths: Vec<String> = included.iter().map(|f| crate::platform::slash(f)).collect();
+        added.texts.insert(crate::platform::slash(&config), json!({"files": included_paths, "include": [], "compilerOptions": options}).to_string());
     }
 }
 
@@ -192,14 +198,22 @@ pub fn add(root: &Path, files: &mut HashMap<PathBuf, Vec<PathBuf>>, configs: &Ha
             for f in &included {
                 files.entry(f.clone()).or_default().push(path.clone());
             }
-            let all: BTreeSet<&PathBuf> = included.iter().chain(declarations.iter().filter(|d| is_declarations(d))).collect();
-            let mut text = json!({"extends": base, "files": all, "include": [], "exclude": [], "compilerOptions": {"composite": false, "noEmit": true, "rootDir": "/"}});
+            let all: Vec<String> = included
+                .iter()
+                .chain(declarations.iter().filter(|d| is_declarations(d)))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|p| crate::platform::slash(p))
+                .collect();
+            let main_slash = crate::platform::slash(&main);
+            let root_dir = if crate::platform::has_drive_prefix(&main_slash) { &main_slash[..3] } else { "/" };
+            let mut text = json!({"extends": crate::platform::slash(base), "files": all, "include": [], "exclude": [], "compilerOptions": {"composite": false, "noEmit": true, "rootDir": root_dir}});
             if let Some(more) = more.as_object() {
                 text["compilerOptions"].as_object_mut().expect("just made").extend(more.clone());
             }
-            let path = path.to_string_lossy().into_owned();
+            let path = crate::platform::slash(&path);
             added.texts.insert(path.clone(), text.to_string());
-            added.references.entry(main.to_string_lossy().into_owned()).or_default().push(path);
+            added.references.entry(main_slash).or_default().push(path);
         };
         for beside in beside(&main).into_iter().filter(|b| !configs.contains_key(b)) {
             if rest.is_empty() {

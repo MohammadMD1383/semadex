@@ -466,6 +466,15 @@ List every change to engine code here, so upstream fixes can still be merged.
   and Amper (`project.yaml`, `module.yaml`, `*.module-template.yaml`, `gradle/libs.versions.toml`, including multiplatform
   source sets), resolving dependencies from local Maven, Gradle, Ivy, Amper and Coursier caches and recording missing
   artifacts as unresolved so no false errors are reported.
+- Native Windows x64 portability (issue 80): `java/crates/java-analyzer/src/kotlin_stubs.rs` and
+  `kotlin/crates/kotlin-analyzer/src/server/java_stubs.rs` map absolute paths to relative stub folders preserving
+  Windows drive letters and UNC shares identically on both sides; `java/crates/dap/src/{command,running,launch,compiled_kotlin}.rs`
+  handle `.exe`/`.bat`/`.cmd` wrappers, `PATHEXT`, `%JAVA_OPTS%` batch scripts, `kotlinc.bat`, `jcmd.exe VM.command_line` +
+  `tasklist` PID inspection, and `taskkill /T /F` process-tree cleanup; `kotlin/crates/project-model/src/launcher.rs` uses
+  `gradle.bat` on Windows; `kotlin/crates/kotlin-analyzer/src/{dap.rs,server/mod.rs}` accept `.exe`/`.bat`/`.cmd` wrappers and
+  normalize watched-file globs; `kotlin/crates/debugger/src/launch.rs` uses `taskkill /T /F` and `java.exe` fallback;
+  `java/crates/{dap/tests/debug.rs,java-analyzer/tests/per_root_jdk.rs}` and `kotlin/crates/kotlin-analyzer/src/server/tests.rs`
+  use portable home/stub paths.
 
 ## Not a fork: `js/`
 
@@ -559,4 +568,4 @@ The typeshed stubs in ty are Apache-2.0 and MIT. To move to another version, cha
 in `ruff/`, and write it again with `git add -N . && git diff > ../ruff.patch`.
 
 [debugpy](https://github.com/microsoft/debugpy) 1.8.23, MIT, Copyright Microsoft Corporation, comes with the plugin as published on
-PyPI, without what is only for Windows. `src/debug.rs` talks to it, and `src/py/semadex_debug.py` puts it into each Python process.
+PyPI, including its Windows attach helpers. `src/debug.rs` talks to it, and `src/py/semadex_debug.py` puts it into each Python process.

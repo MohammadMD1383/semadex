@@ -5,8 +5,8 @@ import sys
 
 
 def _start():
-    here = os.path.dirname(os.path.abspath(__file__))
-    sys.path[:] = [p for p in sys.path if os.path.abspath(p or ".") != here]
+    here = os.path.normcase(os.path.dirname(os.path.abspath(__file__)))
+    sys.path[:] = [p for p in sys.path if os.path.normcase(os.path.abspath(p or ".")) != here]
     # The project or its environment can have one of its own.
     own = sys.modules.pop("sitecustomize")
     try:

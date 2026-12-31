@@ -36,8 +36,11 @@ const MOST: usize = 200;
 /// The folder of the files.
 static HOME: LazyLock<PathBuf> = LazyLock::new(|| {
     let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let cache = set("XDG_CACHE_HOME").or_else(|| Some(set("HOME")?.join(".cache"))).unwrap_or_else(std::env::temp_dir);
-    cache.join("semadex/php-built-ins")
+    let cache = set("XDG_CACHE_HOME")
+        .or_else(|| if cfg!(windows) { set("LOCALAPPDATA") } else { None })
+        .or_else(|| Some(set("HOME").or_else(|| set("USERPROFILE"))?.join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    crate::process::strip_verbatim(cache).join("semadex").join("php-built-ins")
 });
 
 static OUTLINES: LazyLock<Mutex<HashMap<PathBuf, Arc<Vec<Declared>>>>> = LazyLock::new(Mutex::default);

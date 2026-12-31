@@ -97,6 +97,15 @@ impl Debuggee {
 
     pub fn kill(&mut self) {
         if let Some(process) = self.process.as_mut() {
+            #[cfg(windows)]
+            {
+                let _ = Command::new("taskkill")
+                    .args(["/T", "/F", "/PID", &process.id().to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
             let _ = process.kill();
             let _ = process.wait();
         }
@@ -279,9 +288,10 @@ fn init_script(agent: &str) -> String {
 
 /// `$JAVA_HOME/bin/java`, else `java` on `PATH`, else a JDK's in `~/.jdks`.
 fn java() -> PathBuf {
-    JavaEnvironment::current()
-        .runtime()
-        .map_or_else(|| PathBuf::from("java"), |runtime| runtime.java())
+    JavaEnvironment::current().runtime().map_or_else(
+        || PathBuf::from(if cfg!(windows) { "java.exe" } else { "java" }),
+        |runtime| runtime.java(),
+    )
 }
 
 fn keep_lines(

@@ -11,10 +11,15 @@ use std::process::Command;
 
 /// Runs git in a folder and gives what it prints.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let o = Command::new("git").arg("-C").arg(dir).args(["-c", "core.quotePath=false", "--literal-pathspecs"]).args(args).output();
-    let o = o.map_err(|e| Error::io("git", e))?;
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir).args(["-c", "core.quotePath=false", "--literal-pathspecs"]).args(args).stdin(std::process::Stdio::null());
+    crate::platform::hide_window(&mut cmd);
+    let o = cmd.output().map_err(|e| Error::io("git", e))?;
     if !o.status.success() {
-        let inside = Command::new("git").arg("-C").arg(dir).args(["rev-parse", "--git-dir"]).output().is_ok_and(|o| o.status.success());
+        let mut check = Command::new("git");
+        check.arg("-C").arg(dir).args(["rev-parse", "--git-dir"]).stdin(std::process::Stdio::null());
+        crate::platform::hide_window(&mut check);
+        let inside = check.output().is_ok_and(|o| o.status.success());
         if !inside {
             return Err(Error::usage(format!("{} is in no git repository, so there is nothing to compare with", dir.display())));
         }
@@ -26,7 +31,7 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
 /// What to compare with. Before the first commit, all is new.
 pub fn base_of(root: &Path, base: &str) -> Result<String> {
     if base == "HEAD" && git(root, &["rev-parse", "--verify", "-q", "HEAD"]).is_err() && git(root, &["rev-parse", "--git-dir"]).is_ok() {
-        return Ok(git(root, &["hash-object", "-t", "tree", "/dev/null"])?.trim().to_owned());
+        return Ok(git(root, &["hash-object", "-t", "tree", "--stdin"])?.trim().to_owned());
     }
     Ok(base.to_owned())
 }
@@ -58,11 +63,11 @@ struct Commit {
 pub fn of(root: &Path, path: &Path, content: &str, lines: Range<usize>, limit: usize, patches: bool) -> Result<Value> {
     let dir = path.parent().unwrap_or(root);
     // In a submodule, the history is there.
-    let top = git(dir, &["rev-parse", "--show-toplevel"])?;
-    let top = Path::new(top.trim_end());
-    let prefix = |p: &str| top.join(p).strip_prefix(root).map_or_else(|_| p.to_owned(), |p| p.display().to_string());
-    let mut file = path.strip_prefix(top).map_err(|_| Error::usage(format!("{} is not in this repository", path.display())))?.display().to_string();
-    let committed = git(top, &["show", &format!("HEAD:{file}")]).ok();
+    let top_raw = git(dir, &["rev-parse", "--show-toplevel"])?;
+    let top = crate::platform::canonical(Path::new(top_raw.trim_end())).unwrap_or_else(|_| PathBuf::from(top_raw.trim_end()));
+    let prefix = |p: &str| top.join(p).strip_prefix(root).map_or_else(|_| p.to_owned(), crate::platform::slash);
+    let mut file = crate::platform::slash(path.strip_prefix(&top).map_err(|_| Error::usage(format!("{} is not in this repository", path.display())))?);
+    let committed = git(&top, &["show", &format!("HEAD:{file}")]).ok();
     let old = committed.as_deref().map(|c| before(c, content, lines.clone()));
     let mut items: Vec<Value> = Vec::new();
     let (mut at, changed) = match old {
@@ -72,7 +77,7 @@ pub fn of(root: &Path, path: &Path, content: &str, lines: Range<usize>, limit: u
     let (mut from, mut more) = ("HEAD".to_owned(), false);
     while let Some(range) = at.take() {
         let left = limit.saturating_sub(items.len());
-        let found = log(top, &from, &file, &range, left.saturating_add(1))?;
+        let found = log(&top, &from, &file, &range, left.saturating_add(1))?;
         more = found.len() > left;
         let last = found.last().filter(|_| !more).map(|c| (c.id.clone(), c.path.clone(), c.lines.clone(), c.added));
         for c in found.into_iter().take(left) {
@@ -85,7 +90,7 @@ pub fn of(root: &Path, path: &Path, content: &str, lines: Range<usize>, limit: u
             items.push(i);
         }
         let Some((id, path, lines, true)) = last else { break };
-        if let Some((old, range)) = origin(top, &id, &path, lines) {
+        if let Some((old, range)) = origin(&top, &id, &path, lines) {
             if let Some(i) = items.last_mut() {
                 i["moved_from"] = json!(prefix(&old));
             }
@@ -232,7 +237,7 @@ mod tests {
         }
 
         fn root(&self) -> std::path::PathBuf {
-            self.0.path().canonicalize().unwrap()
+            crate::platform::canonical(self.0.path()).unwrap()
         }
 
         fn git(&self, args: &[&str]) {

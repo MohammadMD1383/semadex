@@ -486,7 +486,7 @@ fn gradle(ws: &Workspace, question: Question, asked: &Asked) -> Result<Build> {
     let path = lines.display().to_string().replace('\\', "/").replace('\'', "\\'");
     let text = SCRIPT.replace("@OUTPUT@", &path).replace("@OUTDATED@", if question == Question::Outdated { "true" } else { "false" });
     std::fs::write(&script, text).map_err(|e| Error::io(script.display(), e))?;
-    let mut c = Command::new(affected::gradle(ws));
+    let mut c = crate::platform::command(&affected::gradle(ws), Some(&ws.root));
     c.arg("--init-script").arg(&script).args(["--console=plain", "-q", "--continue", "--no-configuration-cache", "-Dorg.gradle.daemon.idletimeout=600000", "-Dorg.gradle.configureondemand=false", "semadexLibraries"]);
     let (ok, said) = output(&mut c, ws, asked)?;
     let text = std::fs::read_to_string(&lines).unwrap_or_default();
@@ -515,14 +515,14 @@ fn of_gradle(text: &str) -> Build {
 }
 
 fn maven(ws: &Workspace, question: Question, asked: &Asked) -> Result<Build> {
-    let mut c = Command::new(affected::maven(ws));
+    let mut c = crate::platform::command(&affected::maven(ws), Some(&ws.root));
     let (ok, said) = output(c.args(["-B", "--fail-at-end", "dependency:tree", "-DoutputType=tgf"]), ws, asked)?;
     let mut build = of_maven(&said);
     if !ok && build.needs.is_empty() {
         return Err(failed(&said));
     }
     if question == Question::Outdated {
-        let mut c = Command::new(affected::maven(ws));
+        let mut c = crate::platform::command(&affected::maven(ws), Some(&ws.root));
         let plugin = "org.codehaus.mojo:versions-maven-plugin";
         c.args(["-B", "--fail-at-end", &format!("{plugin}:display-dependency-updates"), &format!("{plugin}:display-plugin-updates"), &format!("-Dmaven.version.ignore={UNSTABLE}")]);
         let (ok, said) = output(&mut c, ws, asked)?;

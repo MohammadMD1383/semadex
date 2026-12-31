@@ -54,7 +54,7 @@ def wake(pid, path):
     if is_taken(30 if by else 4):
         return
     # It still comes to the file later, when nobody listens.
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         f.write("import os\nos.remove(%r)\n" % path)
     if by:
         sys.exit("the main thread of the program is busy in code that isn't Python, and doesn't come back from it")
@@ -68,7 +68,7 @@ def main():
     call = "attach(%r, %d, %r)" % (folder, port, token)
     # The file is closed to others, as the token has to be.
     handle, path = tempfile.mkstemp(suffix=".py")
-    with os.fdopen(handle, "w") as f:
+    with os.fdopen(handle, "w", encoding="utf-8") as f:
         f.write("import os, runpy\nos.remove(%r)\nrunpy.run_path(%r)[%r]%s\n" % (path, ours, "attach", call[6:]))
     if hasattr(sys, "remote_exec"):
         try:
@@ -81,7 +81,7 @@ def main():
             wake(pid, path)
             return
     if os.environ.get("SEMADEX_ATTACH") == "lldb":
-        with_lldb(pid, "exec(open(%r).read(), {})" % path)
+        with_lldb(pid, "exec(open(%r, encoding='utf-8').read(), {})" % path)
         return
     sys.path.append(os.path.join(folder, "debugpy", "_vendored", "pydevd", "pydevd_attach_to_process"))
     sys.path.append(os.path.join(folder, "debugpy", "_vendored", "pydevd"))
@@ -89,7 +89,8 @@ def main():
 
     # It takes no quotes.
     name = "bytes(%s).decode()" % (list(path.encode()),)
-    code = "exec(compile(open(%s).read(),%s,bytes([101,120,101,99]).decode()),dict())" % (name, name)
+    utf8 = "bytes([117,116,102,45,56]).decode()"
+    code = "exec(compile(open(%s,encoding=%s).read(),%s,bytes([101,120,101,99]).decode()),dict())" % (name, utf8, name)
     add_code_to_python_process.run_python_code(pid, code, connect_debugger_tracing=True, show_debug_info=0)
 
 

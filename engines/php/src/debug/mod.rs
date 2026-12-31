@@ -11,17 +11,21 @@ mod join;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(windows)]
+use std::net::TcpListener;
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixListener;
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
+use crate::process::ChildGuard;
 use catch::{Body, Tries};
 use dbgp::Node;
 use join::{Door, Joined, Stream};
@@ -37,6 +41,10 @@ const CONTEXTS: [&str; 3] = ["Locals", "Superglobals", "User constants"];
 const NO_PAUSE: &str = "PHP can be interrupted only on Linux, with Xdebug 3.5 or later; set a breakpoint instead";
 /// Xdebug looks for these by the class or its parents, and for the last by the kind of error.
 const THROWN: [&str; 3] = ["Exception", "Error", "Fatal error"];
+
+fn same_path(a: &str, b: &str) -> bool {
+    if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
+}
 
 enum Event {
     Core(Value),
@@ -64,7 +72,7 @@ struct Breakpoint {
 
 impl Breakpoint {
     fn is_at(&self, f: &Frame) -> bool {
-        self.real == f.source && self.bound.unwrap_or(self.line) == f.line
+        same_path(&self.real, &f.source) && self.bound.unwrap_or(self.line) == f.line
     }
 }
 
@@ -111,7 +119,7 @@ struct Adapter {
     later: VecDeque<Event>,
     seq: i64,
     launch: Value,
-    child: Option<u32>,
+    child: Option<ChildGuard>,
     /// The program that ran before us.
     joined: Option<Joined>,
     /// Why that is not possible.
@@ -329,7 +337,7 @@ impl Adapter {
                 let frames = &self.processes.get(&process).ok_or("no such process")?.frames;
                 let list = frames.iter().enumerate().map(|(n, f)| {
                     let mut o = json!({"id": process * FRAMES + n + 1, "name": f.name, "line": f.line, "column": 1});
-                    if f.source.starts_with('/') {
+                    if Path::new(&f.source).is_absolute() {
                         o["source"] = json!({"path": self.shown_path(&f.source)});
                     } else {
                         o["source"] = json!({"name": f.source});
@@ -373,7 +381,7 @@ impl Adapter {
 
     /// A command that runs in the folder and environment of the program.
     fn command(&self, program: &str) -> Command {
-        let mut c = Command::new(program);
+        let mut c = crate::process::command(program);
         if let Some(d) = self.launch["cwd"].as_str() {
             c.current_dir(d);
         }
@@ -395,8 +403,9 @@ impl Adapter {
             return Err(format!("{php} does not run: {}", String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("")));
         }
         match word(1) {
-            "" if Path::new(word(2)).join("xdebug.so").exists() => Ok("zend_extension=xdebug\n"),
-            "" => Err(format!("debugging needs the PHP extension Xdebug 3, and {} (PHP {}) has none; `pecl install xdebug` or the package php-xdebug adds it", word(3), word(0))),
+            "" => crate::process::xdebug_directive(word(2)).ok_or_else(|| {
+                format!("debugging needs the PHP extension Xdebug 3, and {} (PHP {}) has none; `pecl install xdebug` or the package php-xdebug adds it", word(3), word(0))
+            }),
             old if old.starts_with("2.") => Err(format!("debugging needs Xdebug 3, and {} has {old}", word(3))),
             _ => Ok(""),
         }
@@ -417,34 +426,55 @@ impl Adapter {
         }
         let words: Vec<String> = self.launch["command"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
         let name = Path::new(&words[0]).file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let is_php = name.strip_prefix("php").is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'));
+        let lower = name.to_ascii_lowercase();
+        let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+        let is_php = stem.strip_prefix("php").is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'));
         let load = self.xdebug(if is_php { &words[0] } else { "php" })?;
         let failed = |e: std::io::Error| format!("{}: {e}", words[0]);
 
-        // The name is not known to others before the folder is there, and closed to them.
+        // The name is not known to others before the folder is there, and closed to them on Unix.
         let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        self.dir = std::env::temp_dir().join(format!("semadex-php-{}-{time:x}", std::process::id()));
-        std::fs::DirBuilder::new().mode(0o700).create(&self.dir).map_err(failed)?;
-        let socket = self.dir.join("socket");
-        let listener = UnixListener::bind(&socket).map_err(failed)?;
+        self.dir = crate::process::strip_verbatim(std::env::temp_dir()).join(format!("semadex-php-{}-{time:x}", std::process::id()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        #[cfg(not(unix))]
+        let _ = &mut builder;
+        builder.create(&self.dir).map_err(failed)?;
+
         // PHP turns its JIT off under Xdebug, but not without a warning.
-        let settings = format!(
-            "{load}xdebug.mode=debug\nxdebug.start_with_request=yes\nxdebug.client_host=\"unix://{}\"\nxdebug.discover_client_host=0\nxdebug.log_level=0\nopcache.jit=disable\n",
-            socket.display()
-        );
+        #[cfg(unix)]
+        let (door, settings) = {
+            let socket = self.dir.join("socket");
+            let listener = UnixListener::bind(&socket).map_err(failed)?;
+            let settings = format!(
+                "{load}xdebug.mode=debug\nxdebug.start_with_request=yes\nxdebug.client_host=\"unix://{}\"\nxdebug.discover_client_host=0\nxdebug.log_level=0\nopcache.jit=disable\n",
+                socket.display()
+            );
+            (Door::Unix(listener), settings)
+        };
+        #[cfg(windows)]
+        let (door, settings) = {
+            let listener = TcpListener::bind("127.0.0.1:0").map_err(failed)?;
+            let port = listener.local_addr().map_err(failed)?.port();
+            let settings = format!(
+                "{load}xdebug.mode=debug\nxdebug.start_with_request=yes\nxdebug.client_host=127.0.0.1\nxdebug.client_port={port}\nxdebug.discover_client_host=0\nxdebug.log_level=0\nopcache.jit=disable\n"
+            );
+            (Door::Tcp(listener), settings)
+        };
         std::fs::write(self.dir.join("semadex.ini"), settings).map_err(failed)?;
 
         let mut c = self.command(&words[0]);
         // An empty part stands for the folder PHP was built with.
         let before = self.launch["env"]["PHP_INI_SCAN_DIR"].as_str().unwrap_or("");
-        c.args(&words[1..]).env("PHP_INI_SCAN_DIR", format!("{before}:{}", self.dir.display()));
+        c.args(&words[1..]).env("PHP_INI_SCAN_DIR", crate::process::ini_scan_dir(before, &self.dir));
         // They win over settings. Composer would start itself again without Xdebug.
         c.env("XDEBUG_MODE", "debug").env_remove("XDEBUG_CONFIG").env("COMPOSER_ALLOW_XDEBUG", "1");
-        // Its own group, so that all it started can be ended with it.
-        let mut child = c.process_group(0).spawn().map_err(failed)?;
-        self.child = Some(child.id());
+        // Its own group/job, so that all it started can be ended with it.
+        let (mut child, guard) = ChildGuard::spawn(&mut c).map_err(failed)?;
+        self.child = Some(guard);
         let to = self.sender.clone();
-        std::thread::spawn(move || listen(&Door::Unix(listener), &to));
+        std::thread::spawn(move || listen(&door, &to));
         let (out, err) = (child.stdout.take(), child.stderr.take());
         let readers = [out.map(|o| forward(o, "stdout", self.sender.clone())), err.map(|e| forward(e, "stderr", self.sender.clone()))];
         let sender = self.sender.clone();
@@ -498,9 +528,8 @@ impl Adapter {
         if self.joined.is_some() {
             self.leave();
         }
-        if let Some(pid) = self.child.take() {
-            // SAFETY: a signal to a process group we made; if it is gone, nothing happens.
-            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+        if let Some(mut child) = self.child.take() {
+            child.kill_tree();
         }
         if !self.dir.as_os_str().is_empty() {
             let _ = std::fs::remove_dir_all(&self.dir);
@@ -511,7 +540,7 @@ impl Adapter {
 
     fn set_breakpoints(&mut self, p: &Value) -> Value {
         let file = PathBuf::from(p["source"]["path"].as_str().unwrap_or(""));
-        let real = file.canonicalize().unwrap_or_else(|_| file.clone()).to_string_lossy().into_owned();
+        let real = crate::process::canonical(&file).to_string_lossy().into_owned();
         self.breakpoints.retain(|b| b.file != file);
         let mut new = Vec::new();
         for b in p["breakpoints"].as_array().into_iter().flatten() {
@@ -643,7 +672,7 @@ impl Adapter {
         }
         let file = dbgp::path(file).unwrap_or_else(|| file.to_owned());
         self.processes.insert(i, Process {
-            name: format!("{} ({pid})", file.rsplit('/').next().unwrap_or("")),
+            name: format!("{} ({pid})", file.rsplit(['/', '\\']).next().unwrap_or("")),
             pid,
             control: init.get("ctrl_socket").to_owned(),
             socket,
@@ -883,7 +912,7 @@ impl Adapter {
 
     /// The path as the core gave it, where a link leads to the file.
     fn shown_path(&self, real: &str) -> PathBuf {
-        self.breakpoints.iter().find(|b| b.real == real).map_or_else(|| PathBuf::from(real), |b| b.file.clone())
+        self.breakpoints.iter().find(|b| same_path(&b.real, real)).map_or_else(|| PathBuf::from(real), |b| b.file.clone())
     }
 
     fn evaluate(&mut self, i: usize, code: &str) -> Result<String, String> {

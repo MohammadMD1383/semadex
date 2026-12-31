@@ -84,13 +84,13 @@ fn installed(root: &SystemPath, whole: &SystemPath) -> BTreeMap<String, (BTreeSe
             let mut modules = BTreeSet::new();
             for l in record.lines() {
                 let file = l.split(',').next().unwrap_or("");
-                let first = file.split('/').next().unwrap_or("");
+                let first = file.split(['/', '\\']).next().unwrap_or("");
                 if first.ends_with(".dist-info") || first.starts_with("..") || first.ends_with(".pth") {
                     continue;
                 }
                 // `google/cloud/storage` shares its first folder with others.
-                let parts: Vec<&str> = file.split('/').collect();
-                let is_code = file.ends_with(".py") || file.ends_with(".so") || file.ends_with(".pyi");
+                let parts: Vec<&str> = file.split(['/', '\\']).collect();
+                let is_code = file.ends_with(".py") || file.ends_with(".so") || file.ends_with(".pyd") || file.ends_with(".pyi");
                 if is_code {
                     modules.insert(first.split('.').next().unwrap_or("").to_string());
                     if parts.len() > 2 {
