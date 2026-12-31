@@ -128,11 +128,22 @@ fn symbolize_pdb(module: &Path, addrs: &[u64]) -> Vec<Vec<Frame>> {
             }
         }
         let llvm = PathBuf::from(r"C:\Program Files\LLVM\bin\llvm-symbolizer.exe");
-        llvm.is_file().then_some(llvm)
+        if llvm.is_file() {
+            return Some(llvm);
+        }
+        // Fallback to rustup's `llvm-tools` component if installed.
+        let libdir = Command::new("rustc").args(["--print", "target-libdir"]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        if libdir.status.success() {
+            let p = PathBuf::from(String::from_utf8_lossy(&libdir.stdout).trim()).parent()?.join("bin").join("llvm-symbolizer.exe");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
     };
     let Some(tool) = find_tool() else { return out };
     let Ok(mut child) = Command::new(tool)
-        .args(["--output-style=JSON", "--inlining", "--demangle=false", "--obj"])
+        .args(["--output-style=JSON", "--inlines", "--no-demangle", "--obj"])
         .arg(module)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -141,12 +152,17 @@ fn symbolize_pdb(module: &Path, addrs: &[u64]) -> Vec<Vec<Frame>> {
     else {
         return out;
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        for addr in addrs {
-            let _ = writeln!(stdin, "0x{addr:x}");
-        }
+    let writer = child.stdin.take().map(|mut stdin| {
+        let input: String = addrs.iter().map(|a| format!("0x{a:x}\n")).collect();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        })
+    });
+    let output = child.wait_with_output();
+    if let Some(w) = writer {
+        let _ = w.join();
     }
-    let Ok(output) = child.wait_with_output() else { return out };
+    let Ok(output) = output else { return out };
     for (slot, line) in out.iter_mut().zip(String::from_utf8_lossy(&output.stdout).lines()) {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
         for sym in v["Symbol"].as_array().into_iter().flatten() {
