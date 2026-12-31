@@ -74,20 +74,17 @@ jobs:
               exit 1
             }
             New-Item -ItemType Directory -Force -Path $llvmDir | Out-Null
-            & tar.exe -xf $llvmArchive -C $llvmDir --exclude='*.lib' --exclude='*.a'
-            if ($LASTEXITCODE -ne 0) {
-              $zstd = Get-Command zstd.exe -ErrorAction SilentlyContinue
-              if (-not $zstd) {
-                choco install -y zstandard --no-progress
-                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-              }
-              $llvmTar = Join-Path $env:RUNNER_TEMP 'llvm-23.1.7.tar'
-              & zstd -d -f $llvmArchive -o $llvmTar
+            $zstd = Get-Command zstd.exe -ErrorAction SilentlyContinue
+            if (-not $zstd) {
+              choco install -y zstandard --no-progress
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-              & tar.exe -xf $llvmTar -C $llvmDir --exclude='*.lib' --exclude='*.a'
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-              Remove-Item -Force -ErrorAction SilentlyContinue $llvmTar
             }
+            $llvmTar = Join-Path $env:RUNNER_TEMP 'llvm-23.1.7.tar'
+            & zstd -d --long=31 -f $llvmArchive -o $llvmTar
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & tar.exe -xf $llvmTar -C $llvmDir --exclude='*.lib' --exclude='*.a'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Remove-Item -Force -ErrorAction SilentlyContinue $llvmTar
             Remove-Item -Force -ErrorAction SilentlyContinue $llvmArchive
             $dapFound = Get-ChildItem -Path $llvmDir -Filter 'lldb-dap.exe' -Recurse | Select-Object -First 1
             if (-not $dapFound) {
