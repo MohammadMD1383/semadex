@@ -60,6 +60,7 @@ impl<'db> Source<'db> {
     pub fn place(&self, at: TextSize) -> String {
         let line = crate::text::line(self.db, self.file, at);
         let path = crate::text::disk_path(self.db, self.file).map_or("", |p| p.strip_prefix(ty_project::Db::project(self.db).root(self.db)).unwrap_or(p).as_str());
+        let path = if cfg!(windows) { path.replace('\\', "/") } else { path.to_owned() };
         format!("{path}:{line}")
     }
 

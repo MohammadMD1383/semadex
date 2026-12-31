@@ -37,6 +37,7 @@ jobs:
         run: |
           python -m venv "$env:RUNNER_TEMP\python"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item "$env:RUNNER_TEMP\python\Scripts\python.exe" "$env:RUNNER_TEMP\python\Scripts\python3.exe"
           & "$env:RUNNER_TEMP\python\Scripts\pip.exe" install -q pytest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Add-Content -Path $env:GITHUB_PATH -Value "$env:RUNNER_TEMP\python\Scripts"

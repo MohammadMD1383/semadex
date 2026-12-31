@@ -437,7 +437,7 @@ fn is_written_later(db: &ProjectDatabase, file: File, range: TextRange) -> bool 
     // checkout, for example a generated test fixture inside target/.
     for folder in path.ancestors().skip(1).take_while(|folder| folder.starts_with(root)) {
         let says = |name: &str| std::fs::read_to_string(folder.join(name).as_std_path()).ok();
-        let own = path.strip_prefix(folder).map(|p| p.as_str().to_string()).unwrap_or_default();
+        let own = path.strip_prefix(folder).map(|p| if cfg!(windows) { p.as_str().replace('\\', "/") } else { p.as_str().to_string() }).unwrap_or_default();
         if ["pyproject.toml", "setup.cfg", "setup.py"].iter().filter_map(|n| says(n)).any(|t| own.contains('/') && t.contains(&own)) {
             return true;
         }

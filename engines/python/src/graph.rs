@@ -790,10 +790,11 @@ impl Graph {
 
 /// A path as the caller would write it.
 pub fn shown(path: &SystemPath, cwd: &SystemPath) -> String {
-    match path.strip_prefix(cwd) {
-        Ok(p) => p.to_string(),
-        Err(_) => path.to_string(),
-    }
+    let raw = match path.strip_prefix(cwd) {
+        Ok(p) => p.as_str(),
+        Err(_) => path.as_str(),
+    };
+    if cfg!(windows) { raw.replace('\\', "/") } else { raw.to_owned() }
 }
 
 /// `semadex/task`: `{task, args, cwd}` gives `{ok, text, data}`, and `edit` with what is to be written.
