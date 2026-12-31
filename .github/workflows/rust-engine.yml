@@ -79,20 +79,41 @@ jobs:
                 $found = @('C:\Python310', 'C:\Python311', 'C:\Python312', 'C:\Python313', 'C:\tools') | Where-Object { Test-Path $_ } | ForEach-Object { Get-ChildItem -Path $_ -Filter $pyDll -Recurse -ErrorAction SilentlyContinue } | Select-Object -First 1
               }
               if ($found) {
-                Write-Host "Adding $($found.DirectoryName) to PATH for $pyDll"
+                Write-Host "Adding $($found.DirectoryName) to PATH and PYTHONHOME for $pyDll"
                 Add-Content -Path $env:GITHUB_PATH -Value $found.DirectoryName
+                Add-Content -Path $env:GITHUB_ENV -Value "PYTHONHOME=$($found.DirectoryName)"
                 $env:PATH = "$($found.DirectoryName);$env:PATH"
+                $env:PYTHONHOME = $found.DirectoryName
               }
             }
           }
           $dap = Get-Command lldb-dap.exe -ErrorAction SilentlyContinue
           if ($dap) {
             Write-Host "lldb-dap: $($dap.Source)"
-            & $dap.Source --version
+            & $dap.Source --version 2>&1 | ForEach-Object { Write-Host $_ }
             Write-Host "lldb-dap --version exit: $LASTEXITCODE"
           } else {
             Write-Host "lldb-dap.exe not found on PATH"
           }
+          $samplyZip = Join-Path $env:RUNNER_TEMP 'samply.zip'
+          Invoke-WebRequest -Uri 'https://github.com/mstange/samply/releases/download/samply-v0.13.1/samply-x86_64-pc-windows-msvc.zip' -OutFile $samplyZip
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $samplyZip).Hash.ToLowerInvariant()
+          if ($hash -ne '8fed74dac18197bbb2520125b0199255e09709bed7903a7672a06225a5d7e976') {
+            Write-Error "samply sha256 mismatch: $hash"
+            exit 1
+          }
+          $samplyDir = Join-Path $env:RUNNER_TEMP 'samply'
+          Expand-Archive -Path $samplyZip -DestinationPath $samplyDir -Force
+          $samplyExe = Get-ChildItem -Path $samplyDir -Filter 'samply.exe' -Recurse | Select-Object -First 1
+          if ($samplyExe) {
+            Add-Content -Path $env:GITHUB_PATH -Value $samplyExe.DirectoryName
+            Write-Host "samply: $($samplyExe.FullName)"
+          }
+          $xperf = @(
+            (Get-Command xperf.exe -ErrorAction SilentlyContinue | ForEach-Object Source),
+            'C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\xperf.exe'
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          Write-Host "xperf: $(if ($xperf) { $xperf } else { 'not found' })"
           exit 0
       - run: cargo test --locked --no-fail-fast
         working-directory: engines/rust

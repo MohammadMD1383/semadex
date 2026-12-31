@@ -291,7 +291,7 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
                 t.push_str(&match places.len() {
                     0 => "; your own code doesn't name it, but other crates may".to_owned(),
                     n => {
-                        let shown: Vec<String> = places.iter().take(PLACES).map(|(f, l)| format!("{}:{l}", f.display())).collect();
+                        let shown: Vec<String> = places.iter().take(PLACES).map(|(f, l)| format!("{}:{l}", crate::text::slash(f))).collect();
                         format!(
                             "; that name is in your code at {}{}",
                             shown.join(", "),

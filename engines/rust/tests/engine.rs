@@ -578,12 +578,13 @@ fn an_item_moves_with_its_impls_and_everything_follows() {
 
 #[test]
 fn code_is_found_and_replaced_by_its_shape() {
+    let other_cfg = if cfg!(windows) { "unix" } else { "windows" };
+    let lib = format!(
+        "pub mod new;\npub mod old;\n#[cfg({other_cfg})]\nmod win;\n\npub fn all(v: &[u32]) -> Option<u32> {{\n    // old::sum(1, 2)\n    if v.len() == 0 {{\n        return Some(old::sum(\n            1,\n            old::sum(2, 3),\n        ));\n    }}\n    None\n}}\n\n#[test]\nfn adds() {{\n    assert_eq!(2 * old::sum(1, 2), 6);\n    assert_eq!(new::sum(1, 2), 3);\n}}\n"
+    );
     let mut e = Engine::on(&[
         ("Cargo.toml", "[package]\nname = \"shape\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
-        (
-            "src/lib.rs",
-            "pub mod new;\npub mod old;\n#[cfg(windows)]\nmod win;\n\npub fn all(v: &[u32]) -> Option<u32> {\n    // old::sum(1, 2)\n    if v.len() == 0 {\n        return Some(old::sum(\n            1,\n            old::sum(2, 3),\n        ));\n    }\n    None\n}\n\n#[test]\nfn adds() {\n    assert_eq!(2 * old::sum(1, 2), 6);\n    assert_eq!(new::sum(1, 2), 3);\n}\n",
-        ),
+        ("src/lib.rs", &lib),
         ("src/old.rs", "pub fn sum(a: u32, b: u32) -> u32 {\n    a + b\n}\n"),
         ("src/new.rs", "pub fn sum(a: u32, b: u32) -> u32 {\n    b + a\n}\n"),
         ("src/win.rs", "pub fn f() -> u32 {\n    crate::old::sum(1, \"\".trim().len() as u32)\n}\n"),
@@ -1050,7 +1051,7 @@ fn a_manifest_is_checked_and_its_features_renamed() {
         r["items"].as_array().unwrap().iter().map(|d| (line(d), d["message"].as_str().unwrap().to_owned())).collect()
     };
     let has = |all: &[(String, String)], line: &str, message: &str| {
-        assert!(all.iter().any(|(l, m)| l.starts_with(line) && m.contains(message)), "{line}: {message}\n{all:#?}");
+        assert!(all.iter().any(|(l, m)| l.starts_with(line) && m.replace('\\', "/").contains(message)), "{line}: {message}\n{all:#?}");
     };
     let all = of(&mut e, "Cargo.toml");
     has(&all, "readme", "there is no file `NONE.md`");

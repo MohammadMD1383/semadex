@@ -297,7 +297,7 @@ fn about_crate(known: &Known, p: &Value, w: &Workspace) -> String {
         },
     );
     let folder = Path::new(get("manifest_path")).parent().unwrap_or(Path::new(""));
-    say("Folder", folder.strip_prefix(&w.root).map_or(folder, |f| f).display().to_string());
+    say("Folder", crate::text::relative(&w.root, folder));
     out
 }
 

@@ -304,7 +304,7 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
 }
 
 fn told(e: &Engine, files: &BTreeMap<PathBuf, BTreeMap<u32, u64>>, asked: &Asked, passed: bool, out: &str) -> Value {
-    let shown = |f: &Path| f.strip_prefix(e.root()).unwrap_or(f).display().to_string();
+    let shown = |f: &Path| crate::text::relative(e.root(), f);
     let ran = |l: &BTreeMap<u32, u64>| l.values().filter(|n| **n > 0).count();
     let (all, good) = files.values().fold((0, 0), |(a, g), l| (a + l.len(), g + ran(l)));
     // Where most is missing comes first.

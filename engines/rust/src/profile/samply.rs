@@ -165,10 +165,14 @@ fn kill_children(parent_pid: u32) {
         if Process32FirstW(snap, &mut entry) != 0 {
             loop {
                 if entry.th32ParentProcessID == parent_pid && entry.th32ProcessID != parent_pid {
-                    let h = OpenProcess(PROCESS_TERMINATE, 0, entry.th32ProcessID);
-                    if !h.is_null() {
-                        TerminateProcess(h, 1);
-                        CloseHandle(h);
+                    let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                    let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    if !exe.eq_ignore_ascii_case("samply.exe") {
+                        let h = OpenProcess(PROCESS_TERMINATE, 0, entry.th32ProcessID);
+                        if !h.is_null() {
+                            TerminateProcess(h, 1);
+                            CloseHandle(h);
+                        }
                     }
                 }
                 if Process32NextW(snap, &mut entry) == 0 {

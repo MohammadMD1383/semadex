@@ -948,7 +948,7 @@ struct Affected {
 }
 
 fn shown(e: &Engine, f: &Path) -> String {
-    f.strip_prefix(e.root()).unwrap_or(f).display().to_string()
+    text::relative(e.root(), f)
 }
 
 impl Graph {

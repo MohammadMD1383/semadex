@@ -148,7 +148,7 @@ impl Engine {
         }
         let shown = |l: &Value| {
             let f = uri_of(l).as_str().and_then(text::path_of).unwrap_or_default();
-            format!("{}:{}", f.strip_prefix(self.root()).unwrap_or(&f).display(), start_of(l)["line"].as_u64().unwrap_or(0) + 1)
+            format!("{}:{}", text::relative(self.root(), &f), start_of(l)["line"].as_u64().unwrap_or(0) + 1)
         };
         let places: Vec<String> = found.iter().take(SHOWN).map(shown).collect();
         let rest = if found.len() > SHOWN { format!(" and {} more", found.len() - SHOWN) } else { String::new() };

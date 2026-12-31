@@ -566,6 +566,7 @@ fn plain_edits(mut v: Value) -> Value {
         }
     }
     walk(&mut v);
+    text::normalize_uris(&mut v);
     v
 }
 

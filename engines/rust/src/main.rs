@@ -994,7 +994,7 @@ impl Engine {
         let Some(new) = w.new_errors(self.generation())? else { return Ok(None) };
         let line = |f: &Path, d: &Value| {
             let at = &d["range"]["start"];
-            let f = f.strip_prefix(self.root()).unwrap_or(f).display();
+            let f = text::relative(self.root(), f);
             format!(
                 "{f}:{}:{}: {}",
                 at["line"].as_u64().unwrap_or(0) + 1,
@@ -1194,7 +1194,7 @@ impl Engine {
                 .flatten()
                 .filter_map(|l| {
                     let f = l["uri"].as_str().and_then(text::path_of)?;
-                    Some(format!("{}:{}", f.strip_prefix(self.root()).unwrap_or(&f).display(), l["range"]["start"]["line"].as_u64()? + 1))
+                    Some(format!("{}:{}", text::relative(self.root(), &f), l["range"]["start"]["line"].as_u64()? + 1))
                 })
                 .collect();
             a["disabled"] = json!({"reason": refusal(r["reason"].as_str()?, name, &uses)});
@@ -1229,7 +1229,7 @@ impl Engine {
             let content = self.content(&f)?;
             let places: Vec<usize> =
                 doc["edits"].as_array().into_iter().flatten().map(|e| text::offset(&content, &e["range"]["start"])).collect();
-            let short = f.strip_prefix(self.root()).unwrap_or(&f).display();
+            let short = text::relative(self.root(), &f);
             let shown = |at: usize| format!("{short}:{}", content[..at].matches('\n').count() + 1);
             let edits = signature::edits(&content, &places, &plan, shown).map_err(|e| failure(format!("nothing was changed: {e}")))?;
             let edits: Vec<Value> = edits
@@ -1423,7 +1423,7 @@ impl Engine {
         let left = uses.as_array().into_iter().flatten().filter_map(|l| {
             let (f, line) = (text::path_of(nested::uri_of(l).as_str()?)?, nested::start_of(l)["line"].as_u64()?);
             let is_changed = changed.iter().any(|(of, from, to)| *of == f && (*from..=*to).contains(&line));
-            (!is_changed).then(|| format!("{}:{}", f.strip_prefix(self.root()).unwrap_or(&f).display(), line + 1))
+            (!is_changed).then(|| format!("{}:{}", text::relative(self.root(), &f), line + 1))
         });
         let left: Vec<String> = left.collect();
         let places = left.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
@@ -1535,7 +1535,7 @@ impl moving::Project for View<'_> {
     }
 
     fn shown(&self, file: &Path) -> String {
-        file.strip_prefix(self.engine.root()).unwrap_or(file).display().to_string()
+        text::relative(self.engine.root(), file)
     }
 }
 
@@ -1548,7 +1548,7 @@ fn move_item(content: &str, file: &Path, root: &Path, p: &Value) -> Option<Value
     let start = name_start(content, &p["range"]["start"]);
     let name = moving::movable(content, start)?;
     let to = file.with_file_name(format!("{}.rs", moving::snake(&name)));
-    let to = to.strip_prefix(root).unwrap_or(&to).display().to_string();
+    let to = text::relative(root, &to);
     let data = json!({"move": {"textDocument": p["textDocument"], "position": text::position(content, start)}, "newName": to});
     Some(json!({"title": format!("Move `{name}` to another module, a file or a path like `crate::a::b`"), "kind": MOVE, "data": data}))
 }
@@ -1695,7 +1695,7 @@ fn items(root: &Path, r: &Report, file: &Path, floor: u8) -> Vec<Value> {
     if let Some((at, why)) = &r.stopped
         && r.coverage(file) != Coverage::Checked
     {
-        let at = at.strip_prefix(root).unwrap_or(at).display();
+        let at = text::relative(root, at);
         // Nothing of the project was checked, which must not look like a clean file.
         return vec![uncovered(&format!("not checked: Cargo stops before it compiles it. {at}:{why}"), if floor == 2 { 1 } else { floor })];
     }

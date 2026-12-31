@@ -74,7 +74,10 @@ pub fn uri(p: &Path) -> String {
     }
     if has_drive(clean) {
         s.push('/');
-        let slash = clean.replace('\\', "/");
+        let mut slash = clean.replace('\\', "/");
+        if let Some(first) = slash.get_mut(0..1) {
+            first.make_ascii_uppercase();
+        }
         encode_uri_segment(&slash, &mut s, true);
         return s;
     }
@@ -110,24 +113,82 @@ pub fn path_of(uri: &str) -> Option<PathBuf> {
     }
     let stripped = decoded.strip_prefix('/').filter(|r| has_drive(r));
     if let Some(drive) = stripped {
+        let mut norm = drive.to_owned();
+        if let Some(first) = norm.get_mut(0..1) {
+            first.make_ascii_uppercase();
+        }
         #[cfg(windows)]
-        return Some(PathBuf::from(drive.replace('/', r"\")));
+        return Some(PathBuf::from(norm.replace('/', r"\")));
         #[cfg(not(windows))]
-        return Some(PathBuf::from(drive));
+        return Some(PathBuf::from(norm));
     }
     Some(PathBuf::from(decoded))
 }
 
-/// Strips Windows extended-length (`\\?\`, `\\?\UNC\`) prefixes so paths compare equal with LSP URIs.
+/// Strips Windows extended-length (`\\?\`, `\\?\UNC\`) prefixes and uppercases drive letters so paths compare equal with LSP URIs.
 pub fn strip_verbatim(p: PathBuf) -> PathBuf {
     let s = p.to_string_lossy();
     if let Some(unc) = s.strip_prefix(r"\\?\UNC\").or_else(|| s.strip_prefix(r"\\?\unc\")) {
         return PathBuf::from(format!(r"\\{unc}"));
     }
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
-        return PathBuf::from(rest);
+    let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    if has_drive(clean) {
+        let mut out = clean.to_owned();
+        if let Some(first) = out.get_mut(0..1) {
+            first.make_ascii_uppercase();
+        }
+        return PathBuf::from(out);
     }
-    p
+    PathBuf::from(clean)
+}
+
+/// Forward-slash display of a path for uniform user-facing output across platforms.
+pub fn slash(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if cfg!(windows) { s.replace('\\', "/") } else { s.into_owned() }
+}
+
+/// Path relative to `root` formatted with forward slashes.
+pub fn relative(root: &Path, p: &Path) -> String {
+    if let Ok(rel) = p.strip_prefix(root) {
+        return slash(rel);
+    }
+    #[cfg(windows)]
+    {
+        let rs = slash(&strip_verbatim(root.to_path_buf())).trim_end_matches('/').to_owned();
+        let ps = slash(&strip_verbatim(p.to_path_buf()));
+        if ps.len() > rs.len() && ps.as_bytes()[rs.len()] == b'/' && ps[..rs.len()].eq_ignore_ascii_case(&rs) {
+            return ps[rs.len() + 1..].to_owned();
+        }
+        ps
+    }
+    #[cfg(not(windows))]
+    slash(p)
+}
+
+/// Normalizes Windows drive-letter casing in `file://` URIs returned by external LSP servers (e.g. rust-analyzer).
+pub fn normalize_uris(v: &mut Value) {
+    match v {
+        Value::String(s) if s.starts_with("file://") => {
+            if let Some(p) = path_of(s) {
+                *s = uri(&p);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(normalize_uris),
+        Value::Object(map) => {
+            let old = std::mem::take(map);
+            for (mut k, mut val) in old {
+                if k.starts_with("file://")
+                    && let Some(p) = path_of(&k)
+                {
+                    k = uri(&p);
+                }
+                normalize_uris(&mut val);
+                map.insert(k, val);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Canonicalizes a path without the Windows `\\?\` verbatim prefix.

@@ -212,7 +212,7 @@ fn told(new: &[(PathBuf, cargo::Problem)], root: &Path) -> Vec<String> {
     let line = |(f, p): &(PathBuf, cargo::Problem)| {
         let at = &p.lsp["range"]["start"];
         let n = |k: &str| at[k].as_u64().unwrap_or(0) + 1;
-        let f = f.strip_prefix(root).unwrap_or(f).display();
+        let f = text::relative(root, f);
         format!("{f}:{}:{}: {}", n("line"), n("character"), p.lsp["message"].as_str().unwrap_or("").lines().next().unwrap_or(""))
     };
     new.iter().map(line).collect()

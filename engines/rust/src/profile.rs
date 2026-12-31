@@ -109,11 +109,63 @@ fn names_have_no_types() {
     assert_eq!(plain("<a::B<C> as d::E<F>>::g::{closure#0}"), "<a::B as d::E>::g::{closure#0}");
 }
 
+/// Resolves Windows PDB symbols via `llvm-symbolizer.exe` when `addr2line` finds no DWARF data.
+#[cfg(windows)]
+fn symbolize_pdb(module: &Path, addrs: &[u64]) -> Vec<Vec<Frame>> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut out = vec![Vec::new(); addrs.len()];
+    if addrs.is_empty() || !module.is_file() {
+        return out;
+    }
+    let find_tool = || -> Option<PathBuf> {
+        if let Some(path) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path) {
+                let p = dir.join("llvm-symbolizer.exe");
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        let llvm = PathBuf::from(r"C:\Program Files\LLVM\bin\llvm-symbolizer.exe");
+        llvm.is_file().then_some(llvm)
+    };
+    let Some(tool) = find_tool() else { return out };
+    let Ok(mut child) = Command::new(tool)
+        .args(["--output-style=JSON", "--inlining", "--demangle=false", "--obj"])
+        .arg(module)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return out;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        for addr in addrs {
+            let _ = writeln!(stdin, "0x{addr:x}");
+        }
+    }
+    let Ok(output) = child.wait_with_output() else { return out };
+    for (slot, line) in out.iter_mut().zip(String::from_utf8_lossy(&output.stdout).lines()) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        for sym in v["Symbol"].as_array().into_iter().flatten() {
+            let Some(raw) = sym["FunctionName"].as_str().filter(|s| !s.is_empty() && *s != "??") else { continue };
+            let file = sym["FileName"].as_str().filter(|s| !s.is_empty() && *s != "??").map(|f| crate::text::strip_verbatim(PathBuf::from(f)));
+            let line = sym["Line"].as_u64().unwrap_or(0) as u32;
+            slot.push(Frame { name: plain(raw), file, line });
+        }
+    }
+    out
+}
+
 /// The frames of each place, with the functions that were put into others.
 fn symbols(places: &[(PathBuf, u64)]) -> Vec<Vec<Frame>> {
     let mut loaders: HashMap<&Path, Option<addr2line::Loader>> = HashMap::new();
-    let mut out = Vec::new();
-    for (module, address) in places {
+    let mut out = Vec::with_capacity(places.len());
+    #[cfg(windows)]
+    let mut missing: HashMap<&Path, Vec<(usize, u64)>> = HashMap::new();
+    for (idx, (module, address)) in places.iter().enumerate() {
         let l = loaders.entry(module).or_insert_with(|| addr2line::Loader::new(module).ok());
         let mut frames = Vec::new();
         if let Some(l) = l {
@@ -124,7 +176,7 @@ fn symbols(places: &[(PathBuf, u64)]) -> Vec<Vec<Frame>> {
                     if let Some(name) = name {
                         frames.push(Frame {
                             name,
-                            file: at.and_then(|l| l.file).map(PathBuf::from),
+                            file: at.and_then(|l| l.file).map(|p| crate::text::strip_verbatim(PathBuf::from(p))),
                             line: at.and_then(|l| l.line).unwrap_or(0),
                         });
                     }
@@ -136,11 +188,28 @@ fn symbols(places: &[(PathBuf, u64)]) -> Vec<Vec<Frame>> {
                 frames.push(Frame { name: plain(n), file: None, line: 0 });
             }
         }
+        #[cfg(windows)]
+        if frames.is_empty() {
+            missing.entry(module.as_path()).or_default().push((idx, *address));
+        }
+        #[cfg(not(windows))]
+        let _ = idx;
+        out.push(frames);
+    }
+    #[cfg(windows)]
+    for (module, entries) in missing {
+        let addrs: Vec<u64> = entries.iter().map(|(_, a)| *a).collect();
+        for ((idx, _), frames) in entries.into_iter().zip(symbolize_pdb(module, &addrs)) {
+            if !frames.is_empty() {
+                out[idx] = frames;
+            }
+        }
+    }
+    for (frames, (module, _)) in out.iter_mut().zip(places) {
         if frames.is_empty() {
             let of = module.file_name().unwrap_or_default().to_string_lossy();
             frames.push(Frame { name: format!("(in {of})"), file: None, line: 0 });
         }
-        out.push(frames);
     }
     out
 }
@@ -239,9 +308,15 @@ pub fn run(e: &Engine, p: &Value) -> Answer {
 
 fn told(e: &Engine, root: &Path, ran: &Ran, asked: &Asked) -> Value {
     let places = symbols(&ran.seen.places);
-    let shown = |f: &Path| f.strip_prefix(e.root()).unwrap_or(f).display().to_string();
-    let target = root.join("target");
-    let is_ours = |f: &Option<PathBuf>| f.as_ref().is_some_and(|f| f.starts_with(root) && !f.starts_with(&target));
+    let shown = |f: &Path| crate::text::relative(e.root(), f);
+    let root_s = crate::text::slash(&crate::text::strip_verbatim(root.to_path_buf())).trim_end_matches('/').to_owned();
+    let target_s = format!("{root_s}/target");
+    let below = |dir: &str, f: &Path| {
+        let s = crate::text::slash(&crate::text::strip_verbatim(f.to_path_buf()));
+        let eq = |a: &str, b: &str| if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b };
+        s.len() > dir.len() && s.as_bytes()[dir.len()] == b'/' && eq(&s[..dir.len()], dir)
+    };
+    let is_ours = |f: &Option<PathBuf>| f.as_ref().is_some_and(|f| below(&root_s, f) && !below(&target_s, f));
     let is_std = |f: &Option<PathBuf>| {
         f.as_ref().is_some_and(|f| {
             let s = f.to_string_lossy().replace('\\', "/");
@@ -285,7 +360,7 @@ fn told(e: &Engine, root: &Path, ran: &Ran, asked: &Asked) -> Value {
         }
     }
     let place = |p: &Part| p.lines.iter().max_by_key(|(_, n)| **n).map(|((f, l), _)| (f.clone(), *l));
-    let written = |f: &Path, l: u32| if f.starts_with(root) { format!("  {}:{l}", shown(f)) } else { String::new() };
+    let written = |f: &Path, l: u32| if below(&root_s, f) { format!("  {}:{l}", shown(f)) } else { String::new() };
     let mut by_own: Vec<(&&str, &Part)> = parts.iter().filter(|(_, p)| p.own > 0).collect();
     by_own.sort_by_key(|(n, p)| (std::cmp::Reverse(p.own), **n));
     let mut by_all: Vec<(&&str, &Part)> = parts.iter().filter(|(n, _)| ours.contains(**n)).collect();
