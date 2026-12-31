@@ -311,6 +311,9 @@ impl Engine {
                             deno::name_endings(&m["params"], v);
                         }
                         if let Some(Ok(v)) = &mut answer {
+                            if cfg!(windows) {
+                                text::normalize_uris(v);
+                            }
                             flow::map_response_to_orig(&method, v, req_orig_uri.as_deref());
                         }
                         answer
